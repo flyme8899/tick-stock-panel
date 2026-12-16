@@ -396,7 +396,7 @@ class GenericHTTPProvider:
     def test_dataset(self, dataset: str, symbols: list[str] | None = None) -> dict:
         cfg = self._dataset(dataset)
         test_symbols = symbols or ["000001.SZ"]
-        end_time = datetime.now()
+        end_time = cn_now().replace(tzinfo=None)
         start_time = end_time - timedelta(days=7)
         if dataset == "realtime":
             rows = self._request_rows(cfg)

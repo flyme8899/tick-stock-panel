@@ -2091,8 +2091,8 @@ def _load_recent_history(enriched_base: Path, symbols: list[str], days: int) -> 
 
     只读基础行情列, 作为指标计算的历史前缀。
     """
-    from datetime import date, timedelta
-    cutoff = date.today() - timedelta(days=days + 30)  # 多读 30 天余量
+    from datetime import timedelta
+    cutoff = cn_today() - timedelta(days=days + 30)  # 多读 30 天余量
 
     cast_options = pl.ScanCastOptions(integer_cast="allow-float")
     try:

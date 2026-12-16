@@ -23,7 +23,9 @@ import logging
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
+from app.market_time import cn_today
 from app.services import kline_sync
+from app.services.data_status_cache import invalidate_data_cache
 from app.services.pipeline_jobs import job_store
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.repository import KlineRepository
@@ -43,11 +45,6 @@ _ASSET_DIRS = {
 
 def _noop(stage: str, pct: int, msg: str, **kwargs) -> None:  # noqa: ARG001
     pass
-
-
-def _invalidate(table: str | None = None) -> None:
-    from app.api.data import invalidate_data_cache
-    invalidate_data_cache(table)
 
 
 def _resolve_universe(capset: CapabilitySet) -> list[str]:
@@ -135,7 +132,7 @@ def run_extend_history(
 
     # 0. 计算时间偏移
     offset = compute_offset(value, unit)
-    today = date.today()
+    today = cn_today()
 
     # 1. 获取当前最早日期 (按资产族, 各表深度可能不同)
     emit("extend_history", 2, "检查当前数据范围…")
@@ -217,7 +214,7 @@ def _extend_stock(
     emit("extend_history", 45, f"日K 完成,写入 {written_daily} 行")
     logger.info("extend_history: daily K done, %d rows", written_daily)
     _refresh_single_view(repo, "kline_daily")
-    _invalidate("daily")
+    invalidate_data_cache("daily")
 
     # 4. 拉除权因子 (新范围)
     written_adj = 0
@@ -245,7 +242,7 @@ def _extend_stock(
         emit("extend_history", 60, f"除权因子完成,{written_adj} 行")
         logger.info("extend_history: adj_factor done, %d rows", written_adj)
         _refresh_single_view(repo, "adj_factor")
-        _invalidate("adj_factor")
+        invalidate_data_cache("adj_factor")
     else:
         emit("extend_history", 60, "除权因子跳过(无权限)")
         logger.info("extend_history: adj_factor skipped, no ADJ_FACTOR capability")
@@ -258,14 +255,14 @@ def _extend_stock(
     run_pipeline()
 
     _refresh_single_view(repo, "kline_enriched")
-    _invalidate("enriched")
+    invalidate_data_cache("enriched")
 
     # 6. 刷新视图
     emit("extend_history", 95, "刷新视图…")
     _refresh_single_view(repo, "kline_daily")
     _refresh_single_view(repo, "kline_enriched")
     _refresh_single_view(repo, "adj_factor")
-    _invalidate(None)
+    invalidate_data_cache(None)
 
     return written_daily, written_adj, len(universe)
 
@@ -332,7 +329,7 @@ def _extend_index_or_etf(
     _refresh_single_view(repo, enriched_view)
     if hasattr(repo, "refresh_index_views"):
         repo.refresh_index_views()
-    _invalidate(None)
+    invalidate_data_cache(None)
 
     return written_daily, 0, len(symbols)
 
@@ -352,4 +349,3 @@ def _resolve_index_universe(repo: KlineRepository, asset_type: str) -> list[str]
     except Exception as e:  # noqa: BLE001
         logger.warning("resolve %s universe failed: %s", asset_type, e)
     return []
-

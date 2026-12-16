@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.market_time import cn_today
 from app.services.json_safe import json_safe
 from app.config import settings
 from app.services.backtest import (
@@ -138,7 +139,7 @@ def _factor_username(request: Request) -> str | None:
 def _checked_factor_window(
     req: BaseModel, symbols: list[str] | None,
 ) -> tuple[date, date, list[str] | None]:
-    end = req.end or date.today()
+    end = req.end or cn_today()
     start = _resolve_start(req, end, FACTOR_DEFAULT_DAYS)
     _guard_server_backtest_range(start, end)
     cleaned = symbols if symbols else None
@@ -188,7 +189,7 @@ def run(req: BacktestRequest, request: Request):
     """信号回测 — 现有接口，向后兼容。"""
     repo = request.app.state.repo
     svc = BacktestService(repo)
-    end = req.end or date.today()
+    end = req.end or cn_today()
     start = req.start or (end - timedelta(days=365 * 3))
 
     cfg = BacktestConfig(
@@ -609,7 +610,7 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
     from app.backtest.strategy import StrategyBacktestConfig
     from app.backtest.worker import make_worker_task, run_worker_task
 
-    end = req.end or date.today()
+    end = req.end or cn_today()
     start = _resolve_start(req, end, FACTOR_DEFAULT_DAYS)
     _guard_server_backtest_range(start, end)
     _guard_minute_strategy_backtest(request, req.strategy_id, start, req.asset_type)
@@ -881,7 +882,7 @@ async def strategy_stream(
     from app.backtest.worker import make_worker_task, run_worker_task
 
     try:
-        end_date = date.fromisoformat(end) if end else date.today()
+        end_date = date.fromisoformat(end) if end else cn_today()
         start_date = date.fromisoformat(start) if start else None
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"日期格式错误: {e}") from e
@@ -1205,7 +1206,7 @@ async def optimize_stream(
     from app.backtest.worker import make_worker_task, run_worker_task
 
     try:
-        end_date = date.fromisoformat(end) if end else date.today()
+        end_date = date.fromisoformat(end) if end else cn_today()
         start_date = date.fromisoformat(start) if start else None
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"日期格式错误: {e}") from e
@@ -1431,7 +1432,7 @@ async def walkforward_stream(
     direction = direction or None
 
     try:
-        end_date = date.fromisoformat(end) if end else date.today()
+        end_date = date.fromisoformat(end) if end else cn_today()
         start_date = date.fromisoformat(start) if start else None
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"日期格式错误: {e}") from e

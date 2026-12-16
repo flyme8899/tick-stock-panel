@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 import polars as pl
 
 from app.indicators.pipeline import compute_enriched
+from app.market_time import cn_now
 from app.services import kline_sync, preferences
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
@@ -224,7 +225,7 @@ def sync_and_persist_index_daily(
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
     batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
 
-    end_time = end_date or datetime.now()
+    end_time = end_date or cn_now().replace(tzinfo=None)
     start_time = start_date or (end_time - timedelta(days=365))
 
     total_rows = 0
@@ -383,7 +384,7 @@ def sync_and_persist_etf_daily(
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
     batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
 
-    end_time = end_date or datetime.now()
+    end_time = end_date or cn_now().replace(tzinfo=None)
     start_time = start_date or (end_time - timedelta(days=365))
 
     total_rows = 0
