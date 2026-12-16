@@ -14,26 +14,55 @@ const FETCH_BAN = {
     { object: 'self', property: 'fetch', message: FETCH_MESSAGE },
     { object: 'global', property: 'fetch', message: FETCH_MESSAGE },
   ],
-  // 防绕过: 禁止 self/global 等属性访问、计算属性 ['fetch']、解构/赋值别名、以及任意对象的 .fetch() 调用。
+  // 防绕过: 禁止 self/global 等属性访问、计算属性 ['fetch']、解构/赋值别名、以及全局对象的 .fetch() 调用。
+  // 只针对全局对象（window/globalThis/self/global），不误伤业务对象自己的 .fetch() 方法（如 store.fetch()）。
   syntax: [
     {
       selector: "MemberExpression[property.name='fetch'][object.name=/^(window|globalThis|self|global)$/]",
       message: FETCH_MESSAGE,
     },
     {
-      selector: "MemberExpression[computed=true][property.value='fetch']",
+      selector: "MemberExpression[computed=true][property.value='fetch'][object.name=/^(window|globalThis|self|global)$/]",
       message: FETCH_MESSAGE,
     },
     {
-      selector: 'ObjectPattern > Property[key.name=\'fetch\']',
+      selector: "MemberExpression[computed=true][property.value='fetch'][object.type='TSAsExpression'][object.expression.name=/^(window|globalThis|self|global)$/]",
       message: FETCH_MESSAGE,
     },
     {
-      selector: 'ObjectPattern > Property[key.value=\'fetch\']',
+      selector: "VariableDeclarator[init.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.name='fetch']",
       message: FETCH_MESSAGE,
     },
     {
-      selector: "CallExpression[callee.type='MemberExpression'][callee.property.name='fetch']",
+      selector: "VariableDeclarator[init.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.value='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "VariableDeclarator[init.type='TSAsExpression'][init.expression.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.name='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "VariableDeclarator[init.type='TSAsExpression'][init.expression.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.value='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "AssignmentExpression[left.type='ObjectPattern'][right.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.name='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "AssignmentExpression[left.type='ObjectPattern'][right.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.value='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "AssignmentExpression[left.type='ObjectPattern'][right.type='TSAsExpression'][right.expression.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.name='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "AssignmentExpression[left.type='ObjectPattern'][right.type='TSAsExpression'][right.expression.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.value='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "CallExpression[callee.type='MemberExpression'][callee.property.name='fetch'][callee.object.name=/^(window|globalThis|self|global)$/]",
       message: FETCH_MESSAGE,
     },
     {

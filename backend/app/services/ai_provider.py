@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -255,6 +257,113 @@ def normalize_codex_command(command: str | None, *, strict: bool = True) -> str:
 
 _VERSION_SEGMENT_RE = re.compile(r"/v\d+(?:\.\d+)?$", re.IGNORECASE)
 
+# 云元数据 / 链路本地地址（SSRF 防护只拦这些，不拦 loopback / RFC1918 / 容器服务名）
+_METADATA_HOSTNAMES = frozenset({"metadata.google.internal"})
+_METADATA_IPS = frozenset({
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+})
+_METADATA_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _parse_lenient_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """宽松 IPv4 字面量解析：纯十进制、十六进制、八进制及 inet_aton 1~4 段写法。"""
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4 or any(not part for part in parts):
+        return None
+    values: list[int] = []
+    for part in parts:
+        try:
+            if part.lower().startswith("0x"):
+                value = int(part, 16)
+            elif len(part) > 1 and part.startswith("0"):
+                value = int(part, 8)
+            else:
+                value = int(part, 10)
+        except ValueError:
+            return None
+        if value < 0:
+            return None
+        values.append(value)
+    widths = {1: (32,), 2: (8, 24), 3: (8, 8, 16), 4: (8, 8, 8, 8)}[len(values)]
+    combined = 0
+    for value, bits in zip(values, widths):
+        if value >= (1 << bits):
+            return None
+        combined = (combined << bits) | value
+    return ipaddress.IPv4Address(combined)
+
+
+def _literal_host_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        return _parse_lenient_ipv4(cleaned)
+
+
+def _is_metadata_ip(value: str) -> bool:
+    ip = _literal_host_ip(value)
+    if ip is None:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip in _METADATA_IPS:
+        return True
+    return any(ip.version == network.version and ip in network for network in _METADATA_NETWORKS)
+
+
+def _resolve_host_ips(host: str) -> list[str]:
+    """DNS 解析主机名后返回全部 IP；解析失败返回空列表（离线/自定义本地名不误杀）。"""
+    if _literal_host_ip(host) is not None:
+        return []
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError, ValueError):
+        return []
+    return [str(info[4][0]) for info in infos if info and info[4]]
+
+
+def ensure_safe_ai_base_url(url: str, *, resolve_dns: bool = False) -> None:
+    """校验 AI Base URL：仅拦非 http/https scheme 与云元数据/链路本地主机、IP。
+
+    默认 `resolve_dns=False` 是热路径（normalize_openai_base_url / 建客户端）：
+    纯 O(1) 字符串与字面量 IP 判定，**绝不触发 DNS**，不会阻塞事件循环。
+    低频配置保存路径传 `resolve_dns=True` 额外做 DNS 解析后的 IP 复检；
+    解析失败按放行处理（离线/自定义本地名不误杀）。
+
+    覆盖规范与宽松 IP 字面量（纯十进制/十六进制/八进制、IPv4-mapped IPv6、
+    IPv6 zone），拦截 169.254.0.0/16、fe80::/10、100.100.100.200、
+    fd00:ec2::254 与 metadata.google.internal。loopback / RFC1918 私网 /
+    host.docker.internal / compose 服务名（ollama、vllm…）一律放行 ——
+    自托管部署依赖它们。
+
+    边界：这是保存配置与构造客户端前的静态闸，不是连接级 SSRF 沙箱；
+    校验与 HTTP 客户端实际建连之间存在 DNS 重绑定（TOCTOU）窗口，
+    如需更强隔离应在网络层限制出站目标。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return
+    try:
+        parsed = urlsplit(raw)
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise ValueError("AI Base URL 格式无效") from exc
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError("AI Base URL 仅支持 http/https 协议")
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("AI Base URL 缺少主机名")
+    plain_host = host.split("%", 1)[0]
+    if plain_host in _METADATA_HOSTNAMES or _is_metadata_ip(plain_host):
+        raise ValueError("AI Base URL 不允许指向云元数据/链路本地地址")
+    if resolve_dns and any(_is_metadata_ip(ip) for ip in _resolve_host_ips(plain_host)):
+        raise ValueError("AI Base URL 解析到云元数据/链路本地地址，已拒绝")
+
 
 def normalize_openai_base_url(url: str) -> str:
     """Return the OpenAI-compatible base URL expected by the OpenAI SDK.
@@ -266,6 +375,7 @@ def normalize_openai_base_url(url: str) -> str:
     base = (url or "").strip().rstrip("/")
     if base.endswith("/chat/completions"):
         base = base[: -len("/chat/completions")].rstrip("/")
+    ensure_safe_ai_base_url(base)
     if _VERSION_SEGMENT_RE.search(base):
         return base
     return f"{base}/v1"

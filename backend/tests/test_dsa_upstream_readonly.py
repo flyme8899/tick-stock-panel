@@ -1,4 +1,4 @@
-"""P-sec（批次 20261026gdsasec）：浏览器 upstream 对 system/portfolio 只读。
+"""P-sec（批次 20261026gdsasec + Batch 3C）：浏览器 upstream 写方法白名单。
 
 仅供研究，不构成投资建议；执行须人工确认。
 
@@ -7,7 +7,8 @@
 - 浏览器 `POST/PUT/PATCH/DELETE /api/dsa/upstream/{system,portfolio}/…` → **405**，
   detail 可读，**不**调用 `forward()`（不转发 sidecar）
 - `GET` 照旧转发（诊断/展示还是要能读）
-- **其它前缀**的写方法本拍一个没收窄（收窄面越大越容易误伤）
+- 其它前缀：`POST` 仅放行前端实际使用的 10 条精确路径；其余 POST 以及全部
+  PUT/PATCH/DELETE 一律 405 且不转发
 - 闸在 `routes.upstream`，**不在** `proxy.forward()` —— 否则
   `schedule.save_schedule` 的服务端 `PUT system/config` 会被一起打断
 
@@ -127,25 +128,76 @@ def test_head_is_allowed_like_get(client, spy):
     assert all(call[0] in {"GET", "HEAD"} for call in spy.calls)
 
 # ---------------------------------------------------------------------------
-# G-T5：其它前缀的写方法本拍一个没收窄（对照测）
+# G-T5：写方法精确白名单 —— 仅 10 条 POST 放行，其余写方法一律 405 且不转发
 # ---------------------------------------------------------------------------
 
-
-OTHER_PREFIX_WRITES = [
-    ("POST", "analysis/analyze"),
-    ("POST", "history/dismiss"),
-    ("POST", "screening/run"),
-    ("PUT", "backtest/config"),
-    ("DELETE", "history/123"),
+ALLOWED_POST_PATHS = [
+    "history/dismiss",
+    "history/read",
+    "stocks/watchlist/remove-batch",
+    "analysis/market-review",
+    "analysis/analyze",
+    "intelligence/sources/fetch-enabled",
+    "screening/screen",
+    "agent/chat",
+    "backtest/run",
+    "stocks/parse-import",
 ]
 
 
-@pytest.mark.parametrize(("method", "path"), OTHER_PREFIX_WRITES)
-def test_other_prefix_writes_are_untouched(client, spy, method, path):
+@pytest.mark.parametrize("path", ALLOWED_POST_PATHS)
+def test_whitelisted_post_paths_are_forwarded(client, spy, path):
+    resp = client.post(f"{UPSTREAM_URL}/{path}", json={})
+
+    assert resp.status_code == 200, f"POST {path} 在白名单内应放行，实际 {resp.status_code}"
+    assert spy.calls == [("POST", path)]
+
+
+BLOCKED_WRITES = [
+    ("POST", "screening/run"),
+    ("POST", "analysis/analyze/extra"),
+    ("POST", "history/dismiss-extra"),
+    ("POST", "history/123/markdown"),
+    ("PUT", "backtest/config"),
+    ("PUT", "analysis/analyze"),
+    ("PATCH", "history/dismiss"),
+    ("DELETE", "history/123"),
+    ("DELETE", "stocks/watchlist"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), BLOCKED_WRITES)
+def test_non_whitelisted_writes_are_405_and_not_forwarded(client, spy, method, path):
     resp = client.request(method, f"{UPSTREAM_URL}/{path}", json={} if method != "DELETE" else None)
 
-    assert resp.status_code == 200, f"{method} {path} 本拍不该被收窄"
-    assert spy.calls == [(method, path)]
+    assert resp.status_code == 405, f"{method} {path} 应 405，实际 {resp.status_code}"
+    detail = resp.json()["detail"]
+    assert any("\u4e00" <= ch <= "\u9fff" for ch in detail)
+    assert "服务端入口" in detail
+    assert spy.calls == []
+
+
+def test_write_gate_helper_contract():
+    """直接调辅助函数：白名单 POST 放行，其它写方法 405，非法路径交给 forward 走 400。"""
+    from fastapi import HTTPException
+
+    from app.custom.dsa.routes import _reject_unlisted_upstream_write
+
+    for path in ALLOWED_POST_PATHS:
+        _reject_unlisted_upstream_write(path, "POST")
+    _reject_unlisted_upstream_write("screening/run", "GET")
+    _reject_unlisted_upstream_write("screening/run", "HEAD")
+    _reject_unlisted_upstream_write("../../etc/passwd", "POST")
+
+    with pytest.raises(HTTPException) as exc:
+        _reject_unlisted_upstream_write("screening/run", "POST")
+    assert exc.value.status_code == 405
+    with pytest.raises(HTTPException) as exc:
+        _reject_unlisted_upstream_write("history/dismiss", "PUT")
+    assert exc.value.status_code == 405
+    with pytest.raises(HTTPException) as exc:
+        _reject_unlisted_upstream_write("history/dismiss", "DELETE")
+    assert exc.value.status_code == 405
 
 
 def test_other_prefix_names_that_start_with_system_are_not_matched():
@@ -171,6 +223,7 @@ def test_forward_is_not_patched_by_the_gate(monkeypatch):
     assert "405" not in source
     assert "Method Not Allowed" not in source
     assert "_reject_non_get_system_portfolio" not in source
+    assert "_reject_unlisted_upstream_write" not in source
 
 
 def test_schedule_put_still_reaches_forward(monkeypatch, client):
@@ -238,6 +291,11 @@ def test_gate_is_only_called_from_upstream():
 def test_readonly_prefixes_are_exactly_system_and_portfolio():
     assert frozenset({"system", "portfolio"}) == dsa_routes._READONLY_UPSTREAM_PREFIXES
     assert frozenset({"GET", "HEAD"}) == dsa_routes._READONLY_UPSTREAM_ALLOWED_METHODS
+
+
+def test_post_whitelist_is_exactly_the_ten_frontend_paths():
+    assert frozenset(ALLOWED_POST_PATHS) == dsa_routes._ALLOWED_POST_UPSTREAM_PATHS
+    assert len(dsa_routes._ALLOWED_POST_UPSTREAM_PATHS) == 10
 
 
 # ---------------------------------------------------------------------------

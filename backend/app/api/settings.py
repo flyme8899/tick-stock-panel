@@ -279,10 +279,19 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         current_ai_context_window,
         current_ai_max_output_tokens,
         current_ai_round_checkpoint,
+        ensure_safe_ai_base_url,
         normalize_codex_command,
         normalize_codex_model,
         normalize_codex_reasoning_effort,
     )
+
+    # 拒绝非法 base_url 要在任何内存字段（settings.ai_provider 等）被改写之前。
+    if req.provider != "codex_cli" and req.base_url:
+        try:
+            # 低频同步保存路径：做 DNS 解析复检（热路径不解析，避免阻塞事件循环）。
+            ensure_safe_ai_base_url(req.base_url, resolve_dns=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     updates: dict = {}
     if req.provider:

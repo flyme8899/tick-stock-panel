@@ -149,7 +149,10 @@ it('改动清单取数机制可用（git 可调用；不要求工作树非空）
  * DSA 拍则改由它自己那套边界测(gdsaledgerIsolation)守。这样红线不丢, 也不会
  * 因为下一拍碰了 DSA 就红。
  */
-const DSA_SCOPED_BATCHES = ['20261026gdsaledger', 'fix/20261026gdsaledger', '20261025gdsa2', '20261025gdsa', '20261026gdsaux', 'fix/20261026gdsaux', '20261026gdsasec', 'fix/20261026gdsasec', '20261027gargsnap', 'fix/20261027gargsnap']
+const DSA_SCOPED_BATCHES = ['20261026gdsaledger', 'fix/20261026gdsaledger', '20261025gdsa2', '20261025gdsa', '20261026gdsaux', 'fix/20261026gdsaux', '20261026gdsasec', 'fix/20261026gdsasec', '20261027gargsnap', 'fix/20261027gargsnap', 'fix/p2-security-hygiene-hardening']
+
+// Batch 3C（fix/p2-security-hygiene-hardening）是 20261026gdsasec 的续拍：
+// 在 routes.py 给浏览器 upstream 写方法收窄到 10 条精确 POST 白名单（闸不在 proxy.py）。
 
 /**
  * 仅放宽前端 `custom/dsa` 零碰检查的批次。
