@@ -353,8 +353,27 @@ def test_run_backtest_rejects_more_than_50_symbols_without_request(srv) -> None:
 
     out = module.run_backtest("ma_golden_cross", symbols, days=30)
 
-    assert "50" in out and "symbols" in out
+    assert "50" in out and "symbols" in out and "原始入参数组" in out
     assert recorder.calls == []
+
+
+def test_run_backtest_rejects_raw_symbols_over_50_even_with_duplicates(srv) -> None:
+    """JSON Schema maxItems=50 约束原始入参数组；去重前超过 50 也要本地拦截。"""
+    module, recorder = srv
+    symbols = [f"{600000 + index}.SH" for index in range(30)] * 2  # 60 原始，去重后 30
+
+    out = module.run_backtest("ma_golden_cross", symbols, days=30)
+
+    assert "50" in out and "symbols" in out and "原始入参数组" in out
+    assert recorder.calls == []
+
+
+def test_run_backtest_docstring_states_raw_symbol_array_bound(srv) -> None:
+    module, _recorder = srv
+    doc = inspect.getdoc(module.run_backtest) or ""
+
+    assert "原始入参数组" in doc
+    assert "1..50" in doc
 
 
 @pytest.mark.parametrize("symbols", [[], [""], ["   "], ["", "\t"]], ids=["empty", "blank", "spaces", "mixed-blank"])

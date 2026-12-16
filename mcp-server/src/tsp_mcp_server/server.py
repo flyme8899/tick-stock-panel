@@ -187,7 +187,8 @@ if _has("run:backtest"):
     ) -> str:
         """对指定标的跑策略回测 (纯 Polars 引擎), 返回指标/回合/净值。
 
-        symbols: 1..50 只股票代码（保序去重）；越限或全空直接返回错误，不发请求。
+        symbols: 原始入参数组 1..50 只（与 JSON Schema 的 maxItems=50 一致）；
+            发往后端前做保序去重。越限或全空直接返回错误，不发请求。
         days: 回测窗口天数，取值 10..2000（默认 90）；窗口别太大, 90~365 天为宜。
         """
         if (
@@ -197,25 +198,37 @@ if _has("run:backtest"):
         ):
             return "错误: days 必须是 10..2000 的整数（默认 90）"
         if not isinstance(symbols, list):
-            return f"错误: symbols 必须是股票代码数组（1..{MAX_BACKTEST_SYMBOLS} 只）"
+            return (
+                f"错误: symbols 必须是股票代码数组"
+                f"（原始入参数组 1..{MAX_BACKTEST_SYMBOLS} 只）"
+            )
+        if len(symbols) > MAX_BACKTEST_SYMBOLS:
+            return (
+                f"错误: symbols 原始入参数组最多 {MAX_BACKTEST_SYMBOLS} 只"
+                f"（当前 {len(symbols)} 只），请分批回测"
+            )
         deduped: list[str] = []
         seen: set[str] = set()
         for raw in symbols:
             if not isinstance(raw, str):
-                return f"错误: symbols 每项必须是股票代码字符串（1..{MAX_BACKTEST_SYMBOLS} 只）"
+                return (
+                    f"错误: symbols 每项必须是股票代码字符串"
+                    f"（原始入参数组 1..{MAX_BACKTEST_SYMBOLS} 只）"
+                )
             symbol = raw.strip()
             if not symbol:
-                return f"错误: symbols 里的股票代码不能为空（1..{MAX_BACKTEST_SYMBOLS} 只）"
+                return (
+                    f"错误: symbols 里的股票代码不能为空"
+                    f"（原始入参数组 1..{MAX_BACKTEST_SYMBOLS} 只）"
+                )
             if symbol in seen:
                 continue
             seen.add(symbol)
             deduped.append(symbol)
         if not deduped:
-            return f"错误: symbols 至少需要 1 只股票（1..{MAX_BACKTEST_SYMBOLS} 只）"
-        if len(deduped) > MAX_BACKTEST_SYMBOLS:
             return (
-                f"错误: symbols 单次最多 {MAX_BACKTEST_SYMBOLS} 只"
-                f"（去重后 {len(deduped)} 只），请分批回测"
+                f"错误: symbols 至少需要 1 只股票"
+                f"（原始入参数组 1..{MAX_BACKTEST_SYMBOLS} 只）"
             )
         end = datetime.now(CN_TZ).date()
         start = end - timedelta(days=days)

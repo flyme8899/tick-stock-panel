@@ -4,7 +4,7 @@
 容器里 ``/opt/tsp/`` 只有显式挂进去的文件。少挂一行，容器内就走「未找到」
 分支——那是显式跳过，不是装载成功，也就等于该钩子在生产里从未生效。
 
-本拍选的是**选项 A**（补挂载），所以这里直接断言五行都在。
+本拍选的是**选项 A**（补挂载），所以这里直接断言六个钩子与完整 sidecar manifest 都在。
 """
 from __future__ import annotations
 
@@ -40,22 +40,33 @@ def compose_text() -> str:
 
 @pytest.mark.parametrize("name,target", sorted(_HOOKS.items()))
 def test_dsa_service_mounts_hook(compose_text: str, name: str, target: str) -> None:
-    expected = f"./{_HOOK_DIR}/{name}:{target}:ro"
+    volumes = _dsa_volumes(compose_text)
+    host = f"./{_HOOK_DIR}/{name}"
 
-    assert expected in compose_text, f"compose 缺挂载：{expected}"
+    assert host in volumes, f"dsa 服务缺挂载：{host}"
+    mounted_target, mode = volumes[host]
+    assert mounted_target == target, f"{host} 挂到 {mounted_target}，应为 {target}"
+    assert "ro" in {part.strip() for part in mode.split(",") if part.strip()}, mode
 
 
 def test_fund_flow_bridge_mount_is_present(compose_text: str) -> None:
     """N1 专项：资金进出桥是这拍新补的挂载，单独按住。"""
-    assert f"./{_HOOK_DIR}/fund_flow_bridge.py:/opt/tsp/fund_flow_bridge.py:ro" in compose_text
+    volumes = _dsa_volumes(compose_text)
+    host = f"./{_HOOK_DIR}/fund_flow_bridge.py"
+
+    assert host in volumes
+    assert volumes[host] == ("/opt/tsp/fund_flow_bridge.py", "ro")
 
 
 def test_hooks_are_mounted_read_only(compose_text: str) -> None:
     """挂载都必须带 ``:ro``，别让容器改宿主代码。"""
+    volumes = _dsa_volumes(compose_text)
     for name, target in _HOOKS.items():
-        line = f"./{_HOOK_DIR}/{name}:{target}:ro"
-        assert line.endswith(":ro"), line
-        assert line in compose_text
+        host = f"./{_HOOK_DIR}/{name}"
+        assert host in volumes, f"dsa 服务缺挂载：{host}"
+        mounted_target, mode = volumes[host]
+        assert mounted_target == target
+        assert "ro" in {part.strip() for part in mode.split(",") if part.strip()}, mode
 
 
 def test_dsa_service_keeps_bootstrap_entrypoint(compose_text: str) -> None:
@@ -102,6 +113,14 @@ def _check_script() -> Iterator[object]:
         yield module
     finally:
         sys.modules.pop(spec.name, None)
+
+
+def _dsa_volumes(compose_text: str) -> dict[str, tuple[str, str]]:
+    """按 sidecar manifest 的真实解析路径读 ``services.dsa.volumes``。"""
+    with _check_script() as module:
+        block = module._service_block(compose_text, "dsa")
+        assert block is not None, "compose 里找不到 dsa 服务"
+        return module._parse_volumes(module._block_list(block, "volumes"))
 
 
 def _manifest_tree(tmp_path: Path) -> Path:
@@ -215,6 +234,39 @@ def test_missing_manifest_line_is_reported(
 
     assert report.ok is False
     assert any(expected in error for error in report.errors), report.errors
+
+
+def test_commented_out_hook_mount_is_rejected(tmp_path: Path) -> None:
+    """注释掉挂载行后整文件仍含该字符串，但 dsa 服务实际没挂，必须红。"""
+    root = _manifest_tree(tmp_path)
+    mount_line = f"      - ./{_HOOK_DIR}/fund_flow_bridge.py:/opt/tsp/fund_flow_bridge.py:ro\n"
+    _replace_once(
+        root / "docker-compose.yml",
+        mount_line,
+        f"      # {mount_line.strip()}\n",
+    )
+
+    with _check_script() as module:
+        report = module.run(root)
+
+    assert report.ok is False
+    assert any("fund_flow_bridge.py" in error for error in report.errors), report.errors
+
+
+def test_hook_mount_moved_to_app_service_is_rejected(tmp_path: Path) -> None:
+    """把钩子行从 dsa 挪到 app：整文件仍能找到该行，但 sidecar 没挂到，必须红。"""
+    root = _manifest_tree(tmp_path)
+    compose = root / "docker-compose.yml"
+    mount_line = f"      - ./{_HOOK_DIR}/news_bridge.py:/opt/tsp/news_bridge.py:ro\n"
+    app_anchor = "      - ./.env:/app/.env:ro\n"
+    _replace_once(compose, mount_line, "")
+    _replace_once(compose, app_anchor, app_anchor + mount_line)
+
+    with _check_script() as module:
+        report = module.run(root)
+
+    assert report.ok is False
+    assert any("news_bridge.py" in error for error in report.errors), report.errors
 
 
 _MANIFEST_MISMATCHES = [

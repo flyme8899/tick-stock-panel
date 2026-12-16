@@ -232,15 +232,31 @@ def check_hooks(root: Path, report: Report) -> None:
             report.fail(f"缺少钩子文件 {_HOOK_DIR}/{name}")
 
 
+def _check_readonly_mount(
+    report: Report,
+    volumes: dict[str, tuple[str, str]],
+    *,
+    host: str,
+    expected_target: str,
+) -> str | None:
+    """校验一个只读 bind mount 的 source→target→:ro（缺挂载返回 None）。"""
+    mount = volumes.get(host)
+    if mount is None:
+        report.fail(f"dsa 服务缺只读挂载 {host}:{expected_target}:{_RO}")
+        return None
+    target, mode = mount
+    if target != expected_target:
+        report.fail(f"dsa 服务里 {host} 挂到 {target}，应为 {expected_target}")
+    if not _has_ro(mode):
+        report.fail(f"dsa 服务里 {host}:{target} 必须只读（:{_RO}）")
+    return target
+
+
 def check_compose(root: Path, report: Report) -> None:
     text = _read(root, _COMPOSE)
     if text is None:
         report.fail(f"缺少 {_COMPOSE}")
         return
-    for name, target in _HOOKS.items():
-        expected = f"./{_HOOK_DIR}/{name}:{target}:ro"
-        if expected not in text:
-            report.fail(f"{_COMPOSE} 没把 {name} 只读挂到 {target}")
 
     block = _service_block(text, "dsa")
     if block is None:
@@ -249,20 +265,25 @@ def check_compose(root: Path, report: Report) -> None:
     env = _parse_env(_block_list(block, "environment"))
     volumes = _parse_volumes(_block_list(block, "volumes"))
 
+    # 六个钩子与单文件 manifest 都只从 services.dsa.volumes 解析：
+    # 整文件子串匹配会被注释行或误挂到 app 服务骗过去。
+    for name, target in _HOOKS.items():
+        _check_readonly_mount(
+            report,
+            volumes,
+            host=f"./{_HOOK_DIR}/{name}",
+            expected_target=target,
+        )
+
     # 单文件只读挂载：quant_evidence.yaml 与 dsa_bootstrap.py。
     mount_targets: dict[str, str | None] = {}
     for name, (host, expected_target) in _SINGLE_FILE_MOUNTS.items():
-        mount = volumes.get(host)
-        if mount is None:
-            report.fail(f"dsa 服务缺只读单文件挂载 {host}:{expected_target}:{_RO}")
-            mount_targets[name] = None
-            continue
-        target, mode = mount
-        mount_targets[name] = target
-        if target != expected_target:
-            report.fail(f"{host} 挂到 {target}，应为 {expected_target}")
-        if not _has_ro(mode):
-            report.fail(f"{host}:{target} 必须只读（:{_RO}）")
+        mount_targets[name] = _check_readonly_mount(
+            report,
+            volumes,
+            host=host,
+            expected_target=expected_target,
+        )
 
     # quant_evidence.yaml 挂载 ↔ TSP_QUANT_EVIDENCE_FILE（成对且同路径）。
     expected_evidence = _ENV_PAIRS["TSP_QUANT_EVIDENCE_FILE"]

@@ -12,7 +12,8 @@ CI 通过 ``backend/tests/test_dsa_quant_evidence_schema.py`` 自动校验出厂
 规则（与 ``backend/app/custom/dsa/quant_evidence.py`` 的时效/样本门禁一致）：
 
 * 每个 skill 的 ``matched`` / ``returns`` / ``sample_sizes`` 都是非空列表且
-  三者等长；``matched`` 为非空字符串、``returns`` 为数值、``sample_sizes`` 为整数；
+  三者等长；``matched`` 为非空字符串、``returns`` 为有限数值、``sample_sizes`` 为整数；
+* 顶层键必须是字符串（``2026:`` 这类会被显式报错，不静默跳过）；
 * 任一 ``sample_sizes < MIN_SAMPLE_FOR_GUIDANCE``（100）时不得填非空 ``guidance``；
 * ``verdict`` ∈ ``ALLOWED_VERDICTS``；
 * ``_meta.as_of`` 可解析为 ``YYYY-MM-DD`` 日期，且等于 ``_meta.period`` 右端；
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -104,6 +106,8 @@ def _validate_skill(name: str, body: dict[str, Any]) -> list[str]:
     for index, item in enumerate(returns):
         if isinstance(item, bool) or not isinstance(item, (int, float)):
             errors.append(f"{name}.returns[{index}] 必须是数值：{item!r}")
+        elif isinstance(item, float) and not math.isfinite(item):
+            errors.append(f"{name}.returns[{index}] 必须是有限数值：{item!r}")
     for index, item in enumerate(sizes):
         if isinstance(item, bool) or not isinstance(item, int):
             errors.append(f"{name}.sample_sizes[{index}] 必须是整数：{item!r}")
@@ -174,13 +178,16 @@ def validate_document(document: object) -> list[str]:
         errors.append(f"_meta.env_label 必须是非空字符串：{env_label!r}")
 
     l5_status = meta.get("l5_entry_exit_status")
-    if l5_status not in ALLOWED_L5_STATUSES:
+    if not isinstance(l5_status, str) or l5_status not in ALLOWED_L5_STATUSES:
         errors.append(
             f"_meta.l5_entry_exit_status 必须是 pending/pinned 之一：{l5_status!r}"
         )
 
     for name, body in document.items():
-        if not isinstance(name, str) or name.startswith("_"):
+        if not isinstance(name, str):
+            errors.append(f"顶层键必须是字符串：{name!r}")
+            continue
+        if name.startswith("_"):
             continue
         if not isinstance(body, dict):
             errors.append(f"skill {name} 必须是映射")

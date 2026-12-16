@@ -381,3 +381,53 @@ def test_each_rule_negative_returns_nonzero_cli_exit(
         code = module.main([str(path)])
 
     assert code == 1, f"反例应返回退出码 1（规则 {expected}）"
+
+
+# ===== 66 复核收口：非哈希值 / 非有限 returns / 非字符串顶层键 =====
+
+
+@pytest.mark.parametrize("value", ["[pending]", "{pending: true}", "1", "null"])
+def test_non_string_l5_status_keeps_json_cli_alive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    path = _write(
+        tmp_path,
+        _mutate('l5_entry_exit_status: "pending"', f"l5_entry_exit_status: {value}"),
+    )
+
+    with _validator() as module:
+        code = module.main(["--json", str(path)])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["ok"] is False
+    assert any("l5_entry_exit_status" in item for item in payload["errors"]), payload["errors"]
+
+
+@pytest.mark.parametrize("value", [".nan", ".inf", "-.inf"])
+def test_non_finite_returns_keeps_json_cli_alive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    path = _write(tmp_path, _mutate("returns: [-12.5, 3.2]", f"returns: [-12.5, {value}]"))
+
+    with _validator() as module:
+        code = module.main(["--json", str(path)])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["ok"] is False
+    assert any("returns" in item for item in payload["errors"]), payload["errors"]
+
+
+def test_top_level_non_string_key_keeps_json_cli_alive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write(tmp_path, _VALID + "\n2026:\n  matched: [x]\n")
+
+    with _validator() as module:
+        code = module.main(["--json", str(path)])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert payload["ok"] is False
+    assert any("顶层键" in item and "2026" in item for item in payload["errors"]), payload["errors"]
