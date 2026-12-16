@@ -3014,3 +3014,35 @@ def test_missing_source_retry_success_clears_cooldown_state(news_db, monkeypatch
     )
     assert doc["dates"][day] == "已入库"
     assert day not in doc.get("missing_retries", {})
+
+
+def test_post_vision_clamps_request_timeout_to_remaining_budget(monkeypatch):
+    from app.news import etf_flow as ef
+
+    clock = {"t": 100.0}
+    monkeypatch.setattr(ef.time, "monotonic", lambda: clock["t"])
+    captured = []
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"ok": True}
+
+    class Capture:
+        def post(self, url, headers=None, json=None, timeout=None):
+            captured.append(timeout)
+            return Resp()
+
+    payload = ef._post_vision(Capture(), {"model": "test-model"}, "test-key", deadline=130.0)
+    assert payload == {"ok": True}
+    assert len(captured) == 1
+    timeout = captured[0]
+    assert timeout is not ef.VISION_HTTP_TIMEOUT
+    assert timeout.read <= 30.0
+    assert timeout.connect <= 10.0
+    assert timeout.write <= 30.0
+    assert timeout.pool <= 10.0

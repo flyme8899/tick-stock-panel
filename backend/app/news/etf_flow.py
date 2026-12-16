@@ -2854,19 +2854,33 @@ def _page_client() -> httpx.Client:
     return httpx.Client(timeout=PAGE_FETCH_TIMEOUT, follow_redirects=False)
 
 
+def _vision_request_timeout(remaining: float | None) -> httpx.Timeout:
+    """按剩余预算收紧单次视觉请求超时；预算充足时沿用共享常量对象。"""
+    if remaining is None or remaining >= VISION_READ_TIMEOUT:
+        return VISION_HTTP_TIMEOUT
+    return httpx.Timeout(
+        connect=min(VISION_CONNECT_TIMEOUT, remaining),
+        read=min(VISION_READ_TIMEOUT, remaining),
+        write=min(VISION_WRITE_TIMEOUT, remaining),
+        pool=min(VISION_POOL_TIMEOUT, remaining),
+    )
+
+
 def _post_vision(
     client, body: dict, key: str, *, deadline: float | None = None,
 ) -> dict:
     attempts = VISION_TIMEOUT_RETRIES + 1
     for attempt in range(attempts):
-        if _deadline_expired(deadline):
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
             raise ExtractBudgetExceededError("单次抽取超出总时长预算")
+        request_timeout = _vision_request_timeout(remaining)
         try:
             response = client.post(
                 f"{vision_base_url()}/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                 json=body,
-                timeout=VISION_HTTP_TIMEOUT,
+                timeout=request_timeout,
             )
             raiser = getattr(response, "raise_for_status", None)
             if raiser:

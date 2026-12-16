@@ -234,3 +234,42 @@ def test_news_health_exposes_safe_scheduler_summary(monkeypatch: pytest.MonkeyPa
     assert body["scheduler"]["etf_worker_running"] is False
     assert "sources" in body["scheduler"]
     assert "data_dir" not in resp.text.lower()
+
+
+def test_etf_flow_time_budget_pending_is_soft_and_keeps_pending_cadence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [datetime(2026, 10, 9, 10, 0, tzinfo=CN_TZ)]
+    monkeypatch.setattr(sch, "cn_now", lambda: clock[0])
+    monkeypatch.setattr(sch, "SOURCE_STARTUP_STAGGER_S", 0.0)
+    monkeypatch.setattr(sch, "source_enabled", lambda source: source == "etf_flow")
+    _quiet_scheduler(monkeypatch)
+    calls: list[str] = []
+
+    def run_due(source: str) -> dict:
+        calls.append(source)
+        return {
+            "error": "单次抽取超出总时长预算",
+            "pending": True,
+            "outcome": "time_budget",
+        }
+
+    monkeypatch.setattr(sch, "run_due", run_due)
+    sched = sch.NewsScheduler()
+    try:
+        for offset in range(3):
+            clock[0] = datetime(2026, 10, 9, 10, 0, offset, tzinfo=CN_TZ)
+            sched._next["etf_flow"] = 0.0
+            sched._run_iteration(clock[0])
+            assert _wait_for(lambda: not sched.status()["etf_worker_running"])
+            assert sched._next["etf_flow"] == clock[0].timestamp() + 30 * 60
+    finally:
+        sched.stop()
+    assert calls == ["etf_flow", "etf_flow", "etf_flow"]
+    status = sched.status()
+    stats = status["sources"]["etf_flow"]
+    assert stats["last_ok"] is True
+    assert stats["last_outcome"] == "time_budget"
+    assert stats["consecutive_failures"] == 0
+    assert stats["circuit_open"] is False
+    assert "etf_flow" not in sched._open_until

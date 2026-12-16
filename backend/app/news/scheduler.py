@@ -109,6 +109,10 @@ def _result_failed(result: object) -> bool:
     """采集返回了错误且不是显式 skipped 时算一次失败。"""
     if not isinstance(result, dict) or result.get("skipped"):
         return False
+    # 单次抽取软预算耗尽（pending=True）是等待下一次 pending 轮询的软状态，
+    # 不计连续失败、不触发熔断；last_outcome 仍保留 time_budget 便于观测。
+    if result.get("pending") and _safe_outcome(result.get("outcome")) == "time_budget":
+        return False
     return bool(result.get("error"))
 
 
