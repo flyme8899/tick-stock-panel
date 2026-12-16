@@ -278,7 +278,7 @@ curl -H "Authorization: Bearer tsp_xxxx" \
 ```
 
 - **认证通道与面板密码并行**: 带 `Authorization: Bearer` 走 Token 网关(scope 校验 + 限流),不带则走原有密码会话 —— 面板与外部调用互不影响;
-- **限流**: 每 Token 默认 120 次/分钟(滑动窗口,`OPEN_API_RATE_LIMIT_PER_MIN` 环境变量可调 1–10000),响应带 `X-RateLimit-Remaining` / `X-RateLimit-Limit` 头,超限返回 429 + `Retry-After`;
+- **限流**: 每 Token 默认 120 次/分钟(滑动窗口,`OPEN_API_RATE_LIMIT_PER_MIN` 环境变量可调 1–10000),响应带 `X-RateLimit-Remaining` / `X-RateLimit-Limit` 头,超限返回 429 + `Retry-After`;**重计算端点** (`run:backtest`: `/api/screener/run*`、`/api/backtest/run`、因子/策略回测) 另有单 Token 并发上限(默认 1,`OPEN_API_HEAVY_CONCURRENCY` 可调 1–2),超限返回 429 + `Retry-After: 1`;
 - **错误语义**: 401 Token 无效或已吊销 / 403 权限不足或该接口未开放 / 429 超限;
 - **CORS 全开**(自托管场景),浏览器直连亦可。
 

@@ -38,6 +38,10 @@ from app.services.ext_pull import _request_json, fetch_and_ingest, pull_schedule
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/ext-data", tags=["ext-data"])
 
+# 程序化 JSON 写入边界：单批行数 + 单请求体字节数双上限（超大 JSON 不落内存/parquet）。
+MAX_INGEST_ROWS = 5000
+MAX_INGEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+
 
 # ---------------------------------------------------------------------------
 # Pydantic 模型
@@ -72,7 +76,93 @@ class UpdateExtReq(BaseModel):
 class IngestReq(BaseModel):
     """JSON 批量写入请求。"""
     date: str | None = None          # YYYY-MM-DD，不传默认今天
-    rows: list[dict] = Field(..., min_length=1)
+    rows: list[dict] = Field(..., min_length=1, max_length=MAX_INGEST_ROWS)
+
+
+class IngestBodyLimitMiddleware:
+    """ASGI 中间件：限制 POST /api/ext-data/<id>/ingest 请求体字节数。
+
+    优先按 Content-Length 快速拒绝；对 chunked（无 Content-Length）请求在
+    receive 上累计字节，超限抛内部异常并返回 413 JSON。仅匹配 ingest 路径，
+    不触碰其它端点，也不读/记录请求体内容。
+    """
+
+    def __init__(self, app, *, max_bytes: int = MAX_INGEST_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = int(max_bytes)
+
+    @staticmethod
+    def _is_target(scope: dict) -> bool:
+        if scope.get("type") != "http" or str(scope.get("method", "")).upper() != "POST":
+            return False
+        path = str(scope.get("path") or "")
+        return path.startswith("/api/ext-data/") and path.endswith("/ingest")
+
+    async def _send_too_large(self, send) -> None:
+        payload = json.dumps(
+            {
+                "detail": (
+                    f"请求体过大：上限 {self.max_bytes} 字节"
+                    f"（单批最多 {MAX_INGEST_ROWS} 行）"
+                )
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": payload})
+
+    async def __call__(self, scope, receive, send):
+        if not self._is_target(scope):
+            await self.app(scope, receive, send)
+            return
+        raw_len = None
+        for key, value in scope.get("headers") or []:
+            if key.lower() == b"content-length":
+                raw_len = value.decode("ascii", errors="ignore")
+                break
+        if raw_len is not None:
+            try:
+                declared = int(raw_len)
+            except ValueError:
+                declared = None
+            if declared is not None and declared > self.max_bytes:
+                await self._send_too_large(send)
+                return
+
+        received = 0
+        response_started = False
+
+        class _BodyTooLarge(Exception):
+            pass
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b"") or b"")
+                if received > self.max_bytes:
+                    raise _BodyTooLarge()
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLarge:
+            if response_started:
+                raise
+            await self._send_too_large(send)
 
 
 class PullAuthReq(BaseModel):
@@ -976,6 +1066,21 @@ async def upload_data(
 @router.post("/{config_id}/ingest")
 def ingest_data(request: Request, config_id: str, body: IngestReq):
     """通过 JSON 接口批量写入扩展数据。"""
+    headers = getattr(request, "headers", None)
+    raw_len = headers.get("content-length") if headers is not None else None
+    if raw_len is not None:
+        try:
+            declared = int(raw_len)
+        except ValueError:
+            declared = None
+        if declared is not None and declared > MAX_INGEST_BODY_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"请求体过大：上限 {MAX_INGEST_BODY_BYTES} 字节"
+                    f"（单批最多 {MAX_INGEST_ROWS} 行）"
+                ),
+            )
     store = _store(request)
     config = store.get(config_id)
     if not config:

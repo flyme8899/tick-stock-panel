@@ -44,7 +44,9 @@ class _Recorder:
 def srv(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TSP_TOKEN", "tsp_test_token")
     monkeypatch.setenv("TSP_BASE", "http://panel.test")
-    monkeypatch.setenv("TSP_SCOPES", "read:market,read:ext,read:analysis,run:backtest")
+    monkeypatch.setenv(
+        "TSP_SCOPES", "read:market,read:ext,read:analysis,run:backtest,write:ext"
+    )
     # reload 会新建 httpx.Client：先关旧的，避免每次 fixture 泄漏一个连接池
     server._client.close()
     module = importlib.reload(server)
@@ -245,3 +247,52 @@ def test_call_http_error_returns_readable_error(srv) -> None:
     out = module.get_market_overview()
     assert out.startswith("连接失败")
     assert "boom" in out
+
+
+def test_query_ext_table_schema_and_limit_bounds(srv) -> None:
+    module, recorder = srv
+
+    tools = asyncio.run(module.mcp.list_tools())
+    tool = next(item for item in tools if item.name == "query_ext_table")
+    props = tool.input_schema["properties"]
+    assert props["limit"]["type"] == "integer"
+    assert props["limit"]["minimum"] == 1
+    assert props["limit"]["maximum"] == 200
+    assert props["limit"]["default"] == 20
+
+    module.query_ext_table("hot", filter="code:000001", limit=200)
+    call = recorder.calls[-1]
+    assert call["method"] == "GET"
+    assert call["path"] == "/api/ext-data/hot/rows"
+    assert call["kwargs"]["params"] == {"limit": 200, "filter": "code:000001"}
+
+    module.query_ext_table("hot")
+    assert recorder.calls[-1]["kwargs"]["params"] == {"limit": 20}
+
+    calls_before = len(recorder.calls)
+    for bad in (0, -1, 201, 10_000):
+        out = module.query_ext_table("hot", limit=bad)
+        assert "1..200" in out
+    assert len(recorder.calls) == calls_before
+
+
+def test_write_ext_rows_limit_and_schema(srv) -> None:
+    module, recorder = srv
+
+    tools = asyncio.run(module.mcp.list_tools())
+    tool = next(item for item in tools if item.name == "write_ext_rows")
+    props = tool.input_schema["properties"]
+    assert props["rows"]["type"] == "array"
+    assert props["rows"].get("maxItems") == 1000
+
+    rows = [{"symbol": "000001.SZ", "heat": 1.0}]
+    module.write_ext_rows("hot", rows=rows)
+    call = recorder.calls[-1]
+    assert call["method"] == "POST"
+    assert call["path"] == "/api/ext-data/hot/ingest"
+    assert call["kwargs"]["json"] == {"rows": rows}
+
+    calls_before = len(recorder.calls)
+    too_many = module.write_ext_rows("hot", rows=[{}] * 1001)
+    assert "1000" in too_many and "分批" in too_many
+    assert len(recorder.calls) == calls_before
