@@ -3,7 +3,7 @@
  * AI 助手客户端迁移到统一请求层（lib/api.ts）的行为契约。
  *
  * 覆盖:
- * - 普通 JSON 查询/动作确认拿到 30s 超时、统一错误解析与 toast；
+ * - 普通 JSON 查询/动作确认拿到 30s 超时、统一错误解析（默认静默，不弹全局 toast）；
  * - 401 静默（ApiError.status=401，不弹 toast）；
  * - NDJSON 流式对话不被 JSON request() 吃掉，保留跨块行拼接与尾行解析；
  * - 流式错误走统一错误处理，且调用方 AbortSignal 原样传递。
@@ -80,7 +80,8 @@ it('状态查询默认 30s 超时并抛出 ApiError', async () => {
   expect(err).toBeInstanceOf(ApiError)
   expect((err as ApiError).status).toBe(0)
   expect((err as ApiError).message).toBe('请求超时（30s）· /api/custom/assistant/status')
-  expect(toast).toHaveBeenCalledWith('请求超时（30s）· /api/custom/assistant/status', 'error')
+  // 助手客户端默认 quiet: true，错误交给会话内联错误消息展示，不叠加全局 toast
+  expect(toast).not.toHaveBeenCalled()
 })
 
 it('401 抛出 ApiError(status=401) 且不弹 toast', async () => {
@@ -126,7 +127,7 @@ it('动作确认 POST JSON 走统一请求并消费 JSON 响应', async () => {
   expect(init.signal).toBeInstanceOf(AbortSignal)
 })
 
-it('动作确认失败时弹出后端 detail 并抛出 ApiError', async () => {
+it('动作确认失败时静默抛出 ApiError（不弹全局 toast）', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(
     JSON.stringify({ detail: '确认请求不存在或已过期' }),
     { status: 404, headers: { 'content-type': 'application/json' } },
@@ -137,7 +138,7 @@ it('动作确认失败时弹出后端 detail 并抛出 ApiError', async () => {
     message: '确认请求不存在或已过期',
     status: 404,
   })
-  expect(toast).toHaveBeenCalledWith('确认请求不存在或已过期', 'error')
+  expect(toast).not.toHaveBeenCalled()
 })
 
 it('assistantChatStream 保留 NDJSON 跨块流式解析，且通过统一请求层', async () => {
@@ -184,7 +185,7 @@ it('assistantChatStream 原样传递调用方 AbortSignal', async () => {
   expect(seenSignal).toBe(controller.signal)
 })
 
-it('assistantChatStream 非 2xx 走统一错误解析与提示，不进入流解析', async () => {
+it('assistantChatStream 非 2xx 走统一错误解析并静默，不进入流解析', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(
     JSON.stringify({ detail: '模型未配置' }),
     { status: 500, headers: { 'content-type': 'application/json' } },
@@ -200,5 +201,5 @@ it('assistantChatStream 非 2xx 走统一错误解析与提示，不进入流解
   }
   expect(caught).toBeInstanceOf(ApiError)
   expect(caught).toMatchObject({ message: '模型未配置', status: 500 })
-  expect(toast).toHaveBeenCalledWith('模型未配置', 'error')
+  expect(toast).not.toHaveBeenCalled()
 })

@@ -3,7 +3,7 @@
  * DSA 客户端迁移到统一请求层（lib/api.ts）的行为契约。
  *
  * 覆盖:
- * - 普通 JSON 请求拿到 30s 超时、统一的错误解析与 toast；
+ * - 普通 JSON 请求拿到 30s 超时、统一的错误解析（客户端默认静默，不弹全局 toast）；
  * - 401 静默（只抛 DsaError(status=401)，不弹 toast，交给全局认证拦截）；
  * - 长耗时上游前缀（analysis/agent/screening/backtest/intelligence）放宽超时；
  * - 分享图二进制路径使用统一超时 helper，不按 JSON 解析。
@@ -68,7 +68,8 @@ it('普通 JSON 请求默认 30s 超时，并抛出带路径的 DsaError', async
   expect(err).toBeInstanceOf(DsaError)
   expect((err as DsaError).status).toBe(0)
   expect((err as DsaError).message).toBe('请求超时（30s）· /api/dsa/status')
-  expect(toast).toHaveBeenCalledWith('请求超时（30s）· /api/dsa/status', 'error')
+  // 客户端默认 quiet: true，超时错误交给组件内联错误态展示，不叠加全局 toast
+  expect(toast).not.toHaveBeenCalled()
 })
 
 it('成功响应经统一请求层解析并带默认超时 signal', async () => {
@@ -96,14 +97,28 @@ it('401 保持 DsaError 状态且静默（不弹 toast，交给全局认证拦�
   expect(init.signal).toBeInstanceOf(AbortSignal)
 })
 
-it('非 401 错误把后端 detail 弹出 toast，并映射为 DsaError', async () => {
+it('非 401 错误默认静默映射为 DsaError（不弹全局 toast，交给内联 UI）', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(
     JSON.stringify({ detail: '决策服务未连接' }),
     { status: 503, headers: { 'content-type': 'application/json' } },
   )))
 
   await expect(fetchDsaStatus()).rejects.toMatchObject({ name: 'DsaError', message: '决策服务未连接', status: 503 })
-  expect(toast).toHaveBeenCalledWith('决策服务未连接', 'error')
+  expect(toast).not.toHaveBeenCalled()
+})
+
+it('dsaUpstream 允许调用方显式 quiet:false 覆盖默认静默', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(
+    JSON.stringify({ detail: '上游失败' }),
+    { status: 500, headers: { 'content-type': 'application/json' } },
+  )))
+
+  await expect(dsaUpstream('health', { quiet: false })).rejects.toMatchObject({
+    name: 'DsaError',
+    message: '上游失败',
+    status: 500,
+  })
+  expect(toast).toHaveBeenCalledWith('上游失败', 'error')
 })
 
 it('dsaUpstream 对长耗时前缀放宽到 130s（30s 不中断），普通前缀仍 30s', async () => {
@@ -156,4 +171,5 @@ it('fetchShareImage 的分享图预算放宽到 100s（后端代理 90s + 缓冲
   const err = (state.value as { err: unknown }).err
   expect(err).toBeInstanceOf(DsaError)
   expect((err as DsaError).message).toContain('请求超时（100s）')
+  expect(toast).not.toHaveBeenCalled()
 })

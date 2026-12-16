@@ -149,23 +149,43 @@ it('改动清单取数机制可用（git 可调用；不要求工作树非空）
  * DSA 拍则改由它自己那套边界测(gdsaledgerIsolation)守。这样红线不丢, 也不会
  * 因为下一拍碰了 DSA 就红。
  */
-const DSA_SCOPED_BATCHES = ['20261026gdsaledger', 'fix/20261026gdsaledger', '20261025gdsa2', '20261025gdsa', '20261026gdsaux', 'fix/20261026gdsaux', '20261026gdsasec', 'fix/20261026gdsasec', '20261027gargsnap', 'fix/20261027gargsnap', 'feat/p1-frontend-eslint-unified-client']
+const DSA_SCOPED_BATCHES = ['20261026gdsaledger', 'fix/20261026gdsaledger', '20261025gdsa2', '20261025gdsa', '20261026gdsaux', 'fix/20261026gdsaux', '20261026gdsasec', 'fix/20261026gdsasec', '20261027gargsnap', 'fix/20261027gargsnap']
 
-function currentBatchIsDsaScoped(): boolean {
+/**
+ * 仅放宽前端 `custom/dsa` 零碰检查的批次。
+ *
+ * Batch 2C 只迁移前端 `custom/dsa/client.ts`，完全不涉及后端 DSA 路由，
+ * 因此不能进入 `DSA_SCOPED_BATCHES` —— 否则会连带放宽
+ * `backend/app/custom/dsa/routes.py` 的零碰保护。
+ */
+const FRONTEND_DSA_SCOPED_BATCHES = ['feat/p1-frontend-eslint-unified-client']
+
+function currentBatchMatches(batches: string[]): boolean {
   // 分支名比 commit subject 可靠：工作树在提交之前，HEAD 还停在上一拍。
   try {
     const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' })
     const subject = execFileSync('git', ['log', '-1', '--format=%s', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' })
     const haystack = `${branch}\n${subject}`
-    return DSA_SCOPED_BATCHES.some(batch => haystack.includes(batch))
+    return batches.some(batch => haystack.includes(batch))
   } catch {
     return false
   }
 }
 
+function currentBatchIsDsaScoped(): boolean {
+  return currentBatchMatches(DSA_SCOPED_BATCHES)
+}
+
+it('前端专用批次不进入后端 DSA 拍名单（routes.py 零碰保护保持严格）', () => {
+  for (const batch of FRONTEND_DSA_SCOPED_BATCHES) {
+    expect(DSA_SCOPED_BATCHES).not.toContain(batch)
+  }
+})
+
 it('非 DSA 拍对 custom/dsa 零碰（DSA 拍改由自己的边界测守）', () => {
-  if (currentBatchIsDsaScoped()) {
+  if (currentBatchIsDsaScoped() || currentBatchMatches(FRONTEND_DSA_SCOPED_BATCHES)) {
     // DSA 拍不适用这条；它有自己的 gdsaledgerIsolation 在守边界。
+    // 前端专用批次只放宽这一条前端检查，后端路由保护仍走 currentBatchIsDsaScoped()。
     return
   }
   const touched = changedFiles().filter(f => f.startsWith('frontend/src/custom/dsa/'))
@@ -273,6 +293,7 @@ it('非 DSA 拍不碰 DSA 后端的定时/代理/路由文件', () => {
   // 谁都不该为了自己的功能顺手改。
   const files = changedFiles()
   const banned = ['schedule.py', 'backend/app/custom/dsa/proxy.py']
+  // 前端专用批次(FRONTEND_DSA_SCOPED_BATCHES)不在此判断内，routes.py 对其保持零碰
   if (!currentBatchIsDsaScoped()) {
     banned.push('backend/app/custom/dsa/routes.py')
   }

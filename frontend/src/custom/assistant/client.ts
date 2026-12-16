@@ -3,6 +3,7 @@
  *
  * 普通 JSON 请求复用 `lib/api.ts` 的统一 `request()`；NDJSON 对话流走
  * `requestRaw()`（同一套超时/401/错误解析，但保留流式 body 读取）。
+ * 客户端统一传 quiet: true：助手 UI 自带会话内错误态，避免与全局 toast 双报。
  * 协议与后端 `app/custom/assistant/__init__.py` 的注释一一对应; 未知事件类型
  * (如 ping)静默忽略。
  */
@@ -65,17 +66,18 @@ export interface AssistantContext {
 }
 
 export function fetchAssistantStatus(): Promise<AssistantStatus> {
-  return request<AssistantStatus>('/api/custom/assistant/status')
+  return request<AssistantStatus>('/api/custom/assistant/status', { quiet: true })
 }
 
 export function fetchAssistantSuggests(): Promise<QuickSuggest[]> {
-  return request<{ suggests: QuickSuggest[] }>('/api/custom/assistant/suggests')
+  return request<{ suggests: QuickSuggest[] }>('/api/custom/assistant/suggests', { quiet: true })
     .then(body => body.suggests)
 }
 
 /** 动作工具确认卡回调: approve=false 拒绝执行(后端超时同样视为拒绝)。 */
 export async function decideAssistantAction(callId: string, approve: boolean): Promise<void> {
   await request<unknown>(`/api/custom/assistant/actions/${callId}/decision`, {
+    quiet: true,
     method: 'POST',
     body: JSON.stringify({ approve }),
   })
@@ -87,6 +89,7 @@ export async function* assistantChatStream(
   signal?: AbortSignal,
 ): AsyncGenerator<AssistantEvent> {
   const res = await requestRaw('/api/custom/assistant/chat', {
+    quiet: true,
     method: 'POST',
     body: JSON.stringify(body),
     signal,

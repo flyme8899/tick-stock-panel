@@ -50,10 +50,14 @@ function messageFrom(data: unknown, fallback: string): string {
   return fallback
 }
 
-/** 统一请求层抛 ApiError；对外保持 DsaError 契约（name / status / message）。 */
+/**
+ * 统一请求层抛 ApiError；对外保持 DsaError 契约（name / status / message）。
+ * 默认 quiet: true —— dsa 相关组件自带内联错误态，不再叠加全局 toast；
+ * 调用方仍可通过 init.quiet=false 显式恢复统一 toast。
+ */
 async function dsaRequest<T>(path: string, init?: RequestOptions): Promise<T> {
   try {
-    return await request<T>(path, init)
+    return await request<T>(path, { ...init, quiet: init?.quiet ?? true })
   } catch (error) {
     if (error instanceof ApiError) throw new DsaError(error.message, error.status)
     throw error
@@ -263,6 +267,7 @@ export async function fetchShareImage(recordId: string): Promise<string> {
   let res: Response
   try {
     res = await requestRaw(`/api/dsa/upstream/history/${encodeURIComponent(recordId)}/share-image`, {
+      quiet: true,
       timeoutMs: DSA_SHARE_IMAGE_TIMEOUT_MS,
     })
   } catch (error) {
