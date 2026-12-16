@@ -334,3 +334,15 @@ it('信息栏把含 HTML 的 date 转义，不产生真实 DOM 元素', async ()
   expect(host.innerHTML).toContain('&lt;img')
   expect((window as unknown as { __xss?: unknown }).__xss).toBeUndefined()
 })
+
+it('信息栏 date 缺失时按空串处理，不因 escapeHtml 抛错', async () => {
+  const base = rows(10).slice(0, 2)
+  const data = [base[0], { ...base[1], date: null as unknown as string }]
+
+  await act(async () => root.render(
+    <EChartsCandlestick data={data} symbol="600000" height={400} visibleBars="all" />,
+  ))
+
+  expect(host.textContent).toContain('10.00')
+  expect(host.textContent).not.toContain('null')
+})

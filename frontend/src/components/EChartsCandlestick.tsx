@@ -76,7 +76,7 @@ export const KLINE_OVERLAY_BAND = 0.2
 
 /** 信息栏走 innerHTML，数据字段（如 date）必须先转义。 */
 function escapeHtml(value: string): string {
-  return value.replace(/[&<>'"]/g, char => ({
+  return String(value ?? '').replace(/[&<>'"]/g, char => ({
     '&': '&amp;',
     '<': '&lt;',
     '>': '&gt;',
