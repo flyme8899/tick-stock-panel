@@ -20,11 +20,15 @@ def health(request: Request) -> dict:
     except Exception:  # noqa: BLE001 — 探活永不 500；失败只降级为未运行
         scheduler_running = False
         scheduler_jobs = 0
+    try:
+        mode = tf_client.current_mode()
+    except Exception:  # noqa: BLE001 — 探测失败按未配置档降级，探活永不 500
+        mode = "none"
     return {
         "status": "ok",
         "version": __version__,
         # 三态: none(无key/无效) / free(免费key) / api_key(付费档)
-        "mode": tf_client.current_mode(),
+        "mode": mode,
         "scheduler_running": scheduler_running,
         "scheduler_jobs": scheduler_jobs,
         "indicators_ready": bool(getattr(request.app.state, "indicators_ready", False)),

@@ -1329,7 +1329,7 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
                             timezone="Asia/Shanghai"),
         id=REVIEW_JOB_ID,
         coalesce=True,
-        misfire_grace_time=120,
+        misfire_grace_time=7200,  # 复盘非关键, 允许 2 小时内补跑
         replace_existing=True,
     )
 
@@ -1361,7 +1361,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                             timezone="Asia/Shanghai"),
         id="pre_market_instruments",
         coalesce=True,
-        misfire_grace_time=120,
+        misfire_grace_time=1800,
         replace_existing=True,
     )
 
@@ -1396,7 +1396,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                             timezone="Asia/Shanghai"),
         id="daily_pipeline",
         coalesce=True,
-        misfire_grace_time=120,
+        misfire_grace_time=3600,
         replace_existing=True,
     )
 
@@ -1415,7 +1415,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                             timezone="Asia/Shanghai"),
         id="depth_finalize",
         coalesce=True,
-        misfire_grace_time=120,
+        misfire_grace_time=3600,
         replace_existing=True,
     )
 
@@ -1434,7 +1434,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=10, timezone="Asia/Shanghai"),
         id="hot_rank_preopen",
         coalesce=True,
-        misfire_grace_time=120,
+        misfire_grace_time=1800,
         replace_existing=True,
     )
     scheduler.add_job(
@@ -1442,7 +1442,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=6, timezone="Asia/Shanghai"),
         id="hot_rank_postclose",
         coalesce=True,
-        misfire_grace_time=120,
+        misfire_grace_time=3600,
         replace_existing=True,
     )
 
@@ -1473,7 +1473,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         trigger=IntervalTrigger(minutes=60),
         id="reprobe_capabilities",
         coalesce=True,
-        misfire_grace_time=120,
+        misfire_grace_time=600,
         replace_existing=True,
     )
 

@@ -89,7 +89,22 @@ def test_health_degrades_to_false_without_scheduler_and_never_leaks_exception() 
     assert "traceback" not in resp.text.lower()
 
 
-def test_start_scheduler_jobs_use_coalesce_and_120s_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_health_degrades_mode_probe_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.api import routes as core_routes
+
+    def _boom():
+        raise RuntimeError("/secret/mode/path")
+
+    monkeypatch.setattr(core_routes.tf_client, "current_mode", _boom)
+    resp = _health_client(indicators_ready=True).get("/health")
+    assert resp.status_code == 200
+    assert resp.json()["mode"] == "none"
+    assert "/secret/mode/path" not in resp.text
+
+
+def test_start_scheduler_jobs_keep_coalesce_and_original_misfire_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     created: list = []
 
     class _FakeTimer:
@@ -106,6 +121,13 @@ def test_start_scheduler_jobs_use_coalesce_and_120s_grace(monkeypatch: pytest.Mo
             self.started = True
 
     monkeypatch.setattr(daily_pipeline.threading, "Timer", _FakeTimer)
+    from app.services import preferences
+
+    monkeypatch.setattr(
+        preferences,
+        "get_review_schedule",
+        lambda: {"enabled": True, "hour": 15, "minute": 40},
+    )
     fake_repo = object()
 
     async def _run():
@@ -116,18 +138,20 @@ def test_start_scheduler_jobs_use_coalesce_and_120s_grace(monkeypatch: pytest.Mo
             sched.shutdown(wait=False)
 
     jobs = asyncio.run(_run())
-    for job_id in (
-        "pre_market_instruments",
-        "daily_pipeline",
-        "depth_finalize",
-        "hot_rank_preopen",
-        "hot_rank_postclose",
-        "reprobe_capabilities",
-    ):
+    expected_grace = {
+        "pre_market_instruments": 1800,
+        "daily_pipeline": 3600,
+        "depth_finalize": 3600,
+        "hot_rank_preopen": 1800,
+        "hot_rank_postclose": 3600,
+        "reprobe_capabilities": 600,
+        daily_pipeline.REVIEW_JOB_ID: 7200,
+    }
+    for job_id, grace in expected_grace.items():
         job = jobs.get(job_id)
         assert job is not None, f"缺少调度任务 {job_id}; got {sorted(jobs)}"
         assert job.coalesce is True, job_id
-        assert job.misfire_grace_time == 120, job_id
+        assert job.misfire_grace_time == grace, job_id
 
     assert len(created) == 1
     timer = created[0]
