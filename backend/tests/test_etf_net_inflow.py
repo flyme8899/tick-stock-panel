@@ -865,3 +865,53 @@ def test_price_factor_without_share_jump_keeps_raw_change(tmp_path) -> None:
     _write_factor(tmp_path, code, ex, 2.0)
     assert _board_row(tmp_path, code)["change_1d"] == 50_000_000
     assert _change_row(tmp_path, code)["change_1d"] == 50_000_000
+
+
+def test_missing_authoritative_article_exposes_independent_derived_fields(tmp_path) -> None:
+    """权威领航者稿缺失时只加独立派生字段 + provenance，flow_net 仍为空。"""
+    code = "510300"
+    _write_shares(tmp_path, _iso(DAY0), [(code, 1_000_000_000)])
+    _write_shares(tmp_path, _iso(DAY1), [(code, 1_500_000_000)])
+    _write_close(tmp_path, _iso(DAY1), {code: 2.0})
+    _mark_trading(tmp_path, _iso(DAY0))
+    _mark_trading(tmp_path, _iso(DAY1))
+
+    row = _board_row(tmp_path, code)
+    assert row["flow_net"] is None
+    assert row["net_inflow_1d"] == pytest.approx(10.0)
+    assert row["derived_inflow_yi"] == pytest.approx(10.0)
+    assert row["derived_inflow_5d_yi"] is None
+    assert row["derived_inflow_20d_yi"] is None
+    assert row["derived_provenance"] == "fund_flow_shares_x_close"
+
+    payload = query.etf_shares(trade_date=_iso(DAY1), data_dir=tmp_path)
+    item = next(entry for entry in payload["items"] if entry["code"] == code)
+    assert item["flow_net"] is None
+    assert item["derived_inflow_yi"] == pytest.approx(10.0)
+    assert item["derived_provenance"] == "fund_flow_shares_x_close"
+
+
+def test_authoritative_article_is_not_overwritten_by_derived_fields(tmp_path) -> None:
+    code = "510300"
+    _write_shares(tmp_path, _iso(DAY0), [(code, 1_000_000_000)])
+    _write_shares(tmp_path, _iso(DAY1), [(code, 1_500_000_000)])
+    _write_close(tmp_path, _iso(DAY1), {code: 2.0})
+    _mark_trading(tmp_path, _iso(DAY0))
+    _mark_trading(tmp_path, _iso(DAY1))
+    _insert_article(
+        tmp_path,
+        _iso(DAY1),
+        [{"name": "沪深300ETF", "code": code, "net_1d": 13.0, "net_5d": 5.0, "net_20d": 7.0}],
+        source_id="netease:authority",
+    )
+
+    row = _board_row(tmp_path, code)
+    assert row["flow_net"] == pytest.approx(13.0)
+    assert row["flow_net_5d"] == pytest.approx(5.0)
+    assert row["flow_net_20d"] == pytest.approx(7.0)
+    assert row["net_inflow_1d"] == pytest.approx(10.0)
+    assert row["derived_inflow_yi"] is None
+    assert row["derived_inflow_5d_yi"] is None
+    assert row["derived_inflow_20d_yi"] is None
+    assert row["derived_provenance"] is None
+    assert row["flow_diverged"] is True

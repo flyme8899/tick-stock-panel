@@ -2821,3 +2821,196 @@ def test_printed_month_day_survives_vision_parse_and_store(news_db):
     with pytest.raises(DateReviewError, match="待核对"):
         _store_page(Split(media=""), clash, root=news_db, discover_via="manual_url")
     assert get_store()._conn.execute("SELECT COUNT(*) FROM news_items").fetchone()[0] == 1
+
+
+def test_call_vision_stops_remaining_images_when_total_budget_exhausted(monkeypatch):
+    from app.news import etf_flow as ef
+
+    clock = {"t": 100.0}
+    monkeypatch.setattr(ef.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(ef, "EXTRACT_TIME_BUDGET_S", 5.0)
+    monkeypatch.setattr(ef, "vision_api_key", lambda: "vision-test-key")
+    calls: list[str] = []
+
+    def fake_batch(client, images, key, *, deadline=None):
+        calls.append(images[0])
+        clock["t"] += 6.0
+        return {
+            "trade_date": "",
+            "unit": "亿元",
+            "overview": {"net_1d": 1.0, "net_5d": None, "net_20d": None},
+            "broad_index": [],
+            "categories": [],
+            "etfs": [],
+        }, False
+
+    monkeypatch.setattr(ef, "_vision_batch", fake_batch)
+    with pytest.raises(ef.ExtractBudgetExceededError, match="预算"):
+        ef._call_vision(
+            object(),
+            ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"],
+        )
+    assert calls == ["https://nimg.ws.126.net/a.jpg"]
+
+
+def test_post_vision_budget_prevents_retry_sleep(monkeypatch):
+    from app.news import etf_flow as ef
+
+    clock = {"t": 100.0}
+    monkeypatch.setattr(ef.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(
+        ef.time,
+        "sleep",
+        lambda seconds: (_ for _ in ()).throw(AssertionError(f"should not sleep {seconds}")),
+    )
+
+    class Slow:
+        def post(self, *args, **kwargs):
+            raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(ef.ExtractBudgetExceededError):
+        ef._post_vision(Slow(), {}, "test-key", deadline=101.0)
+
+
+def test_collect_etf_flow_time_budget_returns_pending(news_db, monkeypatch):
+    from app.news import etf_flow as ef
+
+    def exhausted(*args, **kwargs):
+        raise ef.ExtractBudgetExceededError("单次抽取超出总时长预算")
+
+    monkeypatch.setattr(ef, "_pull", exhausted)
+    result = _collect(
+        Client(media=""), news_db, MONDAY,
+        today_trading=True, yesterday_trading=True,
+    )
+    assert result["pending"] is True
+    assert result["outcome"] == "time_budget"
+    assert "预算" in result["error"]
+
+
+def test_backfill_time_budget_defers_day(news_db, monkeypatch):
+    from app.news import etf_flow as ef
+
+    day = "2026-10-09"
+    ref = ArticleRef(
+        "budget-id",
+        "10月9日ETF基金申购和赎回",
+        "https://www.163.com/dy/article/BUDGETID.html",
+        datetime(2026, 10, 10, 8, 0, tzinfo=CN_TZ),
+        "netease",
+    )
+    monkeypatch.setattr(ef, "_netease_refs", lambda client: ([ref], None))
+    monkeypatch.setattr(
+        ef,
+        "_ingest_ref",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            ef.ExtractBudgetExceededError("单次抽取超出总时长预算")
+        ),
+    )
+    summary = ef.backfill_etf_flow(
+        Client(media=""),
+        dates=[day],
+        now=datetime(2026, 10, 10, 9, 0, tzinfo=CN_TZ),
+        data_dir=news_db,
+    )
+    assert summary["deferred"] == [day]
+    assert summary["errors"] == []
+    assert summary["missing"] == []
+
+
+def test_missing_source_same_day_cooldown_retries_and_limits(news_db, monkeypatch):
+    from app.news import etf_flow as ef
+
+    base = datetime(2026, 10, 10, 10, 0, tzinfo=CN_TZ)
+    day = "2026-10-10"
+    calls: list[str] = []
+
+    def no_refs(client):
+        calls.append("refs")
+        return ([], None)
+
+    monkeypatch.setattr(ef, "_netease_refs", no_refs)
+    monkeypatch.setattr(ef, "_search_wechat_archive", lambda *args, **kwargs: (None, False))
+
+    first = ef.backfill_etf_flow(
+        Client(media=""), dates=[day], now=base, data_dir=news_db,
+    )
+    assert first["missing"] == [day]
+    status_path = Path(news_db) / "news" / "etf_flow_backfill.json"
+    doc = json.loads(status_path.read_text(encoding="utf-8"))
+    assert doc["dates"][day] == ef.MISSING_SOURCE
+    assert doc["missing_retries"][day]["recorded_date"] == "2026-10-10"
+    assert doc["missing_retries"][day]["retries"] == 0
+
+    calls.clear()
+    within = ef.backfill_etf_flow(
+        Client(media=""), dates=[day], now=base + timedelta(hours=1), data_dir=news_db,
+    )
+    assert within["skipped"] == [day]
+    assert within["missing"] == []
+    assert calls == []
+
+    calls.clear()
+    retry1 = ef.backfill_etf_flow(
+        Client(media=""), dates=[day],
+        now=base + timedelta(hours=2, seconds=1), data_dir=news_db,
+    )
+    assert retry1["missing"] == [day] and retry1["skipped"] == []
+    assert calls == ["refs"]
+    doc = json.loads(status_path.read_text(encoding="utf-8"))
+    assert doc["missing_retries"][day]["retries"] == 1
+
+    retry2 = ef.backfill_etf_flow(
+        Client(media=""), dates=[day],
+        now=base + timedelta(hours=4, seconds=2), data_dir=news_db,
+    )
+    assert retry2["missing"] == [day]
+    doc = json.loads(status_path.read_text(encoding="utf-8"))
+    assert doc["missing_retries"][day]["retries"] == ef.MISSING_SOURCE_MAX_RETRIES
+
+    calls.clear()
+    limited = ef.backfill_etf_flow(
+        Client(media=""), dates=[day],
+        now=base + timedelta(hours=6, seconds=2), data_dir=news_db,
+    )
+    assert limited["skipped"] == [day]
+    assert calls == []
+
+    calls.clear()
+    next_day = ef.backfill_etf_flow(
+        Client(media=""), dates=[day],
+        now=base + timedelta(days=1), data_dir=news_db,
+    )
+    assert next_day["skipped"] == [day]
+    assert calls == []
+
+
+def test_missing_source_retry_success_clears_cooldown_state(news_db, monkeypatch):
+    from app.news import etf_flow as ef
+
+    base = datetime(2026, 10, 10, 10, 0, tzinfo=CN_TZ)
+    day = "2026-10-10"
+    monkeypatch.setattr(ef, "_netease_refs", lambda client: ([], None))
+    monkeypatch.setattr(ef, "_search_wechat_archive", lambda *args, **kwargs: (None, False))
+    ef.backfill_etf_flow(Client(media=""), dates=[day], now=base, data_dir=news_db)
+
+    ref = ArticleRef(
+        "retry-ok",
+        "10月10日ETF基金申购和赎回",
+        "https://www.163.com/dy/article/RETRYOK.html",
+        datetime(2026, 10, 10, 8, 0, tzinfo=CN_TZ),
+        "netease",
+    )
+    monkeypatch.setattr(ef, "_netease_refs", lambda client: ([ref], None))
+    monkeypatch.setattr(ef, "_ingest_ref", lambda *args, **kwargs: {"inserted": 1, "duplicate": 0})
+
+    summary = ef.backfill_etf_flow(
+        Client(media=""), dates=[day],
+        now=base + timedelta(hours=2, seconds=1), data_dir=news_db,
+    )
+    assert summary["inserted"] == 1
+    doc = json.loads(
+        (Path(news_db) / "news" / "etf_flow_backfill.json").read_text(encoding="utf-8")
+    )
+    assert doc["dates"][day] == "已入库"
+    assert day not in doc.get("missing_retries", {})

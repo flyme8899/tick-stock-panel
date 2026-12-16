@@ -55,6 +55,7 @@ import html
 import json
 import logging
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -132,6 +133,9 @@ VISION_HTTP_TIMEOUT = httpx.Timeout(
 # 读超时后再试这么多次。第一次失败等 1 秒，第二次等 2 秒。
 VISION_TIMEOUT_RETRIES = 2
 VISION_TIMEOUT_BACKOFF_SECONDS = 1.0
+# 单次抽取总时长预算（含多图视觉调用与重试）。预算耗尽优雅中止，
+# 由 collect/backfill 按 pending/deferred 处理，不把半成品当权威稿入库。
+EXTRACT_TIME_BUDGET_S = 360.0
 MAX_STORED_IMAGES = 12
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_BROAD = 20
@@ -245,6 +249,10 @@ class DateReviewError(ExtractFailedError):
 
 class VisionRequestTimeoutError(ExtractFailedError):
     """单张图的视觉请求超时，重试后仍失败。其余图片可以继续。"""
+
+
+class ExtractBudgetExceededError(ExtractFailedError):
+    """单次抽取超出总时长预算；本轮不写入，留给后续 pending/deferred 重试。"""
 
 
 class EmptyVisionError(ValueError):
@@ -852,6 +860,9 @@ def index_flow_refs(refs: list[ArticleRef]) -> dict[str, ArticleRef]:
 
 
 MISSING_SOURCE = "源缺失"
+# 当日 MISSING_SOURCE 的有限冷却重试：仅当日有效，冷却后可再探测有限次数。
+MISSING_SOURCE_RETRY_COOLDOWN_S = 2 * 3600
+MISSING_SOURCE_MAX_RETRIES = 2
 _BACKFILL_NAME = "etf_flow_backfill.json"
 _DISCOVERED_NAME = "etf_flow_discovered.json"
 _PROBE_NAME = "etf_flow_probe.json"
@@ -919,11 +930,13 @@ def backfill_etf_flow(
 
     先读网易号列表。列表目前包含早于 2026-07-08 的稿，这些日期不另设下限。
     列表里没有的日期再按标题搜微信归档。两边都没有文章时记「源缺失」，
-    默认不再重试。搜狗额度用尽时留到下次，不写成源缺失。
+    历史日期默认不再重试；记录当天的 MISSING_SOURCE 可按冷却窗口有限重试，
+    次数用尽后停止。搜狗额度用尽时留到下次，不写成源缺失。
     """
     now = (now or _cn_now()).astimezone(CN_TZ)
     root = data_dir or settings.data_dir
     status = _load_backfill_status(root)
+    retries = _load_missing_retries(root)
     stored = _stored_flow_dates()
     missing: list[str] = []
     deferred: list[str] = []
@@ -932,12 +945,33 @@ def backfill_etf_flow(
     inserted = 0
     duplicate = 0
     pending: list[str] = []
+    retrying: set[str] = set()
+    today = now.date().isoformat()
     for day in dates:
         if not _DATE_TEXT.match(day):
             errors.append(f"{day}: 日期格式应为 YYYY-MM-DD")
             continue
-        if day in stored or (not retry_missing and status.get(day) == MISSING_SOURCE):
+        if day in stored:
             skipped.append(day)
+            continue
+        if status.get(day) == MISSING_SOURCE and not retry_missing:
+            entry = retries.get(day) or {}
+            if str(entry.get("recorded_date") or "") != today:
+                skipped.append(day)
+                continue
+            try:
+                retry_count = int(entry.get("retries") or 0)
+            except (TypeError, ValueError):
+                retry_count = 0
+            if retry_count >= MISSING_SOURCE_MAX_RETRIES:
+                skipped.append(day)
+                continue
+            next_at = _parse_backfill_time(entry.get("next_retry_at"))
+            if next_at is not None and now < next_at:
+                skipped.append(day)
+                continue
+            retrying.add(day)
+            pending.append(day)
             continue
         pending.append(day)
     summary = {
@@ -974,7 +1008,9 @@ def backfill_etf_flow(
                         errors.append(f"{day}: {_public_error(netease_error)}")
                         deferred.append(day)
                         continue
-                    _remember_backfill(root, status, day, MISSING_SOURCE)
+                    _record_missing_retry(
+                        root, status, day, now, retried=day in retrying,
+                    )
                     missing.append(day)
                     continue
                 ref = found
@@ -984,6 +1020,10 @@ def backfill_etf_flow(
                 continue
             try:
                 saved = _ingest_ref(client, ref)
+            except ExtractBudgetExceededError:
+                logger.warning("ETF领航者回补 %s 超出单次抽取预算，留待下次", day)
+                deferred.append(day)
+                continue
             except Exception as exc:  # noqa: BLE001 — 单日失败不能挡住其余日期
                 errors.append(f"{day}: {_public_error(exc) or '采集失败'}")
                 continue
@@ -1051,24 +1091,100 @@ def _backfill_path(root: Path) -> Path:
 
 
 def _load_backfill_status(root: Path) -> dict[str, str]:
-    payload = _load_budget(_backfill_path(root))
+    payload = _load_backfill_document(root)
     raw = payload.get("dates")
     if not isinstance(raw, dict):
         return {}
     return {str(key): str(value) for key, value in raw.items() if _DATE_TEXT.match(str(key))}
 
 
-def _remember_backfill(root: Path, status: dict[str, str], day: str, value: str) -> None:
-    status[day] = value
+def _load_backfill_document(root: Path) -> dict:
+    payload = _load_budget(_backfill_path(root))
+    return payload if isinstance(payload, dict) else {}
+
+
+def _load_missing_retries(root: Path) -> dict[str, dict]:
+    raw = _load_backfill_document(root).get("missing_retries")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(key): dict(value)
+        for key, value in raw.items()
+        if _DATE_TEXT.match(str(key)) and isinstance(value, dict)
+    }
+
+
+def _write_backfill_document(
+    root: Path, status: dict[str, str], retries: dict[str, dict],
+) -> None:
+    payload: dict = {"dates": status}
+    if retries:
+        payload["missing_retries"] = retries
     path = _backfill_path(root)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({"dates": status}, ensure_ascii=False, indent=2),
+            json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except OSError as exc:
         logger.warning("ETF领航者回补状态写不进去: %s", _public_error(exc))
+
+
+def _remember_backfill(root: Path, status: dict[str, str], day: str, value: str) -> None:
+    status[day] = value
+    retries = _load_missing_retries(root)
+    if value != MISSING_SOURCE:
+        retries.pop(day, None)
+    _write_backfill_document(root, status, retries)
+
+
+def _parse_backfill_time(value: object) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=CN_TZ)
+    return moment.astimezone(CN_TZ)
+
+
+def _record_missing_retry(
+    root: Path,
+    status: dict[str, str],
+    day: str,
+    now: datetime,
+    *,
+    retried: bool,
+) -> None:
+    """记 MISSING_SOURCE 并维护当日有限冷却重试元数据（历史日期不自动重试）。"""
+    retries = _load_missing_retries(root)
+    entry = retries.get(day) or {}
+    today = now.date().isoformat()
+    prior_recorded = str(entry.get("recorded_date") or "")
+    if retried and prior_recorded == today:
+        try:
+            count = int(entry.get("retries") or 0) + 1
+        except (TypeError, ValueError):
+            count = 1
+    else:
+        count = 0
+    next_at = ""
+    if count < MISSING_SOURCE_MAX_RETRIES:
+        next_at = (
+            now + timedelta(seconds=max(0.0, MISSING_SOURCE_RETRY_COOLDOWN_S))
+        ).isoformat(timespec="seconds")
+    retries[day] = {
+        "recorded_date": today,
+        "retries": count,
+        "last_attempt_at": now.isoformat(timespec="seconds"),
+        "next_retry_at": next_at,
+    }
+    status[day] = MISSING_SOURCE
+    _write_backfill_document(root, status, retries)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1785,6 +1901,16 @@ def collect_etf_flow(
         return _captcha_result(now, root, expect, stat, exc)
     except DateReviewError as exc:
         return _date_review(now, root, expect, stat, exc)
+    except ExtractBudgetExceededError as exc:
+        message = _public_error(exc) or "单次抽取超出总时长预算"
+        logger.warning("ETF领航者抽取超出单次预算，留待下次: %s", message)
+        _mark_err(message)
+        _note_probe(root, request_ok=True, outcome="time_budget", stat=stat.isoformat())
+        if expect and _hard_deadline(now):
+            _alert(root, now.date(), EXTRACT_ALERT, kind="hard")
+        elif expect and _soft_due(now):
+            _alert(root, now.date(), SOFT_EXTRACT_ALERT, kind="soft")
+        return _result(error=message, pending=True, outcome="time_budget")
     except ExtractFailedError as exc:
         message = _public_error(exc) or "表格抽取失败"
         logger.warning("ETF领航者表格抽取失败: %s", message)
@@ -2124,6 +2250,8 @@ def _extract_page(client, page: ArticlePage) -> tuple[dict, str]:
         extracted = _call_vision(client, page.images)
         extracted["body_trade_dates"] = list(page.body_dates)
         return apply_trade_date(page.title, page.published_at, extracted), "vision"
+    except ExtractBudgetExceededError:
+        raise
     except ExtractFailedError as exc:
         fallback = _fetch_fallback(client, page, reason=_public_error(exc))
         if fallback is None:
@@ -2530,19 +2658,47 @@ def _load_page(client, ref: ArticleRef) -> ArticlePage:
     )
 
 
-def _call_vision(client, images: list[str]) -> dict:
+def _extract_budget_s() -> float:
+    """单次抽取总时长预算（秒）；支持 ETF_FLOW_EXTRACT_BUDGET_S 覆盖测试/部署。"""
+    raw = os.environ.get("ETF_FLOW_EXTRACT_BUDGET_S", "").strip()
+    try:
+        value = float(raw) if raw else float(EXTRACT_TIME_BUDGET_S)
+    except (TypeError, ValueError):
+        value = 360.0
+    return value if value > 0 else float(EXTRACT_TIME_BUDGET_S)
+
+
+def _deadline_expired(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _call_vision(client, images: list[str], *, budget_s: float | None = None) -> dict:
     usable = [url for url in images if _normalize_image(url)][:MAX_VISION_IMAGES]
     if not usable:
         raise ExtractFailedError("文章没有可抽取的表格图片")
     key = vision_api_key()
     if not key:
         raise ExtractFailedError("未配置 VISION_AI_API_KEY")
+    budget = _extract_budget_s() if budget_s is None else float(budget_s)
+    deadline = time.monotonic() + max(0.0, budget)
     parts: list[dict] = []
     saw_empty = False
     timed_out = False
-    for url in usable:
+    for index, url in enumerate(usable):
+        if _deadline_expired(deadline):
+            logger.warning(
+                "ETF申赎视觉抽取超出单次预算 %.1fs，停止剩余 %d 张图片",
+                budget,
+                len(usable) - index,
+            )
+            raise ExtractBudgetExceededError("单次抽取超出总时长预算")
         try:
-            parsed, empty = _vision_batch(client, [url], key)
+            parsed, empty = _vision_batch(client, [url], key, deadline=deadline)
+        except ExtractBudgetExceededError:
+            logger.warning(
+                "ETF申赎视觉抽取超出单次预算 %.1fs，停止剩余图片", budget,
+            )
+            raise
         except VisionRequestTimeoutError as exc:
             timed_out = True
             logger.warning(
@@ -2584,15 +2740,21 @@ def _length_budget(model: str) -> int:
     return VISION_LENGTH_MAX_TOKENS
 
 
-def _vision_batch(client, images: list[str], key: str) -> tuple[dict | None, bool]:
+def _vision_batch(
+    client, images: list[str], key: str, *, deadline: float | None = None,
+) -> tuple[dict | None, bool]:
     """空内容、解析失败或 HTTP 错误时换备用模型。超时和连接失败不换。"""
     last_error: ExtractFailedError | None = None
     saw_empty = False
     for index, model in enumerate(vision_model_chain()):
+        if _deadline_expired(deadline):
+            raise ExtractBudgetExceededError("单次抽取超出总时长预算")
         if index:
             logger.warning("ETF申赎改用备用视觉模型 %s", model.rsplit("/", 1)[-1])
         try:
-            parsed, empty = _vision_batch_one(client, images, key, model)
+            parsed, empty = _vision_batch_one(client, images, key, model, deadline=deadline)
+        except ExtractBudgetExceededError:
+            raise
         except VisionRequestTimeoutError:
             raise
         except ExtractFailedError as exc:
@@ -2600,6 +2762,8 @@ def _vision_batch(client, images: list[str], key: str) -> tuple[dict | None, boo
             if str(exc) == "视觉模型请求失败":
                 raise
             last_error = exc
+            if _deadline_expired(deadline):
+                raise ExtractBudgetExceededError("单次抽取超出总时长预算") from exc
             continue
         if parsed is not None:
             return parsed, empty or saw_empty
@@ -2610,27 +2774,33 @@ def _vision_batch(client, images: list[str], key: str) -> tuple[dict | None, boo
 
 
 def _vision_batch_one(
-    client, images: list[str], key: str, model: str
+    client, images: list[str], key: str, model: str, *, deadline: float | None = None,
 ) -> tuple[dict | None, bool]:
     """空内容再试一次。第一次已有数字时，再用一次结果核对正负号。"""
-    first, empty, length_stop = _read_vision(client, images, key, model)
+    first, empty, length_stop = _read_vision(
+        client, images, key, model, deadline=deadline,
+    )
     if first is None:
         if not empty:
             return None, False
         bumped = _length_budget(model)
         second = None
         for _extra in range(VISION_EMPTY_RETRIES):
+            if _deadline_expired(deadline):
+                raise ExtractBudgetExceededError("单次抽取超出总时长预算")
             if length_stop:
                 logger.warning(
                     "ETF申赎视觉输出被长度截断且没有正文，提高到 %s 再试一次",
                     bumped,
                 )
                 second, _again, _stop = _read_vision(
-                    client, images, key, model, max_tokens=bumped
+                    client, images, key, model, max_tokens=bumped, deadline=deadline,
                 )
             else:
                 logger.warning("ETF申赎视觉模型返回空内容，重试一次")
-                second, _again, _stop = _read_vision(client, images, key, model)
+                second, _again, _stop = _read_vision(
+                    client, images, key, model, deadline=deadline,
+                )
             if second is not None:
                 break
         if second is None:
@@ -2638,7 +2808,11 @@ def _vision_batch_one(
             return None, True
         return second, True
     try:
-        second, confirm_empty, _confirm_stop = _read_vision(client, images, key, model)
+        second, confirm_empty, _confirm_stop = _read_vision(
+            client, images, key, model, deadline=deadline,
+        )
+    except ExtractBudgetExceededError:
+        raise
     except ExtractFailedError as exc:
         logger.warning("ETF申赎正负号确认失败，沿用第一次结果: %s", _public_error(exc))
         return first, empty
@@ -2659,11 +2833,13 @@ def _read_vision(
     model: str,
     *,
     max_tokens: int | None = None,
+    deadline: float | None = None,
 ) -> tuple[dict | None, bool, bool]:
     payload = _post_vision(
         client,
         vision_payload(client, images, model=model, max_tokens=max_tokens),
         key,
+        deadline=deadline,
     )
     try:
         return parse_vision_response(payload), False, False
@@ -2678,9 +2854,13 @@ def _page_client() -> httpx.Client:
     return httpx.Client(timeout=PAGE_FETCH_TIMEOUT, follow_redirects=False)
 
 
-def _post_vision(client, body: dict, key: str) -> dict:
+def _post_vision(
+    client, body: dict, key: str, *, deadline: float | None = None,
+) -> dict:
     attempts = VISION_TIMEOUT_RETRIES + 1
     for attempt in range(attempts):
+        if _deadline_expired(deadline):
+            raise ExtractBudgetExceededError("单次抽取超出总时长预算")
         try:
             response = client.post(
                 f"{vision_base_url()}/chat/completions",
@@ -2702,13 +2882,16 @@ def _post_vision(client, body: dict, key: str) -> dict:
             if attempt + 1 >= attempts:
                 logger.warning("ETF申赎视觉模型失败: %s", _public_error(exc))
                 raise VisionRequestTimeoutError("视觉模型请求失败") from exc
+            delay = VISION_TIMEOUT_BACKOFF_SECONDS * (attempt + 1)
+            if deadline is not None and time.monotonic() + delay >= deadline:
+                raise ExtractBudgetExceededError("单次抽取超出总时长预算") from exc
             logger.warning(
                 "ETF申赎视觉模型超时，稍后重试 (%s/%s): %s",
                 attempt + 1,
                 attempts,
                 _public_error(exc),
             )
-            time.sleep(VISION_TIMEOUT_BACKOFF_SECONDS * (attempt + 1))
+            time.sleep(delay)
             continue
         except Exception as exc:
             logger.warning("ETF申赎视觉模型失败: %s", _public_error(exc))
