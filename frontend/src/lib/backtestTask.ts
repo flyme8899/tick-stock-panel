@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import type { StrategyBacktestResult } from './api'
+import { ApiError, request, requestRaw, type StrategyBacktestResult } from './api'
 
 /**
  * 全局回测任务管理 (SSE 模式 + 任务缓存 + 重连支持)。
@@ -78,13 +78,19 @@ async function connectSSE(url: string): Promise<void> {
   // 预检: 4xx 拒绝 (如分钟策略回测的分钟K覆盖守卫 400) 时 EventSource 只会无 data 地
   // onerror, 会被当成"连接中断"有界重试 — 先 fetch 一次把后端 detail 直接展示给用户。
   try {
-    const probe = await fetch(url, { headers: { Accept: 'text/event-stream' } })
-    if (!probe.ok) {
-      let message = `回测请求失败 (${probe.status})`
-      try {
-        message = (await probe.json())?.detail ?? message
-      } catch { /* ignore */ }
-      await probe.body?.cancel().catch(() => {})
+    const probe = await requestRaw(url, {
+      headers: { Accept: 'text/event-stream' },
+      quiet: true,
+      // SSE 预检沿用原裸 fetch 语义: 不设整体超时, 避免长连接首包前被默认 30s abort。
+      timeoutMs: null,
+    })
+    await probe.body?.cancel().catch(() => {})
+  } catch (err) {
+    if (err instanceof ApiError && err.status > 0) {
+      // 统一请求层已解析 detail; 无 detail 时保留原兜底文案 (不把 "400 Bad Request" 透给用户)。
+      const message = /^\d{3}\s/.test(err.message)
+        ? `回测请求失败 (${err.status})`
+        : (err.message || `回测请求失败 (${err.status})`)
       if (current?.id === id) {
         current = { ...current, isPending: false, error: message, reconnecting: false }
         emit()
@@ -92,8 +98,8 @@ async function connectSSE(url: string): Promise<void> {
       }
       return
     }
-    await probe.body?.cancel().catch(() => {})
-  } catch { /* 网络层异常: 交给下方 EventSource 的重连逻辑 */ }
+    /* 网络层异常: 交给下方 EventSource 的重连逻辑 */
+  }
 
   const es = new EventSource(url)
   eventSource = es
@@ -279,11 +285,11 @@ export async function stopBacktest(): Promise<void> {
       // 替代: 前端直接关闭 SSE 连接 + 调一个带参数的 cancel 接口。
       // 简化: 关闭连接即可, 后端检测断开后 (不取消)。需要 cancel 用 POST。
       // 这里用 cancel 接口: POST /strategy/cancel, body 带 qs 的参数。
-      await fetch('/api/backtest/strategy/cancel', {
+      await request('/api/backtest/strategy/cancel', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        quiet: true,
         body: JSON.stringify({ qs }),
-      }).catch(() => {})
+      })
     } catch { /* ignore */ }
   }
   if (eventSource) {
