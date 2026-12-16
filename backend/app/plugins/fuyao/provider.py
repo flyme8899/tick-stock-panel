@@ -498,6 +498,34 @@ class FuyaoProvider:
                 dump = self._ensure_dump(_DAILY10_DUMP_KIND, "daily_k_10d")
                 if _dump_covers(dump, start_d, end_d):
                     df = self._daily_from_dump(dump, symset, start_d, end_d)
+                    # dump 的日期覆盖不等于逐标的覆盖：单日补查请求只从 dump 拿不到
+                    # 缺失标的时，沿用现有单标的历史接口 + 限速补查；API 仍无记录保持缺失。
+                    if start_d == end_d:
+                        present = (
+                            set(df["symbol"].to_list())
+                            if not df.is_empty() and "symbol" in df.columns
+                            else set()
+                        )
+                        missing = sorted(symset - present)
+                        frames = [df] if not df.is_empty() else []
+                        for offset in range(0, len(missing), _HIST_SYMBOL_BATCH):
+                            batch = missing[offset:offset + _HIST_SYMBOL_BATCH]
+                            for sym in batch:
+                                rows = _kline_rows(
+                                    sym, self._historical_bars(sym, start_d, end_d)
+                                )
+                                extra = normalize_daily(rows, source=self.name)
+                                if not extra.is_empty():
+                                    extra = extra.filter(
+                                        (pl.col("date") == start_d) & (pl.col("symbol") == sym)
+                                    )
+                                    if not extra.is_empty():
+                                        frames.append(extra)
+                                time.sleep(_HIST_INTERVAL_S)
+                        if frames:
+                            df = pl.concat(frames, how="diagonal_relaxed").unique(
+                                subset=["symbol", "date"], keep="last",
+                            )
                     if on_chunk_done:
                         on_chunk_done(1, 1)
                     if not df.is_empty():

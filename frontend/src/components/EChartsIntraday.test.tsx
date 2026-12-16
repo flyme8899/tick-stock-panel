@@ -222,3 +222,23 @@ it('marks the same behaviour via the exported band helper', async () => {
   expect(withinOverlayBand(340.0, 336)).toBe(true)
   expect(withinOverlayBand(5.0, null)).toBe(false)
 })
+
+it('formats intraday turnover amount in 亿 with 1e8 scale', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  await act(async () => root.render(
+    <EChartsIntraday
+      data={[{
+        datetime: '2026-09-09 09:30:00',
+        open: 100, high: 101, low: 99, close: 100,
+        volume: 1_500_000, amount: 150_000_000,
+      }]}
+      date="2026-09-09"
+    />,
+  ))
+  expect(host.textContent).toContain('1.50亿')
+  expect(host.textContent).not.toContain('15000万')
+})

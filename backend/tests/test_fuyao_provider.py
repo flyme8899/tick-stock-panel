@@ -837,6 +837,76 @@ def test_daily_dump_weekend_end_covered(monkeypatch):
     assert not df.is_empty()
 
 
+def test_single_day_dump_fills_missing_symbols_via_single_symbol_history(monkeypatch):
+    """单日 dump 覆盖日期但缺标的: 仅对缺失标的走单标的 historical 限速补查。"""
+    day = date(2026, 8, 28)
+    symbols = ["000001.SZ", "600519.SH", "000002.SZ"]
+    missing = symbols[-1]
+    fake = _FakeHistClient({missing: [_bar(day, 12.5)]})
+    provider = _hist_provider(monkeypatch, fake)
+    provider._dump_memo[fp._DAILY10_DUMP_KIND] = _daily10_dump(
+        [_dump_bar(sym, day, 10.0) for sym in symbols[:-1]]
+    )
+
+    df = provider.get_daily(symbols, datetime(2026, 8, 28), datetime(2026, 8, 28))
+
+    assert df.height == 3
+    assert set(df["symbol"].to_list()) == set(symbols)
+    assert df.filter(pl.col("symbol") == missing)["close"].to_list() == [pytest.approx(12.5)]
+    assert [call["thscode"] for call in fake.calls] == [missing]
+    assert fake.calls[0]["adjust"] == "none"
+
+
+def test_single_day_dump_missing_symbol_without_history_stays_missing(monkeypatch):
+    """补查接口仍无记录时不伪造 bar。"""
+    day = date(2026, 8, 28)
+    symbols = ["000001.SZ", "600519.SH", "000002.SZ"]
+    missing = symbols[-1]
+    fake = _FakeHistClient({})
+    provider = _hist_provider(monkeypatch, fake)
+    provider._dump_memo[fp._DAILY10_DUMP_KIND] = _daily10_dump(
+        [_dump_bar(sym, day, 10.0) for sym in symbols[:-1]]
+    )
+
+    df = provider.get_daily(symbols, datetime(2026, 8, 28), datetime(2026, 8, 28))
+
+    assert set(df["symbol"].to_list()) == set(symbols[:-1])
+    assert [call["thscode"] for call in fake.calls] == [missing]
+
+
+def test_single_day_dump_missing_symbol_history_error_stays_missing(monkeypatch):
+    """单标的补查报错时软降级，不把缺失标的伪造成有数据。"""
+    day = date(2026, 8, 28)
+    symbols = ["000001.SZ", "600519.SH", "000002.SZ"]
+    missing = symbols[-1]
+    fake = _FakeHistClient({}, error_syms=(missing,))
+    provider = _hist_provider(monkeypatch, fake)
+    provider._dump_memo[fp._DAILY10_DUMP_KIND] = _daily10_dump(
+        [_dump_bar(sym, day, 10.0) for sym in symbols[:-1]]
+    )
+
+    df = provider.get_daily(symbols, datetime(2026, 8, 28), datetime(2026, 8, 28))
+
+    assert set(df["symbol"].to_list()) == set(symbols[:-1])
+    assert [call["thscode"] for call in fake.calls] == [missing]
+
+
+def test_multi_day_dump_does_not_do_single_day_missing_lookup(monkeypatch):
+    """多日窗口保持既有行为: dump 覆盖日期即返回, 不按缺失标的补查。"""
+    day1, day2 = date(2026, 8, 27), date(2026, 8, 28)
+    symbols = ["000001.SZ", "600519.SH", "000002.SZ"]
+    fake = _FakeHistClient({symbols[-1]: [_bar(day1, 9.0), _bar(day2, 9.5)]})
+    provider = _hist_provider(monkeypatch, fake)
+    provider._dump_memo[fp._DAILY10_DUMP_KIND] = _daily10_dump(
+        [_dump_bar(sym, d, 10.0) for sym in symbols[:-1] for d in (day1, day2)]
+    )
+
+    df = provider.get_daily(symbols, datetime(2026, 8, 27), datetime(2026, 8, 28))
+
+    assert set(df["symbol"].to_list()) == set(symbols[:-1])
+    assert fake.calls == []
+
+
 def test_daily_dump_rejects_non_raw_adjustment(monkeypatch):
     """防御: dump 变为复权口径(adjusted != none)时拒绝输出, 不污染原始K线库。"""
     dump = _recent_daily_dump().with_columns(pl.lit("forward").alias("adjusted"))

@@ -805,6 +805,47 @@ def _daily_path(data_dir: Path, asset_type: str) -> Path:
     return data_dir / sub
 
 
+def latest_close_prices(
+    data_dir: Path,
+    symbols: list[tuple[str, str]] | dict[str, str],
+) -> dict[str, float]:
+    """批量读取各标的最近一日 raw close (定版口径估值用)。
+
+    每类资产仅扫一次日K目录; 缺行情、缺收盘价或收盘价非正的标的不入表，
+    调用方按成本价保守兜底。不做 TTL 缓存，避免盘中快照口径被冻住。
+    """
+    pairs = list(symbols.items()) if isinstance(symbols, dict) else list(symbols)
+    by_asset: dict[str, list[str]] = {}
+    for sym, asset_type in pairs:
+        if not sym:
+            continue
+        by_asset.setdefault(asset_type or "stock", []).append(sym)
+    out: dict[str, float] = {}
+    for asset_type, syms in by_asset.items():
+        base = _daily_path(data_dir, asset_type)
+        if not base.exists():
+            continue
+        uniq = sorted(set(syms))
+        try:
+            df = (
+                pl.scan_parquet((base / "**" / "*.parquet").as_posix())
+                .filter(pl.col("symbol").is_in(uniq))
+                .select(["symbol", "date", "close"])
+                .sort(["symbol", "date"])
+                .group_by("symbol")
+                .agg(pl.col("close").drop_nulls().last().alias("close"))
+                .collect()
+            )
+        except Exception as e:  # noqa: BLE001 — 估值降级成本价, 不阻断账户接口
+            logger.warning("paper latest_close_prices failed (%s): %s", asset_type, e)
+            continue
+        for row in df.iter_rows(named=True):
+            close = row.get("close")
+            if close is not None and float(close) > 0:
+                out[str(row["symbol"])] = float(close)
+    return out
+
+
 def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> dict | None:
     """读某标的某日 raw OHLC (不复权); 无数据返回 None。"""
     base = _daily_path(data_dir, asset_type)
@@ -1056,8 +1097,14 @@ def load_nav(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]
     return out
 
 
-def overview(data_dir: Path, price_map: dict[str, float] | None = None, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
-    """总览 (盘中实时估算): 现金 + 持仓市值 + 估算净值。"""
+def overview(
+    data_dir: Path,
+    price_map: dict[str, float] | None = None,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    estimating: bool | None = None,
+) -> dict:
+    """总览: 现金 + 持仓市值 + 估算/定版净值。"""
     acc = get_account(data_dir, account_id)
     if acc is None:
         return {"initialized": False}
@@ -1093,7 +1140,7 @@ def overview(data_dir: Path, price_map: dict[str, float] | None = None, account_
         "total": round(float(acc["cash"]) + mv, 2),
         "total_pnl": round(float(acc["cash"]) + mv - float(acc["initial_cash"]), 2),
         "initial_cash": float(acc["initial_cash"]),
-        "estimating": price_map is not None,
+        "estimating": (price_map is not None) if estimating is None else bool(estimating),
         "holdings": holdings,
     }
 

@@ -35,6 +35,25 @@ from app.strategy.validation_status import attach_validation
 
 logger = logging.getLogger(__name__)
 
+
+def _sort_result_frame(df: pl.DataFrame, column: str, *, descending: bool) -> pl.DataFrame:
+    """结果排序：None 与 NaN 恒排最后；仅浮点列 fill_nan(None)，避免 Polars 对整型列报错。"""
+    if column not in df.columns:
+        return df
+    if df.schema[column].is_float():
+        df = df.with_columns(pl.col(column).fill_nan(None))
+        df = df.with_columns(
+            pl.when(pl.col(column).is_infinite()).then(None).otherwise(pl.col(column)).alias(column)
+        )
+    return df.sort(column, descending=descending, nulls_last=True)
+
+
+def _matrix_rank_key(score: float) -> tuple[bool, float]:
+    """矩阵选股排序 key: 有限分值优先，NaN/Inf 恒垫底（配合 reverse=True 固定降序）。"""
+    finite = bool(np.isfinite(score))
+    return finite, score if finite else 0.0
+
+
 # 引擎级默认基础过滤 — 策略未定义 BASIC_FILTER 时兜底
 DEFAULT_BASIC_FILTER: dict = {
     "price_min": 3,
@@ -1088,11 +1107,11 @@ class StrategyEngine:
         limit = self._result_limit(s, overrides)
         order_desc = s.meta.get("descending", True)
         if "score" in df.columns:
-            df = df.sort("score", descending=order_desc)
+            df = _sort_result_frame(df, "score", descending=order_desc)
         elif s.meta.get("order_by") and s.meta["order_by"] != "score":
             ob = s.meta["order_by"]
             if ob in df.columns:
-                df = df.sort(ob, descending=order_desc)
+                df = _sort_result_frame(df, ob, descending=order_desc)
         if limit is not None:
             df = df.head(limit)
 
@@ -1476,9 +1495,11 @@ class StrategyEngine:
                 continue
             score = float(signals.score[target_time, int(asset_id)])
             ranked.append((score, {**row, "score": score}))
+        # build_matrix_score 已将 descending=False / SCORING_DIRECTION_LOW 统一折算为
+        # 「分值越高越优」口径，此处固定降序排列（非有限值恒垫底），避免对升序策略二次反转。
         ranked.sort(
-            key=lambda item: item[0],
-            reverse=bool(strategy.meta.get("descending", True)),
+            key=lambda item: _matrix_rank_key(item[0]),
+            reverse=True,
         )
         limit = self._result_limit(strategy, overrides)
         selected_rows = ranked if limit is None else ranked[:limit]
