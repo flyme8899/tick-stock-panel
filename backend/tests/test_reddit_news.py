@@ -147,7 +147,7 @@ def test_parser_keeps_author_summary_and_drops_images():
     assert stripped.text == "See before"
 
 
-def test_round_robin_one_subreddit_and_seventy_five_second_gap(tmp_path, monkeypatch):
+def test_round_robin_one_subreddit_and_seventy_five_second_gap(tmp_path, monkeypatch, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     _clear(monkeypatch)
     monkeypatch.setattr("app.news.service.time.sleep", _forbid_sleep)

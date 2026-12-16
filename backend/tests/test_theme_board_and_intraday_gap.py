@@ -492,6 +492,7 @@ def _seed_news_db(root: Path, posts: list[tuple]) -> Path:
 def test_theme_board_reads_zsxq_tables(tmp_path, monkeypatch) -> None:
     from app.news import service
 
+    _freeze_board_now(monkeypatch, "2026-10-19T18:00:00+08:00")
     _seed_news_db(tmp_path, [
         ("p1", "2026-10-15T15:30:00+08:00",
          "| 主题 | 强弱 |\n| --- | --- |\n| 算力租赁 | 强 |\n"),
@@ -517,9 +518,10 @@ def test_theme_board_reads_zsxq_tables(tmp_path, monkeypatch) -> None:
     assert "非买卖信号" in payload["note"]
 
 
-def test_theme_board_parses_prose_and_dedupes_same_day(tmp_path) -> None:
+def test_theme_board_parses_prose_and_dedupes_same_day(tmp_path, monkeypatch) -> None:
     from app.news import service
 
+    _freeze_board_now(monkeypatch, "2026-10-19T18:00:00+08:00")
     _seed_news_db(tmp_path, [
         (
             "p1",
@@ -700,11 +702,12 @@ def test_theme_board_folds_title_segment_into_same_day_compound(tmp_path, monkey
     assert film["url"] == ""
 
 
-def test_theme_board_merges_two_posts_without_duplicating_semicolon(tmp_path) -> None:
+def test_theme_board_merges_two_posts_without_duplicating_semicolon(tmp_path, monkeypatch) -> None:
     """34951 / 34088 这种同一天、两个星球、同一主题。摘要含「；」也只留一份。"""
     from app.news import service
     from app.news.cleaning import clean_text
 
+    _freeze_board_now(monkeypatch, "2026-10-19T18:00:00+08:00")
     cleaned = clean_text(_planet_note_raw())
     _seed_news_db(tmp_path, [
         (

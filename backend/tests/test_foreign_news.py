@@ -155,7 +155,7 @@ def test_parser_uses_link_when_guid_missing():
     assert items[0].url == items[0].source_id
 
 
-def test_cnbc_dedups_guid_and_link_across_feeds(tmp_path):
+def test_cnbc_dedups_guid_and_link_across_feeds(tmp_path, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     feeds = FOREIGN_FEEDS["cnbc"]
     client = _Client({
@@ -174,7 +174,7 @@ def test_cnbc_dedups_guid_and_link_across_feeds(tmp_path):
     assert fed["published_at"] == "2026-10-09T22:30:00+08:00"
 
 
-def test_paywalled_feeds_never_store_or_fetch_body(tmp_path, monkeypatch):
+def test_paywalled_feeds_never_store_or_fetch_body(tmp_path, monkeypatch, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     prompts: list[str] = []
     monkeypatch.setattr("app.news.service.llm_extract_enabled", lambda: True)
@@ -299,7 +299,7 @@ def test_foreign_llm_stops_after_poll_cap(tmp_path, monkeypatch):
     assert summaries.count("中文摘要") == 2
 
 
-def test_sec_requires_contact_email_and_sends_it(tmp_path, monkeypatch):
+def test_sec_requires_contact_email_and_sends_it(tmp_path, monkeypatch, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     _clear_flags(monkeypatch)
     from app.config import settings
@@ -527,7 +527,7 @@ def test_reuters_sitemap_parser_keeps_sections_and_publication_date():
     assert set(hurricane.raw) == {"guid", "feed"}
 
 
-def test_scmp_keeps_summary_and_dedups_across_feeds(tmp_path, monkeypatch):
+def test_scmp_keeps_summary_and_dedups_across_feeds(tmp_path, monkeypatch, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     prompts: list[str] = []
     monkeypatch.setattr("app.news.service.llm_extract_enabled", lambda: True)
@@ -558,7 +558,7 @@ def test_scmp_keeps_summary_and_dedups_across_feeds(tmp_path, monkeypatch):
     assert "biomedical powerhouse" in prompts[0]
 
 
-def test_reuters_primary_skips_other_sections_and_article_links(tmp_path):
+def test_reuters_primary_skips_other_sections_and_article_links(tmp_path, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     page = latest_reuters_news_sitemaps(_xml("reuters_sitemap_index.xml"))[0]
     client = _Client({
@@ -600,7 +600,7 @@ def test_reuters_primary_skips_other_sections_and_article_links(tmp_path):
     assert again.calls[0][1]["User-Agent"] == "tsp-news/1.0"
 
 
-def test_reuters_falls_back_when_primary_fails(tmp_path):
+def test_reuters_falls_back_when_primary_fails(tmp_path, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     page = "https://www.reuters.com/arc/outboundfeeds/news-sitemap/?outputType=xml"
     client = _Client({

@@ -254,7 +254,7 @@ def test_extract_rejects_bare_numbers_and_attributions():
     assert tagged[0].origin == "structured"
 
 
-def test_store_insert_duplicate_and_feed(tmp_path):
+def test_store_insert_duplicate_and_feed(tmp_path, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     lexicon = Lexicon([("600519.SH", "贵州茅台", "600519")], ["白酒"])
     when = datetime(2026, 10, 9, 10, 0, tzinfo=CN_TZ)
@@ -271,7 +271,7 @@ def test_store_insert_duplicate_and_feed(tmp_path):
     assert "raw" not in feed["items"][0]
 
 
-def test_duplicate_skips_extract_and_llm(tmp_path, monkeypatch):
+def test_duplicate_skips_extract_and_llm(tmp_path, monkeypatch, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     calls = {"extract": 0, "llm": 0}
     original = Lexicon.extract
@@ -416,7 +416,7 @@ def test_ima_rate_limit_and_unreadable(monkeypatch):
     assert empty["data"] == {}
 
 
-def test_ima_kb_fields_and_pagination(tmp_path, monkeypatch):
+def test_ima_kb_fields_and_pagination(tmp_path, monkeypatch, news_store_clock):
     found = pick_knowledge_base(
         {"data": {"info_list": [{"kb_id": "kb-9", "kb_name": "【爱分享】的财经资讯"}]}},
         "【爱分享】的财经资讯",
@@ -520,7 +520,7 @@ def test_ima_kb_fields_and_pagination(tmp_path, monkeypatch):
     assert len(calls) == 8
 
 
-def test_cls_and_wscn_page_back_until_a_seen_id(tmp_path):
+def test_cls_and_wscn_page_back_until_a_seen_id(tmp_path, news_store_clock):
     from app.news.collectors import (
         Item,
         cls_next_last_time,
@@ -707,7 +707,7 @@ def test_cls_and_wscn_page_back_until_a_seen_id(tmp_path):
     assert result["duplicate"] == 2
 
 
-def test_inbox_drops_disabled_files_blocking_the_queue(tmp_path, monkeypatch):
+def test_inbox_drops_disabled_files_blocking_the_queue(tmp_path, monkeypatch, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     monkeypatch.setattr("app.news.service.source_enabled", lambda source: source == "zsxq")
     inbox = tmp_path / "inbox"
