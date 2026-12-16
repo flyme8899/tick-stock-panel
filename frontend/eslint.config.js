@@ -3,7 +3,7 @@ import globals from 'globals'
 import reactHooks from 'eslint-plugin-react-hooks'
 import tseslint from 'typescript-eslint'
 
-const FETCH_MESSAGE = '禁止在 src/lib/api.ts 之外直接调用全局 fetch；请使用 @/lib/api 的 request() / requestRaw() / api.*'
+const FETCH_MESSAGE = '禁止在 src/lib/api/core.ts 之外直接调用全局 fetch；请使用 @/lib/api 的 request() / requestRaw() / api.*'
 const LOCAL_STORAGE_MESSAGE = '禁止在 src/lib/storage.ts 之外直接访问 localStorage；请通过 @/lib/storage 的集中封装读写'
 
 const FETCH_BAN = {
@@ -11,6 +11,35 @@ const FETCH_BAN = {
   properties: [
     { object: 'window', property: 'fetch', message: FETCH_MESSAGE },
     { object: 'globalThis', property: 'fetch', message: FETCH_MESSAGE },
+    { object: 'self', property: 'fetch', message: FETCH_MESSAGE },
+    { object: 'global', property: 'fetch', message: FETCH_MESSAGE },
+  ],
+  // 防绕过: 禁止 self/global 等属性访问、计算属性 ['fetch']、解构/赋值别名、以及任意对象的 .fetch() 调用。
+  syntax: [
+    {
+      selector: "MemberExpression[property.name='fetch'][object.name=/^(window|globalThis|self|global)$/]",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "MemberExpression[computed=true][property.value='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: 'ObjectPattern > Property[key.name=\'fetch\']',
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: 'ObjectPattern > Property[key.value=\'fetch\']',
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "CallExpression[callee.type='MemberExpression'][callee.property.name='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "MemberExpression[property.name='fetch'] > TSAsExpression[expression.name=/^(window|globalThis|self|global)$/]",
+      message: FETCH_MESSAGE,
+    },
   ],
 }
 
@@ -28,31 +57,25 @@ function restrictionsFor(...banned) {
     return {
       'no-restricted-globals': 'off',
       'no-restricted-properties': 'off',
+      'no-restricted-syntax': 'off',
     }
   }
+  const syntax = banned.flatMap(item => item.syntax ?? [])
   return {
     'no-restricted-globals': ['error', ...banned.flatMap(item => item.globals)],
     'no-restricted-properties': ['error', ...banned.flatMap(item => item.properties)],
+    'no-restricted-syntax': syntax.length > 0 ? ['error', ...syntax] : 'off',
   }
 }
 
 // ===== 存量遗留豁免名单（精确到文件路径；新增文件一律不得加入）=====
 //
 // 原则:
-// - `src/lib/api.ts` 是唯一允许直接调用 fetch 的文件（统一请求底座）；
+// - `src/lib/api/core.ts` 是唯一允许直接调用 fetch 的文件（统一请求底座）；
+//   其余 `src/lib/api/*.ts` 子域文件与全仓业务代码一样，只能走 request() / requestRaw() / api.*；
 // - `src/lib/storage.ts` 是唯一允许直接访问 localStorage 的文件（集中存储入口）；
-// - 下列存量文件尚未迁移，暂按路径逐个豁免（共 4 个 fetch、39 个 localStorage），
+// - 下列存量文件尚未迁移，暂按路径逐个豁免（fetch 存量已清零、39 个 localStorage），
 //   后续每迁完一个就从名单删除，禁止用通配符放水。
-
-/** 存量直接调用 fetch 的文件（4 个；均不属本拍迁移范围） */
-const LEGACY_FETCH_FILES = [
-  // 回测/优化/前向任务: SSE 探活 + 任务取消接口（与任务 reconnect 状态机耦合）
-  'src/lib/backtestTask.ts',
-  'src/lib/optimizerTask.ts',
-  'src/lib/walkforwardTask.ts',
-  // 外部 GitHub Release 检查（非 /api 请求）及其 localStorage 缓存
-  'src/lib/updateCheck.ts',
-]
 
 /** 存量直接访问 localStorage 的文件（39 个，含 11 个测试文件；均为历史遗留） */
 const LEGACY_LOCAL_STORAGE_FILES = [
@@ -101,7 +124,7 @@ const LEGACY_LOCAL_STORAGE_FILES = [
   'src/pages/backtest/StrategyBacktest.stratDelete.test.tsx',
 ]
 
-const allowFetch = new Set(['src/lib/api.ts', ...LEGACY_FETCH_FILES])
+const allowFetch = new Set(['src/lib/api/core.ts'])
 const allowLocalStorage = new Set(['src/lib/storage.ts', ...LEGACY_LOCAL_STORAGE_FILES])
 
 const baseConfigs = [

@@ -10,12 +10,15 @@
  */
 import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import { useVersion } from '@/lib/useSharedQueries'
+import { ApiError, request } from './api'
 
 // 检查更新的目标仓库 (Release 清单来源) — 仓库已由 tickflow-stock-panel 改名,
 // 用当前名可少依赖一次 GitHub 的改名重定向
 const UPDATE_REPO = 'shy3130/tick-stock-panel'
 const CACHE_KEY = 'update_check_cache'
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000
+/** 外部 GitHub 请求超时: 有界等待, 失败通过 checkForUpdate 的 catch 静默置 error。 */
+const UPDATE_FETCH_TIMEOUT_MS = 15_000
 
 export type UpdateStatus = 'idle' | 'checking' | 'latest' | 'found' | 'error'
 
@@ -103,24 +106,25 @@ function writeCache(blob: CacheBlob): void {
 async function fetchLatest(): Promise<UpdateInfo> {
   let latest = ''
   let url = `https://github.com/${UPDATE_REPO}/releases/latest`
-  const r = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
-    cache: 'no-store',
-  })
-  if (r.ok) {
-    const rel = await r.json()
+  try {
+    // quiet: 外部版本检查失败不得弹全局错误 toast (状态由 store 的 error/静默降级表达)。
+    const rel = await request<{ tag_name?: string; html_url?: string }>(
+      `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`,
+      { cache: 'no-store', quiet: true, timeoutMs: UPDATE_FETCH_TIMEOUT_MS },
+    )
     latest = String(rel.tag_name ?? '')
     url = rel.html_url || url
+  } catch (err) {
+    // GitHub API 非 2xx (如限流) 仍回退 latest.json; 网络层异常/超时直接交给外层 catch 置 error。
+    if (!(err instanceof ApiError && err.status > 0)) throw err
   }
   if (!latest) {
-    const m = await fetch(
+    const manifest = await request<{ tag?: string; notes_url?: string }>(
       `https://github.com/${UPDATE_REPO}/releases/latest/download/latest.json`,
-      { cache: 'no-store' },
+      { cache: 'no-store', quiet: true, timeoutMs: UPDATE_FETCH_TIMEOUT_MS },
     )
-    if (m.ok) {
-      const manifest = await m.json()
-      latest = String(manifest.tag ?? '')
-      url = manifest.notes_url || url
-    }
+    latest = String(manifest.tag ?? '')
+    url = manifest.notes_url || url
   }
   if (!latest) throw new Error('no release info')
   return { latest, url }

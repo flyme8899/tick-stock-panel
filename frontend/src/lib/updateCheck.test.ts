@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('@/lib/useSharedQueries', () => ({
   useVersion: () => ({ data: undefined }),
 }))
+const toastMock = vi.hoisted(() => vi.fn())
+vi.mock('@/components/Toast', () => ({ toast: toastMock }))
 
 import { checkForUpdate, compareVersion, getUpdateState } from './updateCheck'
 
@@ -35,6 +37,7 @@ function mockFetchReleases(tagName: string) {
 
 beforeEach(() => {
   localStorage.clear()
+  toastMock.mockReset()
 })
 
 afterEach(() => {
@@ -125,12 +128,59 @@ describe('checkForUpdate', () => {
   })
 
   it('API 失败时状态 error 且不落缓存 (下次启动重试)', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, json: async () => ({}) })))
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      statusText: 'Internal Server Error',
+      text: async () => JSON.stringify({ detail: 'github unavailable' }),
+      json: async () => ({ detail: 'github unavailable' }),
+    })))
 
     await checkForUpdate('0.3.2')
 
     expect(getUpdateState().status).toBe('error')
     expect(readCacheRaw()).toBeNull()
+    expect(toastMock).not.toHaveBeenCalled()
+  })
+
+  it('GitHub API 非 2xx(限流) 时回退 latest.json，且不弹全局错误 toast', async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      const u = String(url)
+      if (u.includes('api.github.com')) {
+        return {
+          ok: false, status: 403, statusText: 'Forbidden',
+          text: async (): Promise<string> => JSON.stringify({ message: 'API rate limit exceeded' }),
+          json: async () => ({ message: 'API rate limit exceeded' }),
+        }
+      }
+      if (u.includes('latest.json')) {
+        return {
+          ok: true, status: 200, statusText: 'OK',
+          json: async () => ({ tag: '1.2.3', notes_url: 'https://github.com/r/rel' }),
+        }
+      }
+      return { ok: false, status: 404, statusText: 'Not Found', text: async (): Promise<string> => '' }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await checkForUpdate('0.3.2')
+
+    expect(getUpdateState().status).toBe('found')
+    expect(getUpdateState().info).toEqual({ latest: '1.2.3', url: 'https://github.com/r/rel' })
+    expect(toastMock).not.toHaveBeenCalled()
+  })
+
+  it('回退 latest.json 也失败时静默进入 error，不弹全局错误 toast', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false, status: 503, statusText: 'Service Unavailable',
+      text: async () => JSON.stringify({ detail: 'unavailable' }),
+    })))
+
+    await checkForUpdate('0.3.2')
+
+    expect(getUpdateState().status).toBe('error')
+    expect(readCacheRaw()).toBeNull()
+    expect(toastMock).not.toHaveBeenCalled()
   })
 
   it('GitHub API 字段为空时回退 latest.json 清单', async () => {

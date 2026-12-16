@@ -11,7 +11,10 @@
  * (刷新重连用), 这是最靠近真实网络载荷的可观测点, 不必 mock EventSource。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { clearBacktest, startBacktest } from './backtestTask'
+import { clearBacktest, startBacktest, stopBacktest, tryReconnect } from './backtestTask'
+
+const toastMock = vi.hoisted(() => vi.fn())
+vi.mock('@/components/Toast', () => ({ toast: toastMock }))
 
 const RECONNECT_KEY = 'backtest_reconnect'
 
@@ -24,6 +27,7 @@ function issuedQuery(): Record<string, string> {
 
 beforeEach(() => {
   localStorage.clear()
+  toastMock.mockReset()
   // connectSSE 会先 fetch 预检再 new EventSource; 这里只要"不炸", 载荷断言不依赖连接结果。
   vi.stubGlobal('fetch', vi.fn(async () => ({
     ok: true,
@@ -106,5 +110,64 @@ describe('startBacktest 的叠加字段 (M30 / M31)', () => {
     expect(q.merge_mode).toBeUndefined()
     expect(q.min_confirm).toBeUndefined()
     expect(q.strategy_id).toBe('boll_breakout')
+  })
+})
+
+describe('SSE 预检与取消请求', () => {
+  it('预检 4xx 时从 detail 取错误、清掉重连缓存且不再打开 EventSource，也不额外弹 toast', async () => {
+    let opened = 0
+    vi.stubGlobal('EventSource', class {
+      onopen: (() => void) | null = null
+      constructor() { opened += 1 }
+      addEventListener() {}
+      close() {}
+    })
+    const detail = '分钟K覆盖不足'
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 400,
+      statusText: 'Bad Request',
+      json: async () => ({ detail }),
+      text: async () => JSON.stringify({ detail }),
+      body: { cancel: async () => {} },
+    })))
+    localStorage.setItem(RECONNECT_KEY, 'strategy_id=minute_guard')
+
+    expect(tryReconnect()).toBe(true)
+    for (let i = 0; i < 6; i += 1) await new Promise(r => setTimeout(r, 0))
+
+    expect(opened).toBe(0)
+    expect(localStorage.getItem(RECONNECT_KEY)).toBeNull()
+    expect(toastMock).not.toHaveBeenCalled()
+  })
+
+  it('stopBacktest 通过统一请求层 POST 原始 reconnect query 到 cancel 接口', async () => {
+    const calls: { url: string; init: any }[] = []
+    vi.stubGlobal('EventSource', class {
+      onopen: (() => void) | null = null
+      addEventListener() {}
+      close() {}
+    })
+    vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: any) => {
+      calls.push({ url: String(url), init })
+      return {
+        ok: true, status: 200, statusText: 'OK',
+        json: async () => ({}),
+        body: { cancel: async () => {} },
+      }
+    }))
+
+    startBacktest({ strategy_id: 'boll_breakout', symbols: ['000001'] })
+    for (let i = 0; i < 6; i += 1) await new Promise(r => setTimeout(r, 0))
+    const qs = localStorage.getItem(RECONNECT_KEY)
+    expect(qs).toBeTruthy()
+    calls.length = 0
+
+    await stopBacktest()
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0].url).toBe('/api/backtest/strategy/cancel')
+    expect(calls[0].init.method).toBe('POST')
+    expect(JSON.parse(calls[0].init.body)).toEqual({ qs })
   })
 })

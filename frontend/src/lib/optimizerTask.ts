@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { request } from './api'
 
 /**
  * 参数优化任务管理 (SSE 模式 + 重连)。镜像 backtestTask, 结果为排名 dict。
@@ -199,9 +200,9 @@ function connectSSE(url: string): void {
 
 /** 调后端 cancel (按回吐的 job_key)。 */
 function postCancel(jobKey: string): void {
-  fetch('/api/backtest/optimize/cancel', {
+  void request('/api/backtest/optimize/cancel', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    quiet: true,
     body: JSON.stringify({ job_key: jobKey }),
   }).catch(() => {})
 }
