@@ -285,6 +285,13 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         normalize_codex_reasoning_effort,
     )
 
+    # 拒绝非法 base_url 要在任何内存字段（settings.ai_provider 等）被改写之前。
+    if req.provider != "codex_cli" and req.base_url:
+        try:
+            ensure_safe_ai_base_url(req.base_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     updates: dict = {}
     if req.provider:
         updates["ai_provider"] = req.provider
@@ -302,10 +309,6 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         settings.ai_codex_reasoning_effort = codex_reasoning_effort
     else:
         if req.base_url:
-            try:
-                ensure_safe_ai_base_url(req.base_url)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
             updates["ai_base_url"] = req.base_url
             settings.ai_base_url = req.base_url
         if req.api_key is not None:

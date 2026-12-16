@@ -50,20 +50,21 @@ class ScheduleRequest(BaseModel):
 #
 # 仅供研究，不构成投资建议；执行须人工确认。
 #
-# ## 为什么只收窄 system / portfolio
+# ## 两层浏览器写闸
 #
-# 这两个前缀底下是**配置、调度、持仓、交易相关**的写面。浏览器侧经
-# `/api/dsa/upstream/*` 打过去，等于把一个能改上游配置、能动持仓的口子
-# 暴露在页面上。诊断和展示只需要读，所以只收窄这两类，其它前缀
-# （analysis / history / screening / backtest / intelligence …）本拍**不动**
-# —— 收窄面越大越容易误伤，本拍只切这一刀。
+# 1. 前缀闸：`system` / `portfolio` 底下是**配置、调度、持仓、交易相关**的写面。
+#    浏览器侧经 `/api/dsa/upstream/*` 打过去，等于把一个能改上游配置、能动持仓的
+#    口子暴露在页面上；这两个前缀只放行 GET / HEAD。
+# 2. 写方法白名单：其它前缀的写方法不再全开 —— `POST` 仅放行前端实际使用的
+#    10 条精确路径（见 `_ALLOWED_POST_UPSTREAM_PATHS`），其余 `POST` 与全部
+#    `PUT` / `PATCH` / `DELETE` 一律 405 且不转发。
 #
 # ## 为什么闸在 routes，而不是 proxy.forward()
 #
 # `schedule.save_schedule` 的服务端路径内部就要 `forward("PUT", "system/config")`。
 # 在 `forward()` 里全局拒写，会把定时任务保存一起打断 —— 那是在修安全的名义下
 # 干掉一个正常功能。所以闸只挂在**浏览器入口** `upstream()` 上：
-# 浏览器来的非 GET 拒掉，服务端自己调 `forward` 照旧。
+# 浏览器来的非放行写方法拒掉，服务端自己调 `forward` 照旧。
 #
 # ## 为什么是 405 不是 403
 #

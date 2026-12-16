@@ -297,6 +297,11 @@ def ensure_safe_ai_base_url(url: str) -> None:
     主机名字面量与 DNS 解析后的 IP 双查。loopback / RFC1918 私网 /
     host.docker.internal / compose 服务名（ollama、vllm…）一律放行 ——
     自托管部署依赖它们。
+
+    边界：这是保存配置与构造客户端前的静态闸，不是连接级 SSRF 沙箱。
+    按需求 DNS 解析失败按放行处理（离线/自定义本地名不误杀），且校验与
+    HTTP 客户端实际建连之间存在 DNS 重绑定（TOCTOU）窗口；如需更强隔离
+    应在网络层限制出站目标。
     """
     raw = (url or "").strip()
     if not raw:

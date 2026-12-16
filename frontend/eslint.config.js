@@ -26,6 +26,10 @@ const FETCH_BAN = {
       message: FETCH_MESSAGE,
     },
     {
+      selector: "MemberExpression[computed=true][property.value='fetch'][object.type='TSAsExpression'][object.expression.name=/^(window|globalThis|self|global)$/]",
+      message: FETCH_MESSAGE,
+    },
+    {
       selector: "VariableDeclarator[init.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.name='fetch']",
       message: FETCH_MESSAGE,
     },
@@ -34,11 +38,27 @@ const FETCH_BAN = {
       message: FETCH_MESSAGE,
     },
     {
+      selector: "VariableDeclarator[init.type='TSAsExpression'][init.expression.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.name='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "VariableDeclarator[init.type='TSAsExpression'][init.expression.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.value='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
       selector: "AssignmentExpression[left.type='ObjectPattern'][right.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.name='fetch']",
       message: FETCH_MESSAGE,
     },
     {
       selector: "AssignmentExpression[left.type='ObjectPattern'][right.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.value='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "AssignmentExpression[left.type='ObjectPattern'][right.type='TSAsExpression'][right.expression.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.name='fetch']",
+      message: FETCH_MESSAGE,
+    },
+    {
+      selector: "AssignmentExpression[left.type='ObjectPattern'][right.type='TSAsExpression'][right.expression.name=/^(window|globalThis|self|global)$/] > ObjectPattern > Property[key.value='fetch']",
       message: FETCH_MESSAGE,
     },
     {

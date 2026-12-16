@@ -104,7 +104,7 @@ def test_save_ai_settings_rejects_metadata_base_url(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         settings_api.save_ai_settings(
             settings_api.AiSettingsIn(
-                provider="openai_compat",
+                provider="openai",
                 base_url="http://169.254.169.254/latest/meta-data/",
             )
         )
@@ -112,6 +112,8 @@ def test_save_ai_settings_rejects_metadata_base_url(monkeypatch):
     assert exc.value.status_code == 400
     assert "ai_base_url" not in saved
     assert app_settings.ai_base_url == ""
+    # 校验在任何内存字段被改写之前：provider 也不能已经被改成 "openai"
+    assert app_settings.ai_provider == "openai_compat"
 
 
 def test_save_ai_settings_keeps_allowing_local_ollama(monkeypatch):
