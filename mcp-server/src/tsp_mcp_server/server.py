@@ -68,9 +68,14 @@ if _has("read:market"):
         return _call("GET", "/api/kline/instruments/search", params={"q": query, "limit": limit})
 
     @mcp.tool()
-    def get_kline(symbol: str, limit: int = 30) -> str:
-        """标的日K (前复权): date/open/high/low/close/volume/amount, 最新在后。"""
-        return _call("GET", "/api/kline/daily", params={"symbol": symbol, "limit": limit})
+    def get_kline(symbol: str, days: int = 120) -> str:
+        """标的日K (前复权): date/open/high/low/close/volume/amount, 最新在后。
+
+        days: 最近交易日数量，取值 10..2000（默认 120），对应 /api/kline/daily 的 days 参数。
+        """
+        if isinstance(days, bool) or not isinstance(days, int) or not 10 <= days <= 2000:
+            return "错误: days 必须是 10..2000 的整数（默认 120）"
+        return _call("GET", "/api/kline/daily", params={"symbol": symbol, "days": days})
 
     @mcp.tool()
     def get_index_kline(symbol: str = "000001.SH", days: int = 60) -> str:
@@ -144,12 +149,18 @@ if _has("run:backtest"):
 
         end = date.today()
         start = end - timedelta(days=days)
-        return _call("POST", "/api/backtest/strategy/run", json={
-            "strategy_id": strategy_id,
-            "symbols": symbols,
-            "start": start.isoformat(),
-            "end": end.isoformat(),
-        })
+        return _call(
+            "POST",
+            "/api/backtest/strategy/run",
+            json={
+                "strategy_id": strategy_id,
+                "symbols": symbols,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            },
+            # 长耗时计算接口：对齐前端 COMPUTE_REQUEST_TIMEOUT_MS=300_000，不能沿用全局 60s。
+            timeout=300.0,
+        )
 
 
 def main() -> None:
