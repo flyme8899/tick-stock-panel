@@ -36,7 +36,7 @@ afterEach(async () => {
 })
 
 function stubStatus(payload: Record<string, unknown>) {
-  const fetchMock = vi.fn(async () => new Response(JSON.stringify(payload), {
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify(payload), {
     status: 200,
     headers: { 'content-type': 'application/json' },
   }))
@@ -103,7 +103,7 @@ it('请求失败 → 检测中（不给假结论）', async () => {
 it('命中共享的 dsa-status 缓存键（不与页内重复轮询）', async () => {
   const fetchMock = stubStatus({ enabled: true, base_url: 'http://x', reachable: true, detail: '' })
   await renderAccessory()
-  expect(fetchMock).toHaveBeenCalledWith('/api/dsa/status')
+  expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/dsa/status')
   // 缓存里应存在 dsa-status 这一项
   expect(client.getQueryData(['dsa-status'])).toBeTruthy()
 })

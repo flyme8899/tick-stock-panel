@@ -149,7 +149,7 @@ it('改动清单取数机制可用（git 可调用；不要求工作树非空）
  * DSA 拍则改由它自己那套边界测(gdsaledgerIsolation)守。这样红线不丢, 也不会
  * 因为下一拍碰了 DSA 就红。
  */
-const DSA_SCOPED_BATCHES = ['20261026gdsaledger', 'fix/20261026gdsaledger', '20261025gdsa2', '20261025gdsa', '20261026gdsaux', 'fix/20261026gdsaux', '20261026gdsasec', 'fix/20261026gdsasec', '20261027gargsnap', 'fix/20261027gargsnap']
+const DSA_SCOPED_BATCHES = ['20261026gdsaledger', 'fix/20261026gdsaledger', '20261025gdsa2', '20261025gdsa', '20261026gdsaux', 'fix/20261026gdsaux', '20261026gdsasec', 'fix/20261026gdsasec', '20261027gargsnap', 'fix/20261027gargsnap', 'feat/p1-frontend-eslint-unified-client']
 
 function currentBatchIsDsaScoped(): boolean {
   // 分支名比 commit subject 可靠：工作树在提交之前，HEAD 还停在上一拍。
