@@ -49,7 +49,7 @@ TSP_TOKEN=tsp_xxx uv run tsp-mcp-server   # stdio JSON-RPC, 供客户端拉起
 | scope | 工具 | 说明 |
 | :--- | :--- | :--- |
 | `read:market` | `search_instrument` | 代码/名称/拼音搜标的 |
-| | `get_kline` | 标的日K (前复权) |
+| | `get_kline` | 标的日K (前复权)；`days` 取 10..2000（默认 120，JSON Schema 已带范围），旧参数 `limit` 已弃用并兼容映射为 `days` |
 | | `get_index_kline` | 指数日K |
 | | `get_market_overview` | 涨跌家数/成交额/涨停连板/情绪 |
 | `read:analysis` | `get_regime_state` | 最新市场环境阶段 |

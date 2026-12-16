@@ -10,10 +10,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+from typing import Annotated
 
 import httpx
 from mcp.server.mcpserver import MCPServer
+from pydantic import Field
+
+logger = logging.getLogger(__name__)
 
 BASE = os.environ.get("TSP_BASE", "http://127.0.0.1:3018").rstrip("/")
 TOKEN = os.environ.get("TSP_TOKEN", "")
@@ -68,9 +73,27 @@ if _has("read:market"):
         return _call("GET", "/api/kline/instruments/search", params={"q": query, "limit": limit})
 
     @mcp.tool()
-    def get_kline(symbol: str, limit: int = 30) -> str:
-        """标的日K (前复权): date/open/high/low/close/volume/amount, 最新在后。"""
-        return _call("GET", "/api/kline/daily", params={"symbol": symbol, "limit": limit})
+    def get_kline(
+        symbol: str,
+        days: Annotated[int, Field(ge=10, le=2000)] = 120,
+        limit: int | None = None,
+    ) -> str:
+        """标的日K (前复权): date/open/high/low/close/volume/amount, 最新在后。
+
+        days: 最近交易日数量，取值 10..2000（默认 120），对应 /api/kline/daily 的 days 参数。
+        limit: 已弃用旧别名；仅在未传非默认 days 时映射为 days（仍按 10..2000 校验）。
+        """
+        if limit is not None:
+            logger.warning(
+                "get_kline: 参数 limit 已弃用，请改用 days（收到 limit=%r, days=%r）",
+                limit,
+                days,
+            )
+            if days == 120:
+                days = limit
+        if isinstance(days, bool) or not isinstance(days, int) or not 10 <= days <= 2000:
+            return "错误: days 必须是 10..2000 的整数（默认 120）"
+        return _call("GET", "/api/kline/daily", params={"symbol": symbol, "days": days})
 
     @mcp.tool()
     def get_index_kline(symbol: str = "000001.SH", days: int = 60) -> str:
@@ -144,12 +167,18 @@ if _has("run:backtest"):
 
         end = date.today()
         start = end - timedelta(days=days)
-        return _call("POST", "/api/backtest/strategy/run", json={
-            "strategy_id": strategy_id,
-            "symbols": symbols,
-            "start": start.isoformat(),
-            "end": end.isoformat(),
-        })
+        return _call(
+            "POST",
+            "/api/backtest/strategy/run",
+            json={
+                "strategy_id": strategy_id,
+                "symbols": symbols,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            },
+            # 长耗时计算接口：对齐前端 COMPUTE_REQUEST_TIMEOUT_MS=300_000，不能沿用全局 60s。
+            timeout=300.0,
+        )
 
 
 def main() -> None:
