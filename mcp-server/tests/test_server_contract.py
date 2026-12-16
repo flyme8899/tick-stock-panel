@@ -13,6 +13,7 @@ import asyncio
 import importlib
 import inspect
 import sys
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -296,3 +297,121 @@ def test_write_ext_rows_limit_and_schema(srv) -> None:
     too_many = module.write_ext_rows("hot", rows=[{}] * 1001)
     assert "1000" in too_many and "分批" in too_many
     assert len(recorder.calls) == calls_before
+
+
+# ── run_backtest 边界：symbols 1..50 保序去重、days 10..2000 ──────────────
+
+
+def test_run_backtest_schema_exposes_symbols_and_days_bounds(srv) -> None:
+    module, _recorder = srv
+
+    tools = asyncio.run(module.mcp.list_tools())
+    tool = next(item for item in tools if item.name == "run_backtest")
+    schema = tool.input_schema
+    props = schema["properties"]
+
+    assert props["symbols"]["type"] == "array"
+    assert props["symbols"]["minItems"] == 1
+    assert props["symbols"]["maxItems"] == 50
+    assert props["symbols"]["items"]["type"] == "string"
+    assert props["days"]["type"] == "integer"
+    assert props["days"]["minimum"] == 10
+    assert props["days"]["maximum"] == 2000
+    assert props["days"]["default"] == 90
+    assert set(schema["required"]) == {"strategy_id", "symbols"}
+
+
+def test_run_backtest_dedups_symbols_preserving_order(srv) -> None:
+    module, recorder = srv
+
+    out = module.run_backtest(
+        "ma_golden_cross",
+        [" 600519.SH ", "000001.SZ", "600519.SH", "000001.SZ", "300750.SZ"],
+        days=30,
+    )
+
+    assert out == '{"ok": true}'
+    body = recorder.calls[-1]["kwargs"]["json"]
+    assert body["symbols"] == ["600519.SH", "000001.SZ", "300750.SZ"]
+    assert body["strategy_id"] == "ma_golden_cross"
+
+
+def test_run_backtest_accepts_50_symbols_boundary(srv) -> None:
+    module, recorder = srv
+    symbols = [f"{600000 + index}.SH" for index in range(50)]
+
+    out = module.run_backtest("ma_golden_cross", symbols, days=10)
+
+    assert out == '{"ok": true}'
+    body = recorder.calls[-1]["kwargs"]["json"]
+    assert body["symbols"] == symbols
+
+
+def test_run_backtest_rejects_more_than_50_symbols_without_request(srv) -> None:
+    module, recorder = srv
+    symbols = [f"{600000 + index}.SH" for index in range(51)]
+
+    out = module.run_backtest("ma_golden_cross", symbols, days=30)
+
+    assert "50" in out and "symbols" in out and "原始入参数组" in out
+    assert recorder.calls == []
+
+
+def test_run_backtest_rejects_raw_symbols_over_50_even_with_duplicates(srv) -> None:
+    """JSON Schema maxItems=50 约束原始入参数组；去重前超过 50 也要本地拦截。"""
+    module, recorder = srv
+    symbols = [f"{600000 + index}.SH" for index in range(30)] * 2  # 60 原始，去重后 30
+
+    out = module.run_backtest("ma_golden_cross", symbols, days=30)
+
+    assert "50" in out and "symbols" in out and "原始入参数组" in out
+    assert recorder.calls == []
+
+
+def test_run_backtest_docstring_states_raw_symbol_array_bound(srv) -> None:
+    module, _recorder = srv
+    doc = inspect.getdoc(module.run_backtest) or ""
+
+    assert "原始入参数组" in doc
+    assert "1..50" in doc
+
+
+@pytest.mark.parametrize("symbols", [[], [""], ["   "], ["", "\t"]], ids=["empty", "blank", "spaces", "mixed-blank"])
+def test_run_backtest_rejects_blank_symbols_without_request(srv, symbols) -> None:
+    module, recorder = srv
+
+    out = module.run_backtest("ma_golden_cross", symbols, days=30)
+
+    assert "symbols" in out
+    assert recorder.calls == []
+
+
+def test_run_backtest_rejects_non_string_symbol_without_request(srv) -> None:
+    module, recorder = srv
+
+    out = module.run_backtest("ma_golden_cross", ["600519.SH", 1], days=30)
+
+    assert "symbols" in out
+    assert recorder.calls == []
+
+
+def test_run_backtest_accepts_days_boundaries(srv) -> None:
+    module, recorder = srv
+
+    module.run_backtest("ma_golden_cross", ["600519.SH"], days=10)
+    first = recorder.calls[-1]["kwargs"]["json"]
+    module.run_backtest("ma_golden_cross", ["600519.SH"], days=2000)
+    second = recorder.calls[-1]["kwargs"]["json"]
+
+    assert (date.fromisoformat(first["end"]) - date.fromisoformat(first["start"])).days == 10
+    assert (date.fromisoformat(second["end"]) - date.fromisoformat(second["start"])).days == 2000
+
+
+@pytest.mark.parametrize("bad", [9, 0, -1, 2001, 10_000, True])
+def test_run_backtest_rejects_out_of_range_days_without_request(srv, bad) -> None:
+    module, recorder = srv
+
+    out = module.run_backtest("ma_golden_cross", ["600519.SH"], days=bad)
+
+    assert "10..2000" in out
+    assert recorder.calls == []
