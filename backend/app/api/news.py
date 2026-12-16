@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.news.config import (
@@ -212,8 +212,12 @@ def theme_board_view(
 
 
 @router.get("/health")
-def health():
-    return health_payload()
+def health(request: Request):
+    payload = health_payload()
+    scheduler = getattr(request.app.state, "news_scheduler", None)
+    if scheduler is not None and hasattr(scheduler, "status"):
+        payload["scheduler"] = scheduler.status()
+    return payload
 
 
 @router.put("/sources")

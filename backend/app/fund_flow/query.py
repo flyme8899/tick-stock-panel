@@ -278,19 +278,38 @@ def _etf_money_fields(
     navigator: dict[str, dict[str, float | None]],
     inflows: dict[str, dict[str, float | None]],
 ) -> dict:
-    """份额推算的净流入和领航者金额都是亿元。缺数留空，不写成 0。"""
+    """份额推算的净流入和领航者金额都是亿元。缺数留空，不写成 0。
+
+    权威稿件缺失时只在独立只读字段暴露份额×收盘价派生参考与 provenance，
+    绝不覆盖 flow_net* 等权威字段（两种口径存在系统性差异）。
+    """
     article = navigator.get(code) or {}
     computed = inflows.get(code) or {}
     flow_net = article.get("net_1d")
+    flow_net_5d = article.get("net_5d")
+    flow_net_20d = article.get("net_20d")
     net_1d = computed.get("net_inflow_1d")
+    net_5d = computed.get("net_inflow_5d")
+    net_20d = computed.get("net_inflow_20d")
+    authority_missing = flow_net is None and flow_net_5d is None and flow_net_20d is None
+    derived = {
+        "derived_inflow_yi": net_1d if authority_missing else None,
+        "derived_inflow_5d_yi": net_5d if authority_missing else None,
+        "derived_inflow_20d_yi": net_20d if authority_missing else None,
+    }
+    has_derived = any(value is not None for value in derived.values())
     return {
         "net_inflow_1d": net_1d,
-        "net_inflow_5d": computed.get("net_inflow_5d"),
-        "net_inflow_20d": computed.get("net_inflow_20d"),
+        "net_inflow_5d": net_5d,
+        "net_inflow_20d": net_20d,
         "flow_net": flow_net,
-        "flow_net_5d": article.get("net_5d"),
-        "flow_net_20d": article.get("net_20d"),
+        "flow_net_5d": flow_net_5d,
+        "flow_net_20d": flow_net_20d,
         "flow_diverged": etf_inflow.flows_diverged(net_1d, flow_net),
+        **derived,
+        "derived_provenance": (
+            "fund_flow_shares_x_close" if authority_missing and has_derived else None
+        ),
     }
 
 
