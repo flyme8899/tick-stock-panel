@@ -1,13 +1,14 @@
 """Quant-evidence rendering and the sidecar skill hook."""
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.custom.dsa import EXTENSION_API_VERSION, EXTENSION_ID, setup
+from app.custom.dsa import EXTENSION_API_VERSION, EXTENSION_ID, dsa_bootstrap, setup
 from app.custom.dsa.dsa_bootstrap import install
 from app.custom.dsa.quant_evidence import evidence_summary, render_skill_appendix
 from app.extensions.registry import BackendExtensionRegistrar
@@ -40,14 +41,16 @@ def test_shipped_evidence_renders_known_skill_and_skips_others() -> None:
     ma 仍 [131,139,132]（min=131）。
     写 yaml ≠ path#1 ≠ 清标签。tip≠prod；6/6 ≠ 清标签。
     """
-    golden = render_skill_appendix("ma_golden_cross", _SHIPPED)
-    wave = render_skill_appendix("wave_theory", _SHIPPED)
+    # 固定 today：出厂证据窗是 2026-10-08，不能把 CI 变绿/变红绑定在真实墙钟到期日上。
+    _FIXED_TODAY = date(2026, 12, 16)
+    golden = render_skill_appendix("ma_golden_cross", _SHIPPED, today=_FIXED_TODAY)
+    wave = render_skill_appendix("wave_theory", _SHIPPED, today=_FIXED_TODAY)
 
     assert golden, "样本 131 笔 ≥ 100，应注入"
     assert "131 笔" in golden
     assert wave == ""
 
-    summary = evidence_summary(_SHIPPED)
+    summary = evidence_summary(_SHIPPED, today=_FIXED_TODAY)
     names = {item["name"] for item in summary["skills"]}
     assert "ma_golden_cross" in names
     assert "dragon_head" in names
@@ -98,15 +101,15 @@ def test_shipped_evidence_renders_known_skill_and_skips_others() -> None:
     assert dragon_row["min_sample"] == 104
     assert dragon_row["returns"] == [-49.97, -46.42, -35.98, -20.42]
     assert len(dragon_row["returns"]) == 4
-    bull_appendix = render_skill_appendix("bull_trend", _SHIPPED)
+    bull_appendix = render_skill_appendix("bull_trend", _SHIPPED, today=_FIXED_TODAY)
     assert bull_appendix, "bull 过样本闸后应可注入"
-    vb_appendix = render_skill_appendix("volume_breakout", _SHIPPED)
+    vb_appendix = render_skill_appendix("volume_breakout", _SHIPPED, today=_FIXED_TODAY)
     assert vb_appendix, "VB 过样本闸后应可注入"
-    bottom_appendix = render_skill_appendix("bottom_volume", _SHIPPED)
+    bottom_appendix = render_skill_appendix("bottom_volume", _SHIPPED, today=_FIXED_TODAY)
     assert bottom_appendix, "bottom 过样本闸后应可注入"
-    ma_appendix = render_skill_appendix("ma_golden_cross", _SHIPPED)
+    ma_appendix = render_skill_appendix("ma_golden_cross", _SHIPPED, today=_FIXED_TODAY)
     assert ma_appendix, "ma 过样本闸后应可注入"
-    dragon_appendix = render_skill_appendix("dragon_head", _SHIPPED)
+    dragon_appendix = render_skill_appendix("dragon_head", _SHIPPED, today=_FIXED_TODAY)
     assert dragon_appendix, "dragon 过样本闸后应可注入"
     assert "104 笔" in dragon_appendix
 
@@ -159,7 +162,7 @@ ma_golden_cross:
         encoding="utf-8",
     )
 
-    text = render_skill_appendix("ma_golden_cross", path)
+    text = render_skill_appendix("ma_golden_cross", path, today=date(2026, 10, 20))
 
     assert "量化回测参考" in text
     assert "「MA金叉」" in text
@@ -206,6 +209,14 @@ def test_hook_appends_only_matching_skills(monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setattr(base, "load_skill_from_yaml", base.load_skill_from_yaml)
     monkeypatch.setattr(skills_pkg, "load_skill_from_yaml", skills_pkg.load_skill_from_yaml)
     monkeypatch.setattr(base, "load_skill_from_markdown", base.load_skill_from_markdown)
+
+    # dsa_bootstrap 用 importlib 另起模块加载 quant_evidence.py；给钩子一个固定时钟，
+    # 否则样例 yaml（as_of=2026-10-08）会在 2027-01-06 后按真实墙钟过期、测试变红。
+    class _PinnedRenderer:
+        def render_skill_appendix(self, skill_name: str, path: Path | None = None) -> str:
+            return render_skill_appendix(skill_name, path, today=date(2026, 10, 20))
+
+    monkeypatch.setattr(dsa_bootstrap, "_load_renderer", lambda: _PinnedRenderer())
 
     golden_path = _VENDOR / "strategies" / "ma_golden_cross.yaml"
     wave_path = _VENDOR / "strategies" / "wave_theory.yaml"
