@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -23,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 MAX_EXT_QUERY_LIMIT = 200
 MAX_WRITE_EXT_ROWS = 1000  # 面板 IngestReq.rows 上限 5000；MCP 侧更保守，要求分批
+MAX_BACKTEST_SYMBOLS = 50
+MIN_BACKTEST_DAYS = 10
+MAX_BACKTEST_DAYS = 2000
 CN_TZ = timezone(timedelta(hours=8))
 
 BASE = os.environ.get("TSP_BASE", "http://127.0.0.1:3018").rstrip("/")
@@ -178,8 +180,43 @@ if _has("write:ext"):
 if _has("run:backtest"):
 
     @mcp.tool()
-    def run_backtest(strategy_id: str, symbols: list[str], days: int = 90) -> str:
-        """对指定标的跑策略回测 (纯 Polars 引擎), 返回指标/回合/净值。窗口别太大, 90~365 天为宜。"""
+    def run_backtest(
+        strategy_id: str,
+        symbols: Annotated[list[str], Field(min_length=1, max_length=MAX_BACKTEST_SYMBOLS)],
+        days: Annotated[int, Field(ge=MIN_BACKTEST_DAYS, le=MAX_BACKTEST_DAYS)] = 90,
+    ) -> str:
+        """对指定标的跑策略回测 (纯 Polars 引擎), 返回指标/回合/净值。
+
+        symbols: 1..50 只股票代码（保序去重）；越限或全空直接返回错误，不发请求。
+        days: 回测窗口天数，取值 10..2000（默认 90）；窗口别太大, 90~365 天为宜。
+        """
+        if (
+            isinstance(days, bool)
+            or not isinstance(days, int)
+            or not MIN_BACKTEST_DAYS <= days <= MAX_BACKTEST_DAYS
+        ):
+            return "错误: days 必须是 10..2000 的整数（默认 90）"
+        if not isinstance(symbols, list):
+            return f"错误: symbols 必须是股票代码数组（1..{MAX_BACKTEST_SYMBOLS} 只）"
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols:
+            if not isinstance(raw, str):
+                return f"错误: symbols 每项必须是股票代码字符串（1..{MAX_BACKTEST_SYMBOLS} 只）"
+            symbol = raw.strip()
+            if not symbol:
+                return f"错误: symbols 里的股票代码不能为空（1..{MAX_BACKTEST_SYMBOLS} 只）"
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+            deduped.append(symbol)
+        if not deduped:
+            return f"错误: symbols 至少需要 1 只股票（1..{MAX_BACKTEST_SYMBOLS} 只）"
+        if len(deduped) > MAX_BACKTEST_SYMBOLS:
+            return (
+                f"错误: symbols 单次最多 {MAX_BACKTEST_SYMBOLS} 只"
+                f"（去重后 {len(deduped)} 只），请分批回测"
+            )
         end = datetime.now(CN_TZ).date()
         start = end - timedelta(days=days)
         return _call(
@@ -187,7 +224,7 @@ if _has("run:backtest"):
             "/api/backtest/strategy/run",
             json={
                 "strategy_id": strategy_id,
-                "symbols": symbols,
+                "symbols": deduped,
                 "start": start.isoformat(),
                 "end": end.isoformat(),
             },
