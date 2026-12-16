@@ -904,8 +904,12 @@ def _timestamp_to_beijing_datetime(col: pl.Expr) -> pl.Expr:
 
 
 def _datetime_to_ms(dt: datetime) -> int:
-    """datetime → 毫秒时间戳 (供 SDK start_time / end_time 使用)。"""
-    return int(dt.timestamp() * 1000)
+    """datetime → 毫秒时间戳 (供 SDK start_time / end_time 使用)。
+
+    naive datetime 在本项目约定为北京墙钟 (分钟/日 K 窗口与
+    cn_now().replace(tzinfo=None) 同口径), 统一按北京时区解释, 不随宿主时区偏移。
+    """
+    return int(_as_beijing(dt).timestamp() * 1000)
 
 
 def _quarantine_corrupt_parquet(path: Path) -> Path | None:

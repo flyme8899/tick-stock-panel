@@ -34,9 +34,13 @@ ALLOWED_HOST_CLOCK_FILES = {
 
 
 def _bare_host_clock_calls(source: str) -> list[tuple[int, str]]:
-    """返回无参数的 date.today() / datetime.now() / datetime.today() 调用。"""
+    """返回等价宿主本地 naive 时钟的 today()/now() 调用（含 now(None)/tz=None）。"""
     tree = ast.parse(source)
     hits: list[tuple[int, str]] = []
+
+    def _is_none(node: ast.AST | None) -> bool:
+        return isinstance(node, ast.Constant) and node.value is None
+
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -49,9 +53,17 @@ def _bare_host_clock_calls(source: str) -> list[tuple[int, str]]:
             continue
         if func.value.id not in {"date", "datetime", "_date"}:
             continue
-        if node.args or node.keywords:
-            continue
-        hits.append((node.lineno, f"{func.value.id}.{func.attr}()"))
+        args_are_naive = not node.args or all(_is_none(arg) for arg in node.args)
+        kwargs_are_naive = not node.keywords or all(
+            kw.arg == "tz" and _is_none(kw.value) for kw in node.keywords
+        )
+        if func.attr == "today":
+            if args_are_naive and kwargs_are_naive:
+                hits.append((node.lineno, f"{func.value.id}.{func.attr}()"))
+        elif args_are_naive and kwargs_are_naive:
+            # datetime.now() / datetime.now(None) / datetime.now(tz=None)
+            # 都等价于宿主本地 naive 时钟；带真实时区对象才是合法 aware 调用。
+            hits.append((node.lineno, f"{func.value.id}.{func.attr}()"))
     return hits
 
 
@@ -79,10 +91,11 @@ def test_clock_guard_detects_bare_calls_but_allows_aware_now() -> None:
         "datetime.now()\n"
         "datetime.now(__import__('datetime').timezone.utc)\n"
         "datetime.now(None)\n"
+        "datetime.now(tz=None)\n"
         "# date.today()\n"
     )
     hits = _bare_host_clock_calls(source)
-    assert [hit[0] for hit in hits] == [2, 3]
+    assert [hit[0] for hit in hits] == [2, 3, 5, 6]
 
 
 def test_utc_2000_is_next_beijing_day() -> None:
