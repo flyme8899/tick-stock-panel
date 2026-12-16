@@ -120,14 +120,18 @@ tip 锚定值（本拍不改上游默认，改须显式）：
 | 字段 | 作用 |
 |---|---|
 | `as_of` | 证据窗锚定日（= `period` 右端） |
-| `expires_on` | 显式过期日；设了就优先于天数规则 |
+| `expires_on` | 显式过期日（当前 2027-04-06）；设了就优先于天数规则 |
 | `env_label` | 证据窗行情环境（当前：弱势下行，上证同期 -4.00%） |
 | `l5_entry_exit_status` | L5 表述定性状态（当前 `pending`） |
 
 三道闸，任一不过就**不注入**：
 
-1. **时效**：`as_of` 距今 > 90 日历日，或过了 `expires_on` → `expired=True`。
-   判不出时效（缺 `as_of` / `period` / `updated`）也按过期处理——判不出来不等于新鲜。
+1. **时效**：显式 `expires_on` 设了就以它为准（当前 2027-04-06，优先于天数规则）；
+   没设时 `as_of` 距今 > 90 日历日 → `expired=True`。判不出时效
+   （缺 `as_of` / `period` / `updated`）也按过期处理——判不出来不等于新鲜。
+   距过期不超过 14 天（`EXPIRY_WARN_DAYS`）时 `freshness` 返回 `expiring_soon=True`
+   与 `days_until_expiry` 并打 warning 日志（按天去重）；真过期后仍 fail-closed 返回空串。
+   判定用的「今天」取北京时间（`cn_now().date()`），不用服务器本地时区。
 2. **样本门槛**：`sample_sizes` **任一项** < 100 → 该条不注入。
    不是取平均，也不是取最大。三项里只要有一项低于 100 笔，这一项就撑不住结论。
 3. **环境标签**：缺 `env_label` 时 summary 标 `env_label_missing`。

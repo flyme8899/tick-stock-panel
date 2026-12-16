@@ -10,9 +10,11 @@ appendix so skill loading keeps working.
 
 1. ``_meta.as_of``：证据窗锚定日；缺了按 ``updated`` 兜底，两者都缺即视为
    无法判断时效 → 视为过期（fail-closed，宁可少注一条也不注入陈货）。
-2. 过期：``as_of`` 距今超过 ``EXPIRY_DAYS``（默认 90 日历日），或显式
-   ``expires_on`` 早于今天 → ``expired=True``，``render_skill_appendix``
-   返回空串并计数。
+2. 过期：显式 ``expires_on`` 优先（设了它就只按 ``expires_on`` 判过期）；
+   没设时 ``as_of`` 距今超过 ``EXPIRY_DAYS``（默认 90 日历日）→ ``expired=True``，
+   ``render_skill_appendix`` 返回空串并计数。距过期不超过 ``EXPIRY_WARN_DAYS``
+   （默认 14 天）时 ``freshness`` 返回 ``expiring_soon=True`` 并按天打 warning 日志。
+   「今天」一律取北京时间（``cn_now().date()``），不用服务器本地时区，避免 UTC 机器跨零点差一天。
 3. 样本门槛：该 skill 的 ``sample_sizes`` **任一项** < ``MIN_SAMPLE_FOR_GUIDANCE``
    （默认 100）→ 该条 guidance 不注入，``summary`` 标 ``sample_below_threshold``。
    单条 59 笔的结论推不出「这类形态负期望」这种量级的判断。
@@ -30,11 +32,20 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# 项目统一北京时间（UTC+8，无夏令时）。后端进程内用 app.market_time.cn_now；
+# DSA sidecar 以单文件 importlib 方式装载本模块、环境里没有 app 包，退化为同定义。
+_CN_TZ = timezone(timedelta(hours=8))
+try:
+    from app.market_time import cn_now as _cn_now
+except ImportError:  # pragma: no cover - sidecar 单文件装载路径
+    def _cn_now() -> datetime:
+        return datetime.now(_CN_TZ)
 
 _OFF = {"", "off", "0", "false", "none"}
 CAVEAT = (
@@ -46,6 +57,9 @@ CAVEAT = (
 # ===== 时效门禁（P-qe）=====
 MIN_SAMPLE_FOR_GUIDANCE: int = 100
 EXPIRY_DAYS: int = 90
+EXPIRY_WARN_DAYS: int = 14
+# 临期 warning 已记录的 (截止日, 今天)；按天去重，避免每次渲染/请求都刷日志。
+_EXPIRY_WARNED: set[tuple[str, str]] = set()
 ENV_LABEL_MISSING: str = ""
 L5_STATUS_PINNED: str = "pinned"
 L5_STATUS_UNPINNED: str = "未定性·勿引用"
@@ -86,9 +100,30 @@ def resolve_as_of(meta: dict[str, Any]) -> date | None:
     return _parse_iso_date(meta.get("updated"))
 
 
+def _warn_expiring(*, deadline: date, today: date, days_left: int) -> None:
+    key = (deadline.isoformat(), today.isoformat())
+    if key in _EXPIRY_WARNED:
+        return
+    _EXPIRY_WARNED.add(key)
+    logger.warning(
+        "量化证据临期：距 %s 过期还有 %d 天（今天 %s）。请重跑回测更新 quant_evidence.yaml；"
+        "过期后 render_skill_appendix 返回空串、DSA 不再注入量化证据。",
+        deadline.isoformat(),
+        days_left,
+        today.isoformat(),
+    )
+
+
 def freshness(meta: dict[str, Any], *, today: date | None = None, expiry_days: int = EXPIRY_DAYS) -> dict[str, Any]:
-    """时效判定。**判不出来就是过期**，不给「也许还行」。"""
-    moment = today or date.today()
+    """时效判定。**判不出来就是过期**，不给「也许还行」。
+
+    显式 ``expires_on`` 设了就以它为准（优先于 ``as_of + expiry_days`` 天数规则）；
+    没设时才按 ``as_of`` 对 ``expiry_days`` 判。返回里另带两个只读观测字段：
+    ``days_until_expiry``（距有效截止日的天数，已过期为负）与 ``expiring_soon``
+    （尚未过期且剩余不超过 ``EXPIRY_WARN_DAYS`` 天，命中时打 warning 日志）。
+    ``today`` 缺省用北京时间日期（``cn_now().date()``），不用服务器本地时区。
+    """
+    moment = today or _cn_now().date()
     as_of = resolve_as_of(meta)
     expires_on = _parse_iso_date(meta.get("expires_on"))
     if as_of is None:
@@ -99,33 +134,31 @@ def freshness(meta: dict[str, Any], *, today: date | None = None, expiry_days: i
             "expiry_days": int(expiry_days),
             "expired": True,
             "reason": "as_of_missing",
+            "days_until_expiry": None,
+            "expiring_soon": False,
         }
     age_days = (moment - as_of).days
-    if expires_on is not None and moment > expires_on:
-        return {
-            "as_of": as_of.isoformat(),
-            "expires_on": expires_on.isoformat(),
-            "age_days": age_days,
-            "expiry_days": int(expiry_days),
-            "expired": True,
-            "reason": "past_expires_on",
-        }
-    if age_days > int(expiry_days):
-        return {
-            "as_of": as_of.isoformat(),
-            "expires_on": "" if expires_on is None else expires_on.isoformat(),
-            "age_days": age_days,
-            "expiry_days": int(expiry_days),
-            "expired": True,
-            "reason": "age_exceeded",
-        }
+    if expires_on is not None:
+        deadline = expires_on
+        expired = moment > expires_on
+        reason = "past_expires_on" if expired else ""
+    else:
+        deadline = as_of + timedelta(days=int(expiry_days))
+        expired = age_days > int(expiry_days)
+        reason = "age_exceeded" if expired else ""
+    days_until_expiry = (deadline - moment).days
+    expiring_soon = (not expired) and days_until_expiry <= EXPIRY_WARN_DAYS
+    if expiring_soon:
+        _warn_expiring(deadline=deadline, today=moment, days_left=days_until_expiry)
     return {
         "as_of": as_of.isoformat(),
         "expires_on": "" if expires_on is None else expires_on.isoformat(),
         "age_days": age_days,
         "expiry_days": int(expiry_days),
-        "expired": False,
-        "reason": "",
+        "expired": expired,
+        "reason": reason,
+        "days_until_expiry": days_until_expiry,
+        "expiring_soon": expiring_soon,
     }
 
 
@@ -186,9 +219,11 @@ def load_evidence(path: Path | None = None) -> dict[str, Any]:
     return data
 
 
-def render_skill_appendix(skill_name: str, path: Path | None = None) -> str:
+def render_skill_appendix(
+    skill_name: str, path: Path | None = None, *, today: date | None = None
+) -> str:
     try:
-        return _render_skill_appendix(skill_name, path)
+        return _render_skill_appendix(skill_name, path, today=today)
     except Exception as exc:  # noqa: BLE001 - 渲染失败时保持原技能文本
         logger.debug("量化证据渲染失败(%s): %s", skill_name, exc)
         return ""
@@ -254,7 +289,7 @@ def evidence_summary(path: Path | None = None, *, today: date | None = None) -> 
     }
 
 
-def _render_skill_appendix(skill_name: str, path: Path | None) -> str:
+def _render_skill_appendix(skill_name: str, path: Path | None, *, today: date | None = None) -> str:
     data = load_evidence(shipped_evidence_path() if path is None else path)
     body = data.get(skill_name)
     if not isinstance(body, dict):
@@ -262,7 +297,7 @@ def _render_skill_appendix(skill_name: str, path: Path | None) -> str:
     meta_raw = data.get("_meta")
     meta = meta_raw if isinstance(meta_raw, dict) else {}
 
-    gate = evidence_gate(skill_name, body, meta)
+    gate = evidence_gate(skill_name, body, meta, today=today)
     if not gate["injectable"]:
         reason = gate["freshness"]["reason"] or gate["sample"]["reason"] or "not_injectable"
         logger.info(
@@ -392,6 +427,8 @@ def _empty_meta() -> dict[str, Any]:
             "expiry_days": EXPIRY_DAYS,
             "expired": True,
             "reason": "as_of_missing",
+            "days_until_expiry": None,
+            "expiring_soon": False,
         },
         "env_label_missing": True,
     }

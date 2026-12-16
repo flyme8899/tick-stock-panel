@@ -56,11 +56,17 @@ _meta:
   # shrink+bull+VB+bottom+ma 旁注保留；同源差 231≠233 / 245≠234 / 100≠55 / 75≠73＝接受面板。
   # 写 yaml ≠ 清标签 ≠ path#1 ≠ 可放量；matched 四腿未丢；verdict 维持 strongly_negative。
   # ---- P-qe 时效门禁（20261026gdsaledger 并进）----
-  # as_of 是证据窗的锚定日（= period 右端）。超过 90 日历日即视为过期，
+  # as_of 是证据窗的锚定日（= period 右端）。未设 expires_on 时超过 90 日历日视为过期，
   # 过期后 render_skill_appendix 返回空串、不注入技能提示（fail-closed）。
   as_of: "2026-10-08"
   # 显式过期日（可选）；设了就优先于「as_of + 90 天」规则。
-  expires_on: "2027-01-06"
+  expires_on: "2027-04-06"
+  # ---- 20261216 时效延期（P0 止血）----
+  # 窗口沿用当前 prod 权威基线（共享 period 2026-07-08 ~ 2026-10-08；各策略扩窗见各自 note，
+  # 本拍不改数值、不重跑）；显式将 expires_on 由 2027-01-06 延至 2027-04-06（+90 天），
+  # 避免 2027-01-06 后 render_skill_appendix 全部返回空串、DSA 静默失去量化证据。
+  # 本延期不是重新回测；待后续固定参数自动化回测产物生成后替换本 yaml。
+  # env_label 沿用现值「弱势下行（上证同期 -4.00%）」，env_label_missing=False；到期前 14 天临期告警。
   # 证据窗行情环境：同期上证 -4.00%，属弱势下行窗口。空值会被 summary 标
   # env_label_missing，且不得把证据当「全环境适用」。
   env_label: "弱势下行（上证同期 -4.00%）"
