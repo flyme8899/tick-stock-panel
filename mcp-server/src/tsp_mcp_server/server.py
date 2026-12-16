@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 import httpx
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 MAX_EXT_QUERY_LIMIT = 200
 MAX_WRITE_EXT_ROWS = 1000  # 面板 IngestReq.rows 上限 5000；MCP 侧更保守，要求分批
+CN_TZ = timezone(timedelta(hours=8))
 
 BASE = os.environ.get("TSP_BASE", "http://127.0.0.1:3018").rstrip("/")
 TOKEN = os.environ.get("TSP_TOKEN", "")
@@ -178,9 +180,7 @@ if _has("run:backtest"):
     @mcp.tool()
     def run_backtest(strategy_id: str, symbols: list[str], days: int = 90) -> str:
         """对指定标的跑策略回测 (纯 Polars 引擎), 返回指标/回合/净值。窗口别太大, 90~365 天为宜。"""
-        from datetime import date, timedelta
-
-        end = date.today()
+        end = datetime.now(CN_TZ).date()
         start = end - timedelta(days=days)
         return _call(
             "POST",

@@ -26,6 +26,7 @@ from app.config import settings
 from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import index_sync, instrument_sync, kline_sync
+from app.services.data_status_cache import invalidate_data_cache
 from app.services import preferences as _prefs
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.pools import DEMO_SYMBOLS, get_pool
@@ -155,12 +156,6 @@ def _noop(stage: str, pct: int, msg: str, **kwargs) -> None:  # noqa: ARG001
     pass
 
 
-def _invalidate(table: str | None = None) -> None:
-    """stage 写完调用,让 /api/data/status 只重算被影响的那张表。"""
-    from app.api.data import invalidate_data_cache
-    invalidate_data_cache(table)
-
-
 def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     """解析标的池 — 以 CN_Equity_A (沪深京A股 ~5522只) 为主。
 
@@ -204,7 +199,7 @@ def run_instruments_sync(repo: KlineRepository) -> dict:
     """
     rows = instrument_sync.sync_instruments(repo.store.data_dir)
     _refresh_instruments_view(repo)
-    _invalidate("instruments")
+    invalidate_data_cache("instruments")
     # 维表更新后重建 enriched 缓存 (clear + refresh, 与设置页「清理并刷新」同等效果)
     if rows > 0:
         repo.clear_cache()
@@ -238,7 +233,7 @@ def run_now(
     if inst_rows > 0:
         _refresh_instruments_view(repo)
     emit("sync_instruments", 8, f"个股维表同步完成,{inst_rows} 只标的")
-    _invalidate("instruments")
+    invalidate_data_cache("instruments")
 
     emit("resolve_universe", 9, "解析标的池…")
     universe = _resolve_universe(capset, repo)
@@ -371,7 +366,7 @@ def run_now(
         new_daily_days = 365
         emit("sync_daily", 45, "日K 完成")
         logger.info("sync_daily: [%s ~ %s] done", start_date, today)
-    _invalidate("daily")
+    invalidate_data_cache("daily")
 
     # 完整性修复时删除股票 enriched 的坏分区: 增量重算只算 enriched 里不存在
     # 的日期, 盘中快照日分区已存在(虽是错的), 不删永远不会被重算。删除后
@@ -425,7 +420,7 @@ def run_now(
     can_sync_adj = capset.has(Cap.ADJ_FACTOR) or adj_provider != "tickflow"
     if can_sync_adj:
         from datetime import datetime, timedelta
-        adj_end = datetime.now()
+        adj_end = cn_now().replace(tzinfo=None)
         if daily_range_start is not None:
             adj_start = datetime.combine(daily_range_start, datetime.min.time())
         else:
@@ -452,7 +447,7 @@ def run_now(
         else:
             emit("sync_adj", 60, "除权因子完成,无新增")
             logger.info("sync_adj: [%s ~ %s] no new factors", adj_start_str, adj_end_str)
-        _invalidate("adj_factor")
+        invalidate_data_cache("adj_factor")
     else:
         skipped.append("sync_adj")
         logger.info("sync_adj skipped: no ADJ_FACTOR capability")
@@ -545,7 +540,7 @@ def run_now(
         written_enriched = 0
         logger.info("compute_enriched: skip (no new daily, no adj_factor changes)")
     _refresh_single_view(repo, "kline_enriched")
-    _invalidate("enriched")
+    invalidate_data_cache("enriched")
     _refresh_candle_patterns(repo.store.data_dir)
     chip_summary = _refresh_chip(repo.store.data_dir)
     if chip_summary.get("rows"):
@@ -604,9 +599,9 @@ def run_now(
                     on_chunk_done=_index_chunk,
                 )
                 emit("sync_index", 88, f"指数日K完成,{written_index_daily} 行")
-                _invalidate("index_instruments")
-                _invalidate("index_daily")
-                _invalidate("index_enriched")
+                invalidate_data_cache("index_instruments")
+                invalidate_data_cache("index_daily")
+                invalidate_data_cache("index_enriched")
 
             if pull_etf:
                 emit("sync_index", 88, "同步 ETF 维表…")
@@ -660,8 +655,8 @@ def run_now(
                     on_chunk_done=_etf_chunk,
                 )
                 emit("sync_index", 88, f"ETF 日K完成,{written_etf_daily} 行")
-                _invalidate("etf_instruments")
-                _invalidate("etf_daily")
+                invalidate_data_cache("etf_instruments")
+                invalidate_data_cache("etf_daily")
 
             repo.refresh_index_views()
             emit(
@@ -699,7 +694,7 @@ def run_now(
         minute_cover_days = len(list(minute_dir.glob("date=*"))) if minute_dir.exists() else 0
         emit("sync_minute", 93, f"分钟K完成,覆盖 {minute_cover_days} 天")
         logger.info("sync_minute: [%s ~ %s] done, %d days", minute_start, today, minute_cover_days)
-        _invalidate("minute")
+        invalidate_data_cache("minute")
     else:
         skipped.append("sync_minute")
         if minute_on:
@@ -722,8 +717,6 @@ def run_now(
             emit("compute_regime", 90, "计算市场环境…")
             from app.services import regime_builder
 
-            from app.api.regime import invalidate_regime_cache
-
             # 增量入口自己会在口径漂移时拒绝补算(返回空表)。这里先读一次结论, 好让
             # 管道把它记成"跳过的原因", 而不是安静地显示"市场环境 0 天"。
             caliber_blocked = False
@@ -745,7 +738,7 @@ def run_now(
             new_regime = regime_builder.compute_regime_incremental(repo, repo.store.data_dir)
             regime_days = new_regime.height if not new_regime.is_empty() else 0
             if regime_days:
-                invalidate_regime_cache()
+                regime_builder.clear_regime_rows_cache()
                 logger.info("compute_regime: %d days", regime_days)
             if caliber_blocked:
                 skipped.append("regime_caliber_drift")
@@ -830,7 +823,7 @@ def run_now(
     _refresh_views(repo)
 
     emit("done", 100, "完成")
-    _invalidate(None)  # 兜底:全清
+    invalidate_data_cache(None)  # 兜底:全清
 
     result = {
         "universe_size": len(universe),
@@ -915,14 +908,14 @@ def run_adj_factor_sync(
     emit("sync_adj", 10, f"获取除权因子 [{window_label}, {len(universe)} 只]…")
     written_adj, affected = kline_sync.sync_adj_factor(
         universe, repo, capset,
-        start_time=start, end_time=datetime.now(),
+        start_time=start, end_time=cn_now().replace(tzinfo=None),
         on_chunk_done=_adj_chunk_progress,
     )
     affected = sorted(set(affected))
     _refresh_single_view(repo, "adj_factor")
     emit("sync_adj", 65,
          f"除权因子完成,新增 {written_adj} 行,因子变更 {len(affected)} 只")
-    _invalidate("adj_factor")
+    invalidate_data_cache("adj_factor")
 
     # enriched 局部重算: 与管道「无新日期 + 有新除权因子」分支同语义 (只重算受影响个股)
     enriched_dir = repo.store.data_dir / "kline_daily_enriched"
@@ -938,7 +931,7 @@ def run_adj_factor_sync(
         written_enriched = run_pipeline(symbols=affected, on_batch_done=_enriched_batch_progress)
         _refresh_single_view(repo, "kline_enriched")
         emit("compute_enriched", 95, f"enriched 完成,{len(affected)} 只个股")
-        _invalidate("enriched")
+        invalidate_data_cache("enriched")
         _refresh_candle_patterns(repo.store.data_dir)
     elif affected:
         logger.info("standalone adj sync: enriched 未构建, 跳过局部重算 (交由盘后管道全量计算)")

@@ -3,98 +3,24 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
-import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
 
 from fastapi import APIRouter, Request
 
 from app.enriched_generation import EnrichedPublication
 from app.indicators.pipeline import ENRICHED_COLUMNS
+from app.services.data_status_cache import (
+    get_storage as _get_storage_impl,
+    get_table_stats as _get_table_stats,
+    invalidate_data_cache,
+    invalidate_storage_cache,
+    last_finished as _last_finished,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/data", tags=["data"])
-
-# ===== 缓存:storage(文件扫描) + 每张表 aggregate 各自缓存 =====
-# 同步期间前端 2s 轮一次 status,每张表 aggregate 全表 count + min/max + distinct
-# 太重,加 TTL + 事件失效。stage 写完只清对应那张表的缓存。
-
-_TABLE_TTL = 30.0  # 兜底 TTL,即使没人调 invalidate 也会过期
-_TABLE_TTL_LARGE = 120.0  # 大表(分钟K等)单独 TTL，避免多分区聚合反复重算
-_STORAGE_TTL = 60.0  # storage 文件扫描独立 TTL,stage 写完不触发重算
-
-# 聚合慢的大表（分区数多、行数多），使用更长的 TTL
-_LARGE_TABLES = {"minute"}
-
-_storage_cache: dict[str, Any] | None = None
-_storage_cache_ts: float = 0.0
-_storage_lock = threading.Lock()
-
-_table_cache: dict[str, dict | None] = {
-    "daily": None,
-    "enriched": None,
-    "index_daily": None,
-    "index_enriched": None,
-    "index_instruments": None,
-    "etf_daily": None,
-    "etf_enriched": None,
-    "etf_instruments": None,
-    "minute": None,
-    "adj_factor": None,
-    "instruments": None,
-    "financials": None,
-}
-_table_cache_ts: dict[str, float] = {k: 0.0 for k in _table_cache}
-_table_cache_lock = threading.Lock()
-
-_last_finished_cache: dict[str, str | None] | None = None
-_last_finished_lock = threading.Lock()
-
-
-def invalidate_data_cache(table: str | None = None) -> None:
-    """数据写入/清除后调用。
-
-    table=None 时清所有表 cache + storage(粗粒度,用于 pipeline 完成/clear);
-    指定 table 时只清那张表,不影响 storage(细粒度,用于单 stage 写完)。
-    """
-    with _table_cache_lock:
-        if table is None:
-            global _storage_cache, _storage_cache_ts, _last_finished_cache
-            _storage_cache = None
-            _storage_cache_ts = 0.0
-            _last_finished_cache = None
-            for k in _table_cache:
-                _table_cache[k] = None
-                _table_cache_ts[k] = 0.0
-        elif table in _table_cache:
-            _table_cache[table] = None
-            _table_cache_ts[table] = 0.0
-
-
-def invalidate_storage_cache() -> None:
-    """向后兼容入口 — 清全部缓存。新代码请用 invalidate_data_cache(table)。"""
-    invalidate_data_cache(None)
-
-
-def _get_table_stats(name: str, fetch: Callable[[], dict | None]) -> dict | None:
-    """走 TTL+事件 双重缓存。fetch 在锁外执行避免阻塞别的请求。"""
-    ttl = _TABLE_TTL_LARGE if name in _LARGE_TABLES else _TABLE_TTL
-    now = time.time()
-    with _table_cache_lock:
-        cached = _table_cache.get(name)
-        cached_ts = _table_cache_ts.get(name, 0.0)
-        if cached is not None and (now - cached_ts) < ttl:
-            return cached
-
-    fresh = fetch()
-
-    with _table_cache_lock:
-        _table_cache[name] = fresh
-        _table_cache_ts[name] = now
-    return fresh
 
 
 def _safe_aggregate(repo, view: str) -> dict | None:
@@ -545,39 +471,8 @@ def _next_cron_run(scheduler, job_id: str) -> str | None:
 
 
 def _get_storage(data_dir: Path) -> dict:
-    """返回缓存的 storage 统计；走独立 TTL，stage 写完不触发重算。"""
-    global _storage_cache, _storage_cache_ts
-    now = time.time()
-    with _storage_lock:
-        if _storage_cache is not None and (now - _storage_cache_ts) < _STORAGE_TTL:
-            return _storage_cache
-    fresh = _compute_storage(data_dir)
-    with _storage_lock:
-        _storage_cache = fresh
-        _storage_cache_ts = now
-    return fresh
-
-
-def _last_finished(job_label: str) -> str | None:
-    """从 JobStore 读最近一次该类型任务的完成时间（缓存到 pipeline 终态失效）。"""
-    global _last_finished_cache
-    with _last_finished_lock:
-        if _last_finished_cache is not None:
-            return _last_finished_cache.get(job_label)
-
-    from app.services.pipeline_jobs import job_store
-    jobs = job_store.list_recent(limit=50)
-    cache: dict[str, str | None] = {}
-    for j in jobs:
-        if j["status"] not in ("succeeded", "failed"):
-            continue
-        if "instruments_rows" in (j.get("result") or {}) and "instruments" not in cache:
-            cache["instruments"] = j["finished_at"]
-        if "daily_days" in (j.get("result") or {}) and "pipeline" not in cache:
-            cache["pipeline"] = j["finished_at"]
-    with _last_finished_lock:
-        _last_finished_cache = cache
-    return cache.get(job_label)
+    """返回缓存的 storage 统计；状态/锁/读写由 app.services.data_status_cache 持有。"""
+    return _get_storage_impl(data_dir, _compute_storage)
 
 
 @router.get("/status")

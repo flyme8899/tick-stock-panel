@@ -35,6 +35,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+from app.market_time import cn_today
 from app.price_limits import parse_listing_date, polars_is_risk_warning_name
 
 logger = logging.getLogger(__name__)
@@ -572,7 +573,7 @@ def sync_st_history(
     中断后重跑会跳过 ``progress.json`` 里已完成的代码。
     """
     data_dir = Path(data_dir)
-    end_day = end or date.today()
+    end_day = end or cn_today()
     targets = _symbols_from_instruments(data_dir, symbols)
     if not targets:
         raise ValueError(f"没有可同步的股票代码, 请先同步标的维表: {data_dir / 'instruments'}")
@@ -692,7 +693,7 @@ def spot_check_cninfo(
     """抽查区间边界是否靠近巨潮「风险警示」公告。返回差异说明, 不修改区间。"""
     if limit <= 0 or intervals.is_empty():
         return []
-    end_day = end or date.today()
+    end_day = end or cn_today()
     symbols = intervals["symbol"].unique().sort().to_list()[:limit]
     fetcher = fetch_announcements or _fetch_cninfo_announcements
     issues: list[str] = []

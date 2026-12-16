@@ -22,6 +22,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from app.market_time import cn_today
 from app.services import regime_builder, regime_caliber
 
 
@@ -324,7 +325,7 @@ def test_full_recompute_writes_stamp(recompute_stub) -> None:
     body = resp.json()
     assert body["ok"] is True
     assert body["caliber_stamped"] is True
-    assert calls == [(date(2025, 12, 1), date.today())]
+    assert calls == [(date(2025, 12, 1), cn_today())]
     report = regime_caliber.check_caliber(data_dir)
     assert report["match"] is True
     assert "recompute" in report["stamped"]["reason"]

@@ -5,7 +5,7 @@ fetch_minute_single 构造的 naive datetime 会被 _datetime_to_ms 的 .timesta
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -204,3 +204,78 @@ def test_minute_batch_endpoint_pull_windows_are_beijing_wall_clock(monkeypatch):
         (datetime(2026, 8, 14, 9, 25, tzinfo=CN_TZ), datetime(2026, 8, 14, 15, 5, tzinfo=CN_TZ)),
         (datetime(2026, 8, 14, 9, 33, tzinfo=CN_TZ), datetime(2026, 8, 14, 15, 5, tzinfo=CN_TZ)),
     ]
+
+
+class _UTCWallClockNaive(datetime):
+    """模拟 UTC 宿主：naive datetime.timestamp() 按 UTC 解释。
+
+    用于在任意本机时区下稳定复现「naive 北京墙钟喂给 _datetime_to_ms 偏移 8 小时」。
+    """
+
+    def timestamp(self) -> float:
+        return datetime(
+            self.year, self.month, self.day, self.hour, self.minute,
+            self.second, self.microsecond, tzinfo=UTC, fold=self.fold,
+        ).timestamp()
+
+    def replace(self, *args, **kwargs):
+        tz = kwargs.get("tzinfo")
+        if "tzinfo" in kwargs and tz is not None:
+            return datetime(
+                self.year, self.month, self.day, self.hour, self.minute,
+                self.second, self.microsecond, tzinfo=tz, fold=self.fold,
+            )
+        return super().replace(*args, **kwargs)
+
+
+def test_naive_beijing_window_epoch_ms_is_host_timezone_independent(monkeypatch, tmp_path):
+    """_datetime_to_ms 及日 K / 除权 SDK 窗口必须把 naive 值按北京墙钟换算毫秒。"""
+    start = _UTCWallClockNaive(2026, 12, 16, 9, 30)
+    end = _UTCWallClockNaive(2026, 12, 16, 15, 0)
+    expected_start = int(datetime(2026, 12, 16, 9, 30, tzinfo=CN_TZ).timestamp() * 1000)
+    expected_end = int(datetime(2026, 12, 16, 15, 0, tzinfo=CN_TZ).timestamp() * 1000)
+
+    assert kline_sync._datetime_to_ms(start) == expected_start
+    assert kline_sync._datetime_to_ms(end) == expected_end
+
+    captured_daily: dict = {}
+    captured_adj: dict = {}
+
+    class _FakeKlines:
+        @staticmethod
+        def batch(symbols, **kwargs):
+            captured_daily.update(kwargs)
+            return []
+
+        @staticmethod
+        def ex_factors(symbols, **kwargs):
+            captured_adj.update(kwargs)
+            return []
+
+    class _FakeClient:
+        klines = _FakeKlines
+
+    monkeypatch.setattr(kline_sync, "get_client", lambda: _FakeClient())
+    monkeypatch.setattr(kline_sync, "_compact_klines_to_df", lambda _raw: pl.DataFrame())
+    monkeypatch.setattr(kline_sync, "_normalize_adj_factor", lambda _raw: pl.DataFrame())
+    monkeypatch.setattr(kline_sync, "sleep_between_batches", lambda *a, **k: None)
+    monkeypatch.setattr(
+        kline_sync.preferences, "get_adj_factor_provider", lambda: "tickflow"
+    )
+    monkeypatch.setattr(
+        kline_sync, "resolve_limit", lambda *a, **k: SimpleNamespace(batch=10, rpm=0)
+    )
+
+    kline_sync.sync_daily_batch(
+        ["600000.SH"], start_time=start, end_time=end, batch_size=10, rpm=0
+    )
+    assert captured_daily["start_time"] == expected_start
+    assert captured_daily["end_time"] == expected_end
+
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    capset = SimpleNamespace(has=lambda _cap: True)
+    assert kline_sync.sync_adj_factor(
+        ["600000.SH"], repo, capset, start_time=start, end_time=end
+    ) == (0, [])
+    assert captured_adj["start_time"] == expected_start
+    assert captured_adj["end_time"] == expected_end

@@ -37,7 +37,7 @@ def test_pipeline_daily_window_ends_on_beijing_today(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(daily_pipeline, "cn_today", lambda: BJ, raising=False)
     monkeypatch.setattr(instrument_sync, "sync_instruments", lambda data_dir: 0)
     monkeypatch.setattr(daily_pipeline, "_resolve_universe", lambda capset, repo=None: ["600000.SH"])
-    monkeypatch.setattr(daily_pipeline, "_invalidate", lambda table=None: None)
+    monkeypatch.setattr(daily_pipeline, "invalidate_data_cache", lambda table=None: None)
     monkeypatch.setattr(kline_sync, "sync_and_persist_daily_batch", fake_batch)
 
     repo = SimpleNamespace(

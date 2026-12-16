@@ -42,6 +42,7 @@ import pyarrow.parquet as pq
 
 from app.data_providers.normalizer import DAILY_COLS, normalize_daily
 from app.indicators.pipeline import filter_halt_days
+from app.market_time import cn_now
 from app.plugins.fuyao import client as fuyao_client
 from app.plugins.fuyao.client import FuyaoClient, FuyaoError
 
@@ -488,7 +489,7 @@ class FuyaoProvider:
         """分批产出日K,供历史同步逐批落盘,避免全市场结果累积在内存。"""
         if not symbols or asset_type != "stock":
             return
-        end_dt = end_time or datetime.now()
+        end_dt = end_time or cn_now().replace(tzinfo=None)
         start_dt = start_time or (end_dt - timedelta(days=365))
         start_d, end_d = start_dt.date(), end_dt.date()
         symset = set(symbols)
@@ -849,7 +850,7 @@ class FuyaoProvider:
         - 同日拆行(如分红/送转各一行)按成分合并后推导, 顺序不可反;
         - 配股但配股价缺失 → 无法推导, 过滤。
         """
-        today = datetime.now().date()
+        today = cn_now().replace(tzinfo=None).date()
         df = self._ensure_dump(_ADJ_DUMP_KIND, "adj_factors").rename({"thscode": "symbol"})
         df = (
             df.with_columns(
@@ -1176,12 +1177,11 @@ class FuyaoProvider:
         if dataset in ("daily", "adj_factor"):
             syms = [s for s in (symbols or [])][:3] or ["000001.SZ"]
             try:
+                now = cn_now().replace(tzinfo=None)
                 if dataset == "daily":
-                    df = self.get_daily(syms, datetime.now() - timedelta(days=30), datetime.now())
+                    df = self.get_daily(syms, now - timedelta(days=30), now)
                 else:
-                    df = self.get_adj_factors(
-                        syms, datetime.now() - timedelta(days=365), datetime.now()
-                    )
+                    df = self.get_adj_factors(syms, now - timedelta(days=365), now)
             except FuyaoError as e:
                 return {"provider": self.name, "dataset": dataset, "rows": 0, "error": str(e)}
             head = df.head(5).to_dicts()

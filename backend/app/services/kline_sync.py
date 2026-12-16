@@ -321,7 +321,7 @@ def sync_and_persist_daily_batch(
         from app.data_providers import custom as custom_sources
         if custom_sources.provider_has_dataset(provider_name, "daily"):
             provider = custom_sources.get_provider(provider_name)
-            end_time = end_date or datetime.now()
+            end_time = end_date or cn_now().replace(tzinfo=None)
             days = count or 365
             start_time = start_date or (end_time - timedelta(days=days))
             iter_daily = getattr(provider, "iter_daily", None)
@@ -369,7 +369,7 @@ def sync_and_persist_daily_batch(
 
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH, default_batch=100)
 
-    end_time = end_date or datetime.now()
+    end_time = end_date or cn_now().replace(tzinfo=None)
     start_time = start_date or (end_time - timedelta(days=365))
 
     df = sync_daily_batch(
@@ -904,8 +904,12 @@ def _timestamp_to_beijing_datetime(col: pl.Expr) -> pl.Expr:
 
 
 def _datetime_to_ms(dt: datetime) -> int:
-    """datetime → 毫秒时间戳 (供 SDK start_time / end_time 使用)。"""
-    return int(dt.timestamp() * 1000)
+    """datetime → 毫秒时间戳 (供 SDK start_time / end_time 使用)。
+
+    naive datetime 在本项目约定为北京墙钟 (分钟/日 K 窗口与
+    cn_now().replace(tzinfo=None) 同口径), 统一按北京时区解释, 不随宿主时区偏移。
+    """
+    return int(_as_beijing(dt).timestamp() * 1000)
 
 
 def _quarantine_corrupt_parquet(path: Path) -> Path | None:

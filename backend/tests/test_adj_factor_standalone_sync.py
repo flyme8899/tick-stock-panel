@@ -31,7 +31,7 @@ def _patch_common(monkeypatch, tmp_path, *, written=2, affected=("600519.SH",),
     monkeypatch.setattr(daily_pipeline, "_resolve_universe",
                         lambda capset, repo=None: ["600519.SH", "000001.SZ"])
     invalidated: list[str | None] = []
-    monkeypatch.setattr(daily_pipeline, "_invalidate", invalidated.append)
+    monkeypatch.setattr(daily_pipeline, "invalidate_data_cache", invalidated.append)
     refreshed: list[str] = []
     monkeypatch.setattr(daily_pipeline, "_refresh_single_view",
                         lambda repo, name: refreshed.append(name))
@@ -124,7 +124,7 @@ def test_no_capability_returns_skipped(monkeypatch, tmp_path):
 
     monkeypatch.setattr(kline_sync, "sync_adj_factor", boom)
     monkeypatch.setattr(daily_pipeline._prefs, "get_adj_factor_provider", lambda: "tickflow")
-    monkeypatch.setattr(daily_pipeline, "_invalidate", lambda table=None: None)
+    monkeypatch.setattr(daily_pipeline, "invalidate_data_cache", lambda table=None: None)
     monkeypatch.setattr(daily_pipeline, "_resolve_universe",
                         lambda capset, repo=None: ["600519.SH"])
 
