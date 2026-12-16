@@ -190,16 +190,19 @@ Docker 把 `analysis_bridge.py` 只读挂到 `/opt/tsp/analysis_bridge.py`。
 
 卡片本身存在 DSA 的 `analysis_history`。移出是软删除（`dismissed_at`），列表和详情不再返回，回测关联仍留在库里。同一天重复生成的大盘复盘，列表只给最新一条。`POST /api/v1/history/read` 标已读，`POST /api/v1/history/dismiss` 按主键、已读或早于 N 天移出。浏览器只打 TSP 的 `/api/dsa/upstream/...`，要有面板登录；转发层再带 DSA 会话访问上游。
 
-### 浏览器上游只读（system / portfolio）
+### 浏览器上游只读与写方法白名单（system / portfolio + 10 条 POST）
 
 `/api/dsa/upstream/*` 对前缀 **`system`** 和 **`portfolio`** **只放行 GET**（含 HEAD）。非 GET → **HTTP 405**，`detail` 写明「… 上游代理仅允许 GET（浏览器侧只读）；写操作请走服务端入口。」，**不**转发到 DSA。
+
+其它前缀的写方法走**精确白名单**：`POST` 仅放行前端实际使用的 10 条路径 —— `history/dismiss`、`history/read`、`stocks/watchlist/remove-batch`、`analysis/market-review`、`analysis/analyze`、`intelligence/sources/fetch-enabled`、`screening/screen`、`agent/chat`、`backtest/run`、`stocks/parse-import`；其余 `POST` 及全部 `PUT` / `PATCH` / `DELETE` → **HTTP 405** 且不转发。
 
 | 面 | 行为 |
 |---|---|
 | `GET /api/dsa/upstream/portfolio/risk` | 照常转发，持仓风险面板用它 |
 | `GET /api/dsa/upstream/system/…`（含 `config/export`） | 照常转发（只读；字段脱敏另议） |
 | `POST/PUT/PATCH/DELETE` 打 system / portfolio | 405，一个字节都不出网关 |
-| 其它前缀（`analysis` / `history` / `screening` / `backtest` / `intelligence` …） | **本拍一个没收窄**，写方法照旧 |
+| `POST` 打上面 10 条精确路径 | 照常转发 |
+| 其它写方法（`PUT` / `PATCH` / `DELETE` 及未列出的 `POST`） | 405，一个字节都不出网关 |
 
 **闸在 `routes.upstream`，不在 `proxy.forward()`。** 这一点是硬约束：定时任务的保存（`PUT /api/dsa/schedule`）服务端内部要 `forward("PUT", "system/config")`，在 `forward` 里全局拒写会把这个正常功能一起打断。
 

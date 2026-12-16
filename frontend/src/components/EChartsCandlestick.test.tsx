@@ -312,3 +312,25 @@ it('exposes the band constant used for the guard', async () => {
   const { KLINE_OVERLAY_BAND } = await import('./EChartsCandlestick')
   expect(KLINE_OVERLAY_BAND).toBe(0.2)
 })
+
+it('信息栏把含 HTML 的 date 转义，不产生真实 DOM 元素', async () => {
+  const evil = '<img src=x onerror="window.__xss=1">'
+  const base = rows(10).slice(0, 5)
+  const data = [...base.slice(0, 4), { ...base[4], date: evil }]
+
+  await act(async () => root.render(
+    <EChartsCandlestick data={data} symbol="600000" height={400} visibleBars="all" />,
+  ))
+
+  // 初始信息栏 (initialHTML)
+  expect(host.querySelector('img')).toBeNull()
+  expect(host.innerHTML).toContain('&lt;img')
+
+  // 悬停信息栏 (getInfoBarHTML → innerHTML)
+  const surface = host.firstElementChild as HTMLElement
+  await act(async () => { surface.dispatchEvent(new MouseEvent('mouseenter')) })
+  await hoverCandle(4)
+  expect(host.querySelector('img')).toBeNull()
+  expect(host.innerHTML).toContain('&lt;img')
+  expect((window as unknown as { __xss?: unknown }).__xss).toBeUndefined()
+})

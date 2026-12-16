@@ -51,10 +51,17 @@ export const FACTOR_BACKTEST_TIMEOUT_MS = 30 * 60 * 1000
  *  /day, 后端超时 120s) 必须把这层同步放宽。 */
 export const extPullTimeoutMs = (timeoutSeconds?: number) => (timeoutSeconds ?? 30) * 1000 + 10_000
 
-/** 合并 Content-Type 默认值与调用方 headers（兼容 plain object / Headers / tuple 数组）。 */
-function mergeRequestHeaders(init: HeadersInit | undefined, isFormData: boolean): Record<string, string> {
+/**
+ * 合并 Content-Type 默认值与调用方 headers（兼容 plain object / Headers / tuple 数组）。
+ * 只有带非 FormData body 的请求才默认加 application/json；无 body 的 GET 不再携带 Content-Type。
+ */
+function mergeRequestHeaders(
+  init: HeadersInit | undefined,
+  isFormData: boolean,
+  hasBody: boolean,
+): Record<string, string> {
   const headers: Record<string, string> = {}
-  if (!isFormData) headers['Content-Type'] = 'application/json'
+  if (hasBody && !isFormData) headers['Content-Type'] = 'application/json'
   if (!init) return headers
   const entries: [string, string][] = init instanceof Headers
     ? Array.from(init.entries())
@@ -77,7 +84,8 @@ function mergeRequestHeaders(init: HeadersInit | undefined, isFormData: boolean)
 async function performRequest(path: string, init?: RequestOptions): Promise<Response> {
   const { quiet, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {}
   const isFormData = fetchInit.body instanceof FormData
-  const headers = mergeRequestHeaders(fetchInit.headers, isFormData)
+  const hasBody = fetchInit.body !== undefined && fetchInit.body !== null
+  const headers = mergeRequestHeaders(fetchInit.headers, isFormData, hasBody)
   // 自带 signal 的调用方 (上传/串行队列) 由其自行控制中止; 其余走默认超时。
   const ctl = timeoutMs == null || fetchInit.signal ? undefined : new AbortController()
   const timeoutSeconds = Math.round((timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) / 1000)

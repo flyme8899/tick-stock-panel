@@ -57,3 +57,6 @@ backend/.env
 # ===== 其他构建产物 =====
 **/node_modules
 *.log
+
+# ===== 仓库卫生：本地 GUI 测试截图不进 Docker 构建上下文 =====
+gui-test-screenshots/

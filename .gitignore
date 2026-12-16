@@ -124,3 +124,6 @@ research/_snapshots/
 data/kronos_weights/
 # 门禁记录由人工按评估结论落盘，进 git 等于把门禁变成可回滚的文本。
 data/kronos/gate.json
+
+# ===== 仓库卫生：本地 GUI 测试截图不入库 =====
+gui-test-screenshots/

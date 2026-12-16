@@ -4,10 +4,26 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import date
 from pathlib import Path
 
 import polars as pl
+
+logger = logging.getLogger(__name__)
+_warned_missing_announce_date = False
+
+
+def _warn_missing_announce_date_once() -> None:
+    """一次性告警：缺 announce_date 时历史股本会整体回退最新值。"""
+    global _warned_missing_announce_date
+    if _warned_missing_announce_date:
+        return
+    _warned_missing_announce_date = True
+    logger.warning(
+        "财务股本表缺少 announce_date 列：历史流通股本回退为最新值，"
+        "可能影响历史换手率与 log_float_mv 因子"
+    )
 
 
 def load_share_history(data_dir: Path) -> pl.DataFrame:
@@ -54,6 +70,7 @@ def apply_historical_float_shares(
     # 严格按公告日生效 (CONTRIBUTING §3.4): 缺失 announce_date 不可回退到 period_end，
     # 否则年报 12-31 会在次年 3-4 月公告前提前生效造成未来函数。
     if "announce_date" not in shares.columns:
+        _warn_missing_announce_date_once()
         return rows
     available_date = as_date_expr("announce_date")
 

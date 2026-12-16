@@ -7,6 +7,7 @@ T3 前端成交额格式化见 frontend/src/components 测试。
 """
 from __future__ import annotations
 
+import logging
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -336,6 +337,40 @@ def test_apply_historical_float_shares_requires_announce_date() -> None:
     out = apply_historical_float_shares(rows, shares_missing_ann, today=date(2026, 1, 1))
     # 2025-02-10 不能套用年报 period_end(2024-12-31) 的 200 股；2025-05-10 可用 2025-04-28 公告的 300 股
     assert out["float_shares"].to_list() == [100.0, 300.0]
+
+
+def test_missing_announce_date_warns_once(monkeypatch, caplog) -> None:
+    """PR #285 复核遗留：缺 announce_date 列时补一次性告警，行为仍保持 fail-closed。"""
+    from app import share_capital
+
+    monkeypatch.setattr(share_capital, "_warned_missing_announce_date", False)
+    rows = pl.DataFrame({
+        "symbol": ["000001.SZ", "000001.SZ"],
+        "date": [date(2025, 2, 10), date(2025, 5, 10)],
+        "float_shares": [100.0, 100.0],
+    })
+    shares_no_col = pl.DataFrame({
+        "symbol": ["000001.SZ", "000001.SZ"],
+        "period_end": ["2024-12-31", "2025-03-31"],
+        "float_shares": [200.0, 300.0],
+    })
+
+    with caplog.at_level(logging.WARNING, logger=share_capital.__name__):
+        out_first = apply_historical_float_shares(rows, shares_no_col, today=date(2026, 1, 1))
+        out_second = apply_historical_float_shares(rows, shares_no_col, today=date(2026, 1, 1))
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and "announce_date" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "流通股本" in warnings[0]
+    assert "换手率" in warnings[0]
+    assert "log_float_mv" in warnings[0]
+    assert out_first["float_shares"].to_list() == [100.0, 100.0]
+    assert out_second["float_shares"].to_list() == [100.0, 100.0]
 
 
 # ── T6: 换手率缺失时保留原值 ─────────────────────────────────────────

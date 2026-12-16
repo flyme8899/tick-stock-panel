@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -255,6 +257,62 @@ def normalize_codex_command(command: str | None, *, strict: bool = True) -> str:
 
 _VERSION_SEGMENT_RE = re.compile(r"/v\d+(?:\.\d+)?$", re.IGNORECASE)
 
+# 云元数据服务地址（SSRF 防护只拦这几类，不拦 loopback / RFC1918 / 容器服务名）
+_METADATA_HOSTNAMES = frozenset({"metadata.google.internal"})
+_METADATA_IPS = frozenset({
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("169.254.170.2"),
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+})
+
+
+def _is_metadata_ip(value: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip in _METADATA_IPS
+
+
+def _resolve_host_ips(host: str) -> list[str]:
+    """DNS 解析主机名后返回全部 IP；解析失败返回空列表（离线/自定义本地名不误杀）。"""
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return []
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError, ValueError):
+        return []
+    return [str(info[4][0]) for info in infos if info and info[4]]
+
+
+def ensure_safe_ai_base_url(url: str) -> None:
+    """校验 AI Base URL：仅拦非 http/https scheme 与云元数据主机/IP。
+
+    主机名字面量与 DNS 解析后的 IP 双查。loopback / RFC1918 私网 /
+    host.docker.internal / compose 服务名（ollama、vllm…）一律放行 ——
+    自托管部署依赖它们。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError("AI Base URL 仅支持 http/https 协议")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("AI Base URL 缺少主机名")
+    plain_host = host.split("%", 1)[0]
+    if plain_host in _METADATA_HOSTNAMES or _is_metadata_ip(plain_host):
+        raise ValueError("AI Base URL 不允许指向云元数据服务地址")
+    if any(_is_metadata_ip(ip) for ip in _resolve_host_ips(plain_host)):
+        raise ValueError("AI Base URL 解析到云元数据服务地址，已拒绝")
+
 
 def normalize_openai_base_url(url: str) -> str:
     """Return the OpenAI-compatible base URL expected by the OpenAI SDK.
@@ -266,6 +324,7 @@ def normalize_openai_base_url(url: str) -> str:
     base = (url or "").strip().rstrip("/")
     if base.endswith("/chat/completions"):
         base = base[: -len("/chat/completions")].rstrip("/")
+    ensure_safe_ai_base_url(base)
     if _VERSION_SEGMENT_RE.search(base):
         return base
     return f"{base}/v1"

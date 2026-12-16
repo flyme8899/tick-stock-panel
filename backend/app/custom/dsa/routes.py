@@ -73,6 +73,22 @@ class ScheduleRequest(BaseModel):
 _READONLY_UPSTREAM_PREFIXES = frozenset({"system", "portfolio"})
 _READONLY_UPSTREAM_ALLOWED_METHODS = frozenset({"GET", "HEAD"})
 
+# Batch 3C：上游写方法精确白名单（只挂浏览器入口，同样不放进 proxy.forward()）。
+# 这 10 条是前端实际使用的 POST；其余 POST 与全部 PUT/PATCH/DELETE 一律 405。
+_ALLOWED_POST_UPSTREAM_PATHS = frozenset({
+    "history/dismiss",
+    "history/read",
+    "stocks/watchlist/remove-batch",
+    "analysis/market-review",
+    "analysis/analyze",
+    "intelligence/sources/fetch-enabled",
+    "screening/screen",
+    "agent/chat",
+    "backtest/run",
+    "stocks/parse-import",
+})
+_UPSTREAM_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
 
 def _reject_non_get_system_portfolio(path: str, method: str) -> None:
     """浏览器 upstream：system/portfolio 仅允许 GET，其余方法 405 且不转发。
@@ -94,6 +110,29 @@ def _reject_non_get_system_portfolio(path: str, method: str) -> None:
             detail=f"{prefix} 上游代理仅允许 GET（浏览器侧只读）；写操作请走服务端入口。",
             headers={"Allow": "GET, HEAD"},
         )
+
+
+def _reject_unlisted_upstream_write(path: str, method: str) -> None:
+    """浏览器 upstream 写方法白名单：仅放行 10 条精确 POST，其余写方法 405 且不转发。
+
+    只被 `upstream()` 调用；和上面的 system/portfolio 只读闸一样留在 routes 层，
+    **不要**下沉进 proxy 转发层（服务端自己的写调用不受影响）。
+    非法路径不在这里拦：交给既有 `forward()` 走 400，保持原来的错误口径。
+    """
+    upper = method.upper()
+    if upper not in _UPSTREAM_WRITE_METHODS:
+        return
+    try:
+        normalized = normalize_upstream_path(path)
+    except InvalidUpstreamPathError:
+        return
+    if upper == "POST" and normalized in _ALLOWED_POST_UPSTREAM_PATHS:
+        return
+    raise HTTPException(
+        status_code=405,
+        detail="上游代理仅允许只读请求与白名单内的 POST；该写操作未向浏览器开放，请走服务端入口。",
+        headers={"Allow": "GET, HEAD, POST"},
+    )
 
 
 def build_router() -> APIRouter:
@@ -188,6 +227,7 @@ def build_router() -> APIRouter:
     async def upstream(path: str, request: Request) -> Response:
         # 闸在这里，不在 forward()。见 _reject_non_get_system_portfolio 上面那段说明。
         _reject_non_get_system_portfolio(path, request.method)
+        _reject_unlisted_upstream_write(path, request.method)
         body = await request.body()
         content_type = request.headers.get("content-type")
         params = list(request.query_params.multi_items())

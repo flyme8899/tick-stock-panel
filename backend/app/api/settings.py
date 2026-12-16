@@ -279,6 +279,7 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         current_ai_context_window,
         current_ai_max_output_tokens,
         current_ai_round_checkpoint,
+        ensure_safe_ai_base_url,
         normalize_codex_command,
         normalize_codex_model,
         normalize_codex_reasoning_effort,
@@ -301,6 +302,10 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         settings.ai_codex_reasoning_effort = codex_reasoning_effort
     else:
         if req.base_url:
+            try:
+                ensure_safe_ai_base_url(req.base_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             updates["ai_base_url"] = req.base_url
             settings.ai_base_url = req.base_url
         if req.api_key is not None:
