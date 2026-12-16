@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -63,7 +64,7 @@ from app.extensions.loader import (
     start_backend_extensions,
 )
 from app.jobs import daily_pipeline
-from app.services.json_safe import SafeJSONResponse
+from app.services.json_safe import SafeJSONResponse, json_safe
 from app.services.matrix_prewarm_owner import MatrixCachePrewarmOwner
 from app.services.mining_process_lock import MiningProcessLock
 from app.services.quote_service import QuoteService
@@ -692,17 +693,16 @@ app = FastAPI(
     default_response_class=SafeJSONResponse,
 )
 
-# CORS: 默认放开所有来源 (自托管场景, 局域网访问)。
-# 注: allow_credentials=True 与 allow_origins=['*'] 不能共存 (浏览器规范),
-# 所以通配时关闭 credentials, 认证本就走 cookie/header 二选一 —— 需要凭据的部署
-# 请设 TSP_CORS_ORIGINS 收窄到具体来源, 那时 credentials 自动打开。
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_CORS_ORIGINS,
-    allow_credentials=_CORS_ORIGINS != ["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_error_handler(
+    request: Request, exc: RequestValidationError,
+) -> JSONResponse:
+    """422 详情回显里的 NaN/Infinity 必须先消毒，否则 JSONResponse 自身再抛 ValueError → 500。"""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": json_safe(exc.errors(), coerce=True)},
+    )
 
 
 # ================================================================
@@ -729,6 +729,16 @@ _AUTH_WHITELIST_EXACT = (
 # 注: /openapi.json、/api/openapi.json、/docs、/redoc 原先在这份白名单里, 为的是让
 # 未登录也能看交互式文档。现在文档默认不挂载 (见 `_api_docs_enabled`), 白名单随之清掉;
 # 用 TSP_ENABLE_API_DOCS=1 打开后它们仍可匿名访问, 开启文档就等于接受公开 schema。
+
+
+# 扩展表 JSON 写入体积上限：仅作用 POST /api/ext-data/<id>/ingest，ASGI receive 计数，
+# 超限 413（在 auth 之后、路由解析 body 之前；避免超大 JSON 占满内存）。
+# 注意: Starlette add_middleware 使用 insert(0)，后注册者在外层；期望请求顺序为
+# CORS → auth → IngestBodyLimit → router，故注册顺序相反：先 Ingest、再 auth、最后 CORS。
+app.add_middleware(
+    ext_data.IngestBodyLimitMiddleware,
+    max_bytes=ext_data.MAX_INGEST_BODY_BYTES,
+)
 
 
 @app.middleware("http")
@@ -780,7 +790,13 @@ async def auth_middleware(request: Request, call_next):
                 status_code=verdict["status"], content={"detail": verdict["detail"]},
                 headers=verdict["headers"],
             )
-        response = await call_next(request)
+        release_key = verdict.get("release_key")
+        try:
+            response = await call_next(request)
+        finally:
+            # 重计算并发槽必须在正常返回、抛错、客户端断开/超时取消时都归还。
+            if release_key:
+                api_gateway.release_heavy_slot(release_key)
         for k, v in verdict["headers"].items():
             response.headers[k] = v
         return response
@@ -809,6 +825,19 @@ async def auth_middleware(request: Request, call_next):
     # 未登录: 401(前端跳登录页)
     return JSONResponse(status_code=401, content={"detail": "未登录或会话已过期"})
 
+
+# CORS: 默认放开所有来源 (自托管场景, 局域网访问)。最后注册，确保它位于最外层，
+# auth/体积限制的 401/413 拒绝响应也带 CORS 头。
+# 注: allow_credentials=True 与 allow_origins=['*'] 不能共存 (浏览器规范),
+# 所以通配时关闭 credentials, 认证本就走 cookie/header 二选一 —— 需要凭据的部署
+# 请设 TSP_CORS_ORIGINS 收窄到具体来源, 那时 credentials 自动打开。
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=_CORS_ORIGINS != ["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # 路由
 app.include_router(core_router)

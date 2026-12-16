@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 import polars as pl
@@ -22,7 +24,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
 from app.indicators.pipeline import filter_halt_days, run_pipeline
-from app.market_time import cn_today
+from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import index_sync, instrument_sync, kline_sync
 from app.services import preferences as _prefs
 from app.tickflow.capabilities import Cap, CapabilitySet
@@ -1326,6 +1328,7 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
                             hour=hour, minute=minute,
                             timezone="Asia/Shanghai"),
         id=REVIEW_JOB_ID,
+        coalesce=True,
         misfire_grace_time=7200,  # 复盘非关键, 允许 2 小时内补跑
         replace_existing=True,
     )
@@ -1357,6 +1360,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                             hour=inst_sched["hour"], minute=inst_sched["minute"],
                             timezone="Asia/Shanghai"),
         id="pre_market_instruments",
+        coalesce=True,
         misfire_grace_time=1800,
         replace_existing=True,
     )
@@ -1391,6 +1395,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                             hour=sched["hour"], minute=sched["minute"],
                             timezone="Asia/Shanghai"),
         id="daily_pipeline",
+        coalesce=True,
         misfire_grace_time=3600,
         replace_existing=True,
     )
@@ -1409,6 +1414,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                             hour=depth_sched["hour"], minute=depth_sched["minute"],
                             timezone="Asia/Shanghai"),
         id="depth_finalize",
+        coalesce=True,
         misfire_grace_time=3600,
         replace_existing=True,
     )
@@ -1427,6 +1433,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         _capture_hot_rank,
         trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=10, timezone="Asia/Shanghai"),
         id="hot_rank_preopen",
+        coalesce=True,
         misfire_grace_time=1800,
         replace_existing=True,
     )
@@ -1434,6 +1441,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         _capture_hot_rank,
         trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=6, timezone="Asia/Shanghai"),
         id="hot_rank_postclose",
+        coalesce=True,
         misfire_grace_time=3600,
         replace_existing=True,
     )
@@ -1464,6 +1472,7 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         _reprobe_capabilities,
         trigger=IntervalTrigger(minutes=60),
         id="reprobe_capabilities",
+        coalesce=True,
         misfire_grace_time=600,
         replace_existing=True,
     )
@@ -1505,7 +1514,77 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d mon-fri",
                 inst_sched["hour"], inst_sched["minute"], sched["hour"], sched["minute"],
                 depth_sched["hour"], depth_sched["minute"])
+    # 启动期漏跑检查（只读、延迟到守护线程，不阻塞 uvicorn 启动）：仅在已过当日盘后
+    # 管道时点、且今日 kline_daily / kline_daily_enriched 未就绪时打清晰 WARNING。
+    try:
+        timer = threading.Timer(0.5, _run_startup_missed_check, args=(repo,))
+        timer.daemon = True
+        timer.start()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("启动期漏跑检查调度失败（不影响启动）: %s", exc)
     return scheduler
+
+
+def check_startup_missed_pipeline(repo, *, now: datetime | None = None) -> bool:
+    """启动期只读检查：已过今天盘后管道时点且今日盘后产物未就绪 → 打一条 WARNING。
+
+    只在工作日、且当前时间 >= 偏好设置的 pipeline_schedule 时点才判定；周几近似
+    不触发联网交易日探针（节假日最多误报一条 warning，无副作用）。仅读
+    ``latest_daily_date()`` / ``latest_enriched_date("stock")``，不创建任务、不写盘。
+    返回是否发出 warning；任何异常吞掉并返回 False，绝不影响启动。
+    """
+    try:
+        moment = now or cn_now()
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=CN_TZ)
+        else:
+            moment = moment.astimezone(CN_TZ)
+        if moment.weekday() >= 5:
+            return False
+        from app.services import preferences
+
+        sched = preferences.get_pipeline_schedule()
+        hour, minute = int(sched["hour"]), int(sched["minute"])
+        scheduled_at = moment.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if moment < scheduled_at:
+            return False
+        latest_daily_fn = getattr(repo, "latest_daily_date", None)
+        latest_enriched_fn = getattr(repo, "latest_enriched_date", None)
+        if not callable(latest_daily_fn) or not callable(latest_enriched_fn):
+            return False
+        today = moment.date()
+        try:
+            latest_enriched = latest_enriched_fn("stock")
+        except TypeError:
+            latest_enriched = latest_enriched_fn()
+        latest_daily = latest_daily_fn()
+        daily_ready = latest_daily is not None and latest_daily >= today
+        enriched_ready = latest_enriched is not None and latest_enriched >= today
+        if daily_ready and enriched_ready:
+            return False
+
+        def _day(value) -> str:
+            return value.isoformat() if hasattr(value, "isoformat") else "无"
+
+        logger.warning(
+            "启动检查：今天 %s 已过盘后管道时点 %02d:%02d，但当日盘后产物未就绪"
+            "（kline_daily 最新=%s，kline_daily_enriched(stock) 最新=%s）。"
+            "可能是停机/重启错过了定时运行；可手动执行盘后管道（POST /api/pipeline/run）补跑，"
+            "或等待下一次调度。",
+            today.isoformat(), hour, minute, _day(latest_daily), _day(latest_enriched),
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 — 启动自检不得影响服务启动
+        logger.warning("启动期盘后漏跑检查失败（忽略）: %s", exc)
+        return False
+
+
+def _run_startup_missed_check(repo) -> None:
+    """守护线程入口：不向外抛异常。"""
+    try:
+        check_startup_missed_pipeline(repo)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("启动期盘后漏跑检查异常（忽略）: %s", exc)
 
 
 # app_state 延迟引用(start_scheduler 在 lifespan 早期调用, app.state 可能还没就绪)

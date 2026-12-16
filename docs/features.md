@@ -268,7 +268,7 @@ APScheduler 默认 15:35 CST 自动:拉日 K → 重算 enriched 表 → 跑监�
 
 **模拟盘仅面板 UI 会话,不经 Token。** Token 通道不提供下单/撤单能力:签发侧对任何交易类 scope 直接报错,访问侧 Bearer 打 `/api/paper/*` 一律 403(历史上授予过模拟盘权限的旧 Token 同样 403,无需吊销)。模拟盘功能本身不变,照常在面板里使用。
 
-管理面**永不开放给 Token**: 数据同步、扩展表的**结构**配置(建表/字段/拉取/上传)、设置等只能通过面板密码会话。`write:ext` 只写行数据 —— 外部程序能把数据喂进来,但不能改写表结构;写入的数据会进入策略/回测数据面,谨慎授予。
+管理面**永不开放给 Token**: 数据同步、扩展表的**结构**配置(建表/字段/拉取/上传)、设置等只能通过面板密码会话。`write:ext` 只写行数据 —— 外部程序能把数据喂进来,但不能改写表结构;写入的数据会进入策略/回测数据面,谨慎授予。程序化 JSON 写入 (`POST /api/ext-data/{id}/ingest`) 有双上限: **单批最多 5000 行** 且 **请求体 ≤2 MiB**, 超限分别返回 422 / 413。
 
 ### 调用方式
 
@@ -278,7 +278,7 @@ curl -H "Authorization: Bearer tsp_xxxx" \
 ```
 
 - **认证通道与面板密码并行**: 带 `Authorization: Bearer` 走 Token 网关(scope 校验 + 限流),不带则走原有密码会话 —— 面板与外部调用互不影响;
-- **限流**: 每 Token 默认 120 次/分钟(滑动窗口,`OPEN_API_RATE_LIMIT_PER_MIN` 环境变量可调 1–10000),响应带 `X-RateLimit-Remaining` / `X-RateLimit-Limit` 头,超限返回 429 + `Retry-After`;
+- **限流**: 每 Token 默认 120 次/分钟(滑动窗口,`OPEN_API_RATE_LIMIT_PER_MIN` 环境变量可调 1–10000),响应带 `X-RateLimit-Remaining` / `X-RateLimit-Limit` 头,超限返回 429 + `Retry-After`;**重计算端点** (`run:backtest`: `/api/screener/run*`、`/api/backtest/run`、因子/策略回测) 另有单 Token 并发上限(默认 1,`OPEN_API_HEAVY_CONCURRENCY` 可调 1–2),超限返回 429 + `Retry-After: 1`;
 - **错误语义**: 401 Token 无效或已吊销 / 403 权限不足或该接口未开放 / 429 超限;
 - **CORS 全开**(自托管场景),浏览器直连亦可。
 

@@ -42,6 +42,18 @@ services:
       # 挂到 /codex-home 而不是 /root/.codex：基础镜像里 /root 是 0700，非 root 进不去。
       - ${CODEX_HOME_HOST:-${HOME}/.codex}:/codex-home:ro
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3018/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    # 容器 stdout/stderr 走 json-file；限制单文件 20MB × 5 个，避免长期运行把宿主磁盘写满。
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
   # 可选研究 sidecar。默认 docker compose up 不拉起；主进程只走 HTTP。
   # 在 .env 设置 OPENBB_BASE_URL=http://openbb:6900 后执行:

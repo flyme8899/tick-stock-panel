@@ -4,14 +4,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import threading
 from dataclasses import asdict
 from datetime import date, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.services.json_safe import json_safe
 from app.config import settings
@@ -23,16 +26,62 @@ from app.services.backtest import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/backtest", tags=["backtest"])
+
+class _SafeValidationRoute(APIRoute):
+    """校验失败仍返回 422：错误详情含 NaN/Infinity 时先消毒再编码。
+
+    FastAPI 默认 RequestValidationError 处理器直接 JSONResponse(exc.errors())，
+    而 Starlette JSONResponse 的 allow_nan=False 遇到错误回显里的 NaN 会再抛
+    ValueError → 入口 500。回测请求的数值边界必须把非有限数变 422，所以此处
+    统一过 json_safe(coerce=True)。
+    """
+
+    def get_route_handler(self):
+        original = super().get_route_handler()
+
+        async def safe_handler(request: Request):
+            try:
+                return await original(request)
+            except RequestValidationError as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": json_safe(exc.errors(), coerce=True)},
+                )
+
+        return safe_handler
+
+
+router = APIRouter(prefix="/api/backtest", tags=["backtest"], route_class=_SafeValidationRoute)
 
 FACTOR_DEFAULT_DAYS = 180
 STRATEGY_DEFAULT_DAYS = 365 * 3
 BACKTEST_MAX_SERVER_DAYS = 186
 FACTOR_MAX_SYMBOLS = 1000
+# 公开回测请求模型数值边界：入口即拒绝 NaN/Infinity 与离谱费率/资金，
+# 避免脏输入流入 Polars / 撮合引擎后才以 500 或静默怪结果暴露。
+MAX_FEE_RATE = 0.05          # fees_pct / commission_pct / stamp_tax_pct 单边上限 5%
+MAX_SLIPPAGE_BPS = 500.0     # 滑点上限 500bp (=5%)
+MAX_HOLD_DAYS_LIMIT = 2500   # 最长持有 / 窗口（约 10 年交易日）
+MAX_POSITIONS_LIMIT = 1000
+MAX_INITIAL_CAPITAL = 1e12   # 初始资金上限 1 万亿
+MAX_OVERLAY_WEIGHT = 100.0
+MAX_MIN_CONFIRM = 100
 BACKTEST_SERVER_GUARD_MESSAGE = (
     "当前服务器内存约 1.8GB，回测区间最多支持 6 个月；"
     "更长周期容易触发 OOM，建议在 8GB 以上内存环境或本机运行。"
 )
+
+
+def _reject_non_finite(value, *, where: str) -> None:
+    """递归拒绝策略 params/overrides 等自由映射里的 NaN/Infinity（Pydantic Any 不校验内部 float）。"""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{where} 不能包含 NaN/Infinity")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_non_finite(item, where=f"{where}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _reject_non_finite(item, where=f"{where}[{index}]")
 
 
 def _get_engine(request: Request):
@@ -116,18 +165,20 @@ def status():
 # ================================================================
 
 class BacktestRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     symbols: list[str] = Field(..., min_length=1)
     start: date | None = None
     end: date | None = None
     entries: list[str] = []
     exits: list[str] = []
-    stop_loss_pct: float | None = None
-    max_hold_days: int | None = None
+    stop_loss_pct: float | None = Field(None, ge=0, le=1)
+    max_hold_days: int | None = Field(None, ge=1, le=MAX_HOLD_DAYS_LIMIT)
     # 无 stamp 旧端 / 已知缺口: 本口只有 fees_pct (双边佣金, 无印花税字段),
     # 20261103gfee 方案 A 不改此处语义 (fees_pct 仍是万2, 不等于已含印花);
     # 与拆分三元组 (commission/stamp/slippage) 对齐属方案 B, 另议。
-    fees_pct: float = 0.0002
-    slippage_bps: float = 5
+    fees_pct: float = Field(0.0002, ge=0, le=MAX_FEE_RATE)
+    slippage_bps: float = Field(5, ge=0, le=MAX_SLIPPAGE_BPS)
     matching: Literal["close_t", "open_t+1"] = "close_t"
     asset_type: str = "stock"
 
@@ -179,6 +230,8 @@ def factor_columns(include_experimental: Annotated[bool, Query()] = False):
 
 
 class FactorBacktestRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     factor_name: str = Field(..., min_length=1, max_length=64)
     symbols: list[str] | None = None
     start: date | None = None
@@ -186,8 +239,8 @@ class FactorBacktestRequest(BaseModel):
     n_groups: int = Field(5, ge=2, le=10)
     rebalance: Literal["daily", "weekly", "monthly"] = "monthly"
     weight: Literal["equal", "factor_weight"] = "equal"
-    fees_pct: float = 0.0002
-    slippage_bps: float = 5.0
+    fees_pct: float = Field(0.0002, ge=0, le=MAX_FEE_RATE)
+    slippage_bps: float = Field(5.0, ge=0, le=MAX_SLIPPAGE_BPS)
     asset_type: str = "stock"
 
 
@@ -221,6 +274,8 @@ def factor_run(req: FactorBacktestRequest, request: Request):
 
 
 class FactorBatchRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     # 稳定目录 77 + Alpha158 实验组 158 + 自定义余量。默认列清单仍不含实验组。
     factor_names: list[str] = Field(..., min_length=1, max_length=320)
     symbols: list[str] | None = None
@@ -229,8 +284,8 @@ class FactorBatchRequest(BaseModel):
     n_groups: int = Field(5, ge=2, le=10)
     rebalance: Literal["daily", "weekly", "monthly"] = "monthly"
     weight: Literal["equal", "factor_weight"] = "equal"
-    fees_pct: float = 0.0002
-    slippage_bps: float = 5.0
+    fees_pct: float = Field(0.0002, ge=0, le=MAX_FEE_RATE)
+    slippage_bps: float = Field(5.0, ge=0, le=MAX_SLIPPAGE_BPS)
     asset_type: str = "stock"
 
 
@@ -268,6 +323,8 @@ def factor_batch(req: FactorBatchRequest, request: Request):
 class FactorJobRequest(BaseModel):
     """异步提交。kind=factor 用 factor_name，kind=batch 用 factor_names。"""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     kind: Literal["factor", "batch"]
     factor_name: str | None = Field(None, min_length=1, max_length=64)
     factor_names: list[str] | None = Field(None, min_length=1, max_length=320)
@@ -277,8 +334,8 @@ class FactorJobRequest(BaseModel):
     n_groups: int = Field(5, ge=2, le=10)
     rebalance: Literal["daily", "weekly", "monthly"] = "monthly"
     weight: Literal["equal", "factor_weight"] = "equal"
-    fees_pct: float = 0.0002
-    slippage_bps: float = 5.0
+    fees_pct: float = Field(0.0002, ge=0, le=MAX_FEE_RATE)
+    slippage_bps: float = Field(5.0, ge=0, le=MAX_SLIPPAGE_BPS)
     asset_type: str = "stock"
 
 
@@ -381,6 +438,8 @@ def factor_run_delete(run_id: str, request: Request):
 # ================================================================
 
 class CandidateCreateRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     kind: Literal["factor", "strategy"]
     name: str = Field(..., min_length=1, max_length=80)
     source_id: str = Field(..., min_length=1, max_length=120)
@@ -391,6 +450,8 @@ class CandidateCreateRequest(BaseModel):
 
 
 class CandidateUpdateRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     name: str | None = Field(None, min_length=1, max_length=80)
     status: Literal["pending", "validated", "rejected"] | None = None
 
@@ -460,6 +521,8 @@ def candidate_delete(candidate_id: str):
 # ================================================================
 
 class StrategyBacktestRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     strategy_id: str
     symbols: list[str] | None = None
     start: date | None = None
@@ -470,24 +533,24 @@ class StrategyBacktestRequest(BaseModel):
     matching: Literal["close_t", "open_t+1"] = "open_t+1"
     entry_fill: Literal["close_t", "open_t+1"] | None = None
     exit_fill: Literal["close_t", "open_t+1", "signal_next_minute"] | None = None
-    fees_pct: float = 0.0002
+    fees_pct: float = Field(0.0002, ge=0, le=MAX_FEE_RATE)
     # 20261103gfee 方案 A 默认三元组: 万2.5 + 印花万5(仅卖出) + 滑5
     # → 买7.5/卖12.5/来回20bp。注意: 默认撮合 20bp ≠ 研究闸锚 18.2bp。
     # 请求体仍可覆盖 (显式传值优先)。
-    commission_pct: float | None = 0.00025
-    stamp_tax_pct: float | None = 0.0005
-    slippage_bps: float = 5.0
-    max_positions: int = 10
-    max_exposure_pct: float = 1.0
-    initial_capital: float = 1_000_000.0
+    commission_pct: float | None = Field(0.00025, ge=0, le=MAX_FEE_RATE)
+    stamp_tax_pct: float | None = Field(0.0005, ge=0, le=MAX_FEE_RATE)
+    slippage_bps: float = Field(5.0, ge=0, le=MAX_SLIPPAGE_BPS)
+    max_positions: int = Field(10, ge=1, le=MAX_POSITIONS_LIMIT)
+    max_exposure_pct: float = Field(1.0, ge=0, le=1)
+    initial_capital: float = Field(1_000_000.0, gt=0, le=MAX_INITIAL_CAPITAL)
     position_sizing: Literal["equal", "score_weight"] = "equal"
     mode: Literal["position", "full"] = "position"
-    holding_days: int = 5
+    holding_days: int = Field(5, ge=1, le=MAX_HOLD_DAYS_LIMIT)
     asset_type: str = "stock"
     minute_fill: bool = False
     regime_filter: dict | None = None
     # 0 或省略 = 关闭。开启后单笔成交不超过当根成交量的该比例。
-    volume_limit: float | None = None
+    volume_limit: float | None = Field(None, ge=0, le=1)
     benchmark_symbol: str = "000001.SH"
     # ── 回测当次临时叠加 (ephemeral overlay) ──
     # 非空即走叠加路径: 服务端在内存合成 composite 定义, 不落盘, strategy_id 被替换为
@@ -496,12 +559,21 @@ class StrategyBacktestRequest(BaseModel):
     # 见 app/backtest/overlay.py 模块说明。
     overlay_children: list[OverlayChild] | None = None
     merge_mode: Literal["union", "intersect"] = "intersect"
-    min_confirm: int = 0
+    min_confirm: int = Field(0, ge=0, le=MAX_MIN_CONFIRM)
+
+    @field_validator("params", "overrides", "regime_filter", mode="before")
+    @classmethod
+    def _reject_non_finite_mappings(cls, value, info):
+        if value is not None:
+            _reject_non_finite(value, where=str(info.field_name))
+        return value
 
 
 class OverlayChild(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     strategy_id: str
-    weight: float = 1.0
+    weight: float = Field(1.0, ge=0, le=MAX_OVERLAY_WEIGHT)
 
 
 def _guard_minute_strategy_backtest(

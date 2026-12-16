@@ -11,12 +11,27 @@ router = APIRouter()
 
 
 @router.get("/health")
-def health() -> dict:
+def health(request: Request) -> dict:
+    """匿名探活。只返回安全只读状态（版本/模式/调度器/缓存就绪布尔值），不暴露路径、环境变量或异常。"""
+    try:
+        scheduler = getattr(request.app.state, "scheduler", None)
+        scheduler_running = bool(getattr(scheduler, "running", False))
+        scheduler_jobs = len(scheduler.get_jobs()) if scheduler_running else 0
+    except Exception:  # noqa: BLE001 — 探活永不 500；失败只降级为未运行
+        scheduler_running = False
+        scheduler_jobs = 0
+    try:
+        mode = tf_client.current_mode()
+    except Exception:  # noqa: BLE001 — 探测失败按未配置档降级，探活永不 500
+        mode = "none"
     return {
         "status": "ok",
         "version": __version__,
         # 三态: none(无key/无效) / free(免费key) / api_key(付费档)
-        "mode": tf_client.current_mode(),
+        "mode": mode,
+        "scheduler_running": scheduler_running,
+        "scheduler_jobs": scheduler_jobs,
+        "indicators_ready": bool(getattr(request.app.state, "indicators_ready", False)),
     }
 
 

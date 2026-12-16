@@ -86,6 +86,14 @@ _SUFFIX_RULES: list[tuple[str, str, str]] = [
 
 _RATE_WINDOW_S = 60.0
 
+# 重计算端点（按 scope 判定）— 在每分钟限流之外，再限制单 Token 的并发。
+# run:backtest 覆盖筛股/回测/因子回测/策略回测等触发重计算任务；同一 Token 同时
+# 发起多个只在内存里排队/占重任务槽，先堵在这里。默认 1，可设 1~2。
+_HEAVY_SCOPES = frozenset({"run:backtest"})
+HEAVY_CONCURRENCY_LIMIT = 1
+_HEAVY_INFLIGHT: dict[str, int] = {}
+_HEAVY_LOCK = threading.Lock()
+
 
 def rate_limit_per_min() -> int:
     """每 Token 每分钟上限 (env OPEN_API_RATE_LIMIT_PER_MIN, 默认 120, 范围 1~10000)。"""
@@ -94,6 +102,59 @@ def rate_limit_per_min() -> int:
         return v if 1 <= v <= 10000 else 120
     except ValueError:
         return 120
+
+
+def heavy_concurrency_limit() -> int:
+    """单 Token 重计算并发上限 (env OPEN_API_HEAVY_CONCURRENCY, 范围 1~2, 默认 1)。"""
+    try:
+        v = int(os.environ.get("OPEN_API_HEAVY_CONCURRENCY", str(HEAVY_CONCURRENCY_LIMIT)))
+        return v if 1 <= v <= 2 else HEAVY_CONCURRENCY_LIMIT
+    except ValueError:
+        return HEAVY_CONCURRENCY_LIMIT
+
+
+def acquire_heavy_slot(token_id: str) -> tuple[bool, int]:
+    """尝试占用一个重计算并发槽。返回 (是否成功, 当前上限)。"""
+    limit = heavy_concurrency_limit()
+    with _HEAVY_LOCK:
+        current = _HEAVY_INFLIGHT.get(token_id, 0)
+        if current >= limit:
+            return False, limit
+        _HEAVY_INFLIGHT[token_id] = current + 1
+        return True, limit
+
+
+def release_heavy_slot(token_id: str) -> None:
+    """归还重计算并发槽（幂等：多还不会变负）。"""
+    with _HEAVY_LOCK:
+        current = _HEAVY_INFLIGHT.get(token_id, 0)
+        if current <= 1:
+            _HEAVY_INFLIGHT.pop(token_id, None)
+        else:
+            _HEAVY_INFLIGHT[token_id] = current - 1
+
+
+def in_flight_heavy(token_id: str) -> int:
+    """只读观测某 Token 当前占用的重计算槽数（测试/诊断）。"""
+    with _HEAVY_LOCK:
+        return _HEAVY_INFLIGHT.get(token_id, 0)
+
+
+def reset_concurrency_for_tests() -> None:
+    with _HEAVY_LOCK:
+        _HEAVY_INFLIGHT.clear()
+
+
+def _api_docs_enabled() -> bool:
+    raw = os.environ.get("TSP_ENABLE_API_DOCS", "").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
+
+
+def _openapi_hint() -> str:
+    """403 提示里的清单指引：仅在文档开关打开时才指向 openapi 视图。"""
+    if _api_docs_enabled():
+        return "；开放清单见 /api/openapi.json?tier=a（交互式文档已开启）"
+    return "；交互式文档默认关闭（自托管调试可设 TSP_ENABLE_API_DOCS=1 开启），开放清单以面板「设置 → 开放接口」为准"
 
 
 def required_scope(method: str, path: str) -> str | None:
@@ -143,15 +204,22 @@ def evaluate(data_dir: Path, method: str, path: str, plaintext: str) -> dict:
     if scope is None:
         return {
             "status": 403,
-            "detail": f"该端点 ({method} {path}) 未对外开放; 开放清单见 /api/openapi.json?tier=a",
+            "detail": (
+                f"该端点 ({method} {path}) 未对外开放：Token 通道只覆盖规则表内的只读查询与回测触发端点，"
+                f"其余端点仅面板 UI 会话可用{_openapi_hint()}"
+            ),
             "headers": {},
         }
     if scope == "*":
         pass  # 仅需有效 Token (票据签发): 已通过认证, 不校验具体 scope
     elif scope not in record.get("scopes", []):
+        held = record.get("scopes", [])
         return {
             "status": 403,
-            "detail": f"Token 缺少所需 scope: {scope} (持有: {record.get('scopes', [])})",
+            "detail": (
+                f"Token 缺少所需 scope: {scope}（所需权限: {scope}；当前持有: {held or '无'}）；"
+                "请在面板「设置 → 开放接口」为 Token 勾选该权限后重试"
+            ),
             "headers": {},
         }
 
@@ -163,7 +231,7 @@ def evaluate(data_dir: Path, method: str, path: str, plaintext: str) -> dict:
             "detail": f"请求超出限额 ({limit}/分钟), {retry} 秒后重试",
             "headers": {"Retry-After": str(retry)},
         }
-    return {
+    verdict = {
         "status": None,
         "detail": "",
         "headers": {
@@ -171,3 +239,16 @@ def evaluate(data_dir: Path, method: str, path: str, plaintext: str) -> dict:
             "X-RateLimit-Remaining": str(remaining),
         },
     }
+    if scope in _HEAVY_SCOPES:
+        acquired, heavy_limit = acquire_heavy_slot(record["id"])
+        if not acquired:
+            return {
+                "status": 429,
+                "detail": (
+                    f"该 Token 的重计算请求并发已达上限 ({heavy_limit})，"
+                    "请等待当前回测/重计算任务完成后再提交"
+                ),
+                "headers": {"Retry-After": "1"},
+            }
+        verdict["release_key"] = record["id"]
+    return verdict

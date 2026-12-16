@@ -20,6 +20,9 @@ from pydantic import Field
 
 logger = logging.getLogger(__name__)
 
+MAX_EXT_QUERY_LIMIT = 200
+MAX_WRITE_EXT_ROWS = 1000  # 面板 IngestReq.rows 上限 5000；MCP 侧更保守，要求分批
+
 BASE = os.environ.get("TSP_BASE", "http://127.0.0.1:3018").rstrip("/")
 TOKEN = os.environ.get("TSP_TOKEN", "")
 SCOPES = {s.strip() for s in os.environ.get(
@@ -141,8 +144,14 @@ if _has("read:ext"):
         return _call("GET", "/api/ext-data")
 
     @mcp.tool()
-    def query_ext_table(table: str, filter: str | None = None, limit: int = 20) -> str:
-        """查询扩展表行数据。filter 形如 "字段:值1|值2" (可重复传多个条件参数)。"""
+    def query_ext_table(
+        table: str,
+        filter: str | None = None,
+        limit: Annotated[int, Field(ge=1, le=MAX_EXT_QUERY_LIMIT)] = 20,
+    ) -> str:
+        """查询扩展表行数据。limit 取值 1..200（默认 20）。filter 形如 "字段:值1|值2" (可重复传多个条件参数)。"""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_EXT_QUERY_LIMIT:
+            return f"错误: limit 必须是 1..{MAX_EXT_QUERY_LIMIT} 的整数（默认 20）"
         params: dict = {"limit": limit}
         if filter:
             params["filter"] = filter
@@ -151,8 +160,14 @@ if _has("read:ext"):
 if _has("write:ext"):
 
     @mcp.tool()
-    def write_ext_rows(table: str, rows: list[dict]) -> str:
-        """向扩展表写入行数据 (会进入策略/回测数据面)。rows 每行须含表定义的必填字段。"""
+    def write_ext_rows(
+        table: str,
+        rows: Annotated[list[dict], Field(max_length=MAX_WRITE_EXT_ROWS)],
+    ) -> str:
+        """向扩展表写入行数据 (会进入策略/回测数据面)。rows 每行须含表定义的必填字段；单批最多 1000 行，更多请分批写入。"""
+        if not isinstance(rows, list) or len(rows) > MAX_WRITE_EXT_ROWS:
+            count = len(rows) if isinstance(rows, list) else "非数组"
+            return f"错误: rows 单批最多 {MAX_WRITE_EXT_ROWS} 行（当前 {count}），请分批写入"
         return _call("POST", f"/api/ext-data/{table}/ingest", json={"rows": rows})
 
 

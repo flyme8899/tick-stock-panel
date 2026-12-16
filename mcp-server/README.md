@@ -55,8 +55,8 @@ TSP_TOKEN=tsp_xxx uv run tsp-mcp-server   # stdio JSON-RPC, 供客户端拉起
 | `read:analysis` | `get_regime_state` | 最新市场环境阶段 |
 | | `list_strategies` / `get_strategy_detail` | 策略清单与定义 |
 | | `get_recent_alerts` | 最近告警 |
-| `read:ext` | `list_ext_tables` / `query_ext_table` | 自有数据表查询 |
-| `write:ext` | `write_ext_rows` | 写入扩展表 (进入策略数据面, 慎授) |
+| `read:ext` | `list_ext_tables` / `query_ext_table` | 自有数据表查询 (`limit` 1..200，默认 20) |
+| `write:ext` | `write_ext_rows` | 写入扩展表 (进入策略数据面, 慎授；单批最多 1000 行，更多请分批) |
 | `run:backtest` | `run_backtest` | 策略回测 (纯 Polars 引擎) |
 
 未包含: 模拟盘交易类端点 — 面板侧已整体关闭该通道（模拟盘仅 UI 会话, Bearer 打 `/api/paper/*` 一律 403）, 故也不存在可包装的下单工具。
