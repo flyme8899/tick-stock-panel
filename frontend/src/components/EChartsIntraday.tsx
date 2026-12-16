@@ -3,6 +3,7 @@ import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
 import type { MinuteKlineRow, PriceLimitInfo } from '@/lib/api'
 import { computeIntradayAverage, formatMinuteTime, FULL_DAY_TIMES, summarizeMinutes, type DailySummary } from '@/lib/intraday-chart'
+import { fmtBigNum } from '@/lib/format'
 import { intradayMarkPoints, type IntradayTradeMark } from '@/lib/trade-marks'
 import { useChartTheme, type ChartTheme } from '@/lib/theme'
 
@@ -38,12 +39,7 @@ interface Props {
   tradeMarks?: IntradayTradeMark[]
 }
 
-function fmtAmt(v: number | null | undefined): string {
-  if (v == null || !Number.isFinite(v)) return '—'
-  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}亿`
-  if (v >= 10_000) return `${(v / 10_000).toFixed(0)}万`
-  return v.toFixed(0)
-}
+const fmtAmt = fmtBigNum
 
 function isValidPrice(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v > 0
