@@ -1,3 +1,5 @@
+import { ApiError, request, requestRaw, type RequestOptions } from '@/lib/api'
+
 export interface DsaStatus {
   enabled: boolean
   base_url: string
@@ -48,23 +50,44 @@ function messageFrom(data: unknown, fallback: string): string {
   return fallback
 }
 
-async function parse<T>(res: Response): Promise<T> {
-  const contentType = res.headers.get('content-type') ?? ''
-  if (!res.ok) {
-    let data: unknown = null
-    try { data = await res.json() } catch { data = null }
-    throw new DsaError(messageFrom(data, `请求失败（${res.status}）`), res.status)
+/**
+ * 统一请求层抛 ApiError；对外保持 DsaError 契约（name / status / message）。
+ * 默认 quiet: true —— dsa 相关组件自带内联错误态，不再叠加全局 toast；
+ * 调用方仍可通过 init.quiet=false 显式恢复统一 toast。
+ */
+async function dsaRequest<T>(path: string, init?: RequestOptions): Promise<T> {
+  try {
+    return await request<T>(path, { ...init, quiet: init?.quiet ?? true })
+  } catch (error) {
+    if (error instanceof ApiError) throw new DsaError(error.message, error.status)
+    throw error
   }
-  if (contentType.includes('application/json')) return res.json() as Promise<T>
-  return (await res.text()) as T
+}
+
+/** 后端 DSA 代理对长耗时前缀默认 120s，前端留 10s 缓冲，避免先于后端 abort。 */
+const DSA_LONG_UPSTREAM_TIMEOUT_MS = 130_000
+const DSA_LONG_UPSTREAM_PREFIXES = new Set(['analysis', 'agent', 'screening', 'backtest', 'intelligence'])
+/** 分享图后端代理默认 90s，前端留 10s 缓冲。 */
+const DSA_SHARE_IMAGE_TIMEOUT_MS = 100_000
+/** ETF 轮动后端 sidecar 预算 200s（本地子进程 180s），留 20s 缓冲。 */
+const DSA_ETF_ROTATION_TIMEOUT_MS = 220_000
+/** 定时设置读/写后端各最多串行多次上游调用（每次 20s），放宽到 100s。 */
+const DSA_SCHEDULE_TIMEOUT_MS = 100_000
+/** 斜杠命令可能聚合多个上游查询，默认 30s 略紧。 */
+const DSA_COMMAND_TIMEOUT_MS = 60_000
+const SHARE_IMAGE_FALLBACK = '分享图暂时无法生成。请确认决策服务已安装 wkhtmltopdf 和 Noto CJK 中文字体；Docker 部署执行 docker compose --profile dsa up --build 后重试。'
+
+function upstreamTimeoutMs(path: string): number | undefined {
+  const first = path.split('/', 1)[0]
+  return DSA_LONG_UPSTREAM_PREFIXES.has(first) ? DSA_LONG_UPSTREAM_TIMEOUT_MS : undefined
 }
 
 export function fetchDsaStatus(): Promise<DsaStatus> {
-  return fetch('/api/dsa/status').then(res => parse<DsaStatus>(res))
+  return dsaRequest<DsaStatus>('/api/dsa/status')
 }
 
 export function fetchDsaCatalog(): Promise<DsaCatalog> {
-  return fetch('/api/dsa/catalog').then(res => parse<DsaCatalog>(res))
+  return dsaRequest<DsaCatalog>('/api/dsa/catalog')
 }
 
 export interface DsaQuantSkill {
@@ -108,7 +131,7 @@ export interface DsaQuantEvidence {
 }
 
 export function fetchDsaQuantEvidence(): Promise<DsaQuantEvidence> {
-  return fetch('/api/dsa/quant-evidence').then(res => parse<DsaQuantEvidence>(res))
+  return dsaRequest<DsaQuantEvidence>('/api/dsa/quant-evidence')
 }
 
 /**
@@ -212,24 +235,58 @@ export function fetchDsaLedgerAudit(opts?: {
   if (opts?.page != null) q.set('page', String(opts.page))
   if (opts?.limit != null) q.set('limit', String(opts.limit))
   const qs = q.toString()
-  return fetch(`/api/dsa/ledger-audit${qs ? `?${qs}` : ''}`).then(res => parse<DsaLedgerAudit>(res))
+  return dsaRequest<DsaLedgerAudit>(`/api/dsa/ledger-audit${qs ? `?${qs}` : ''}`)
 }
 
-export function dsaUpstream<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers)
-  if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json')
-  }
+export function dsaUpstream<T>(path: string, init?: RequestOptions): Promise<T> {
   const normalized = path.replace(/^\//, '')
-  return fetch(`/api/dsa/upstream/${normalized}`, { ...init, headers }).then(res => parse<T>(res))
+  const { timeoutMs, ...rest } = init ?? {}
+  const resolvedTimeoutMs = timeoutMs !== undefined ? timeoutMs : upstreamTimeoutMs(normalized)
+  return dsaRequest<T>(`/api/dsa/upstream/${normalized}`, {
+    ...rest,
+    ...(resolvedTimeoutMs !== undefined ? { timeoutMs: resolvedTimeoutMs } : {}),
+  })
 }
 
 export function dsaCommand(text: string): Promise<{ ok: boolean; command: string; title: string; text: string }> {
-  return fetch('/api/dsa/bot/command', {
+  return dsaRequest<{ ok: boolean; command: string; title: string; text: string }>('/api/dsa/bot/command', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    timeoutMs: DSA_COMMAND_TIMEOUT_MS,
     body: JSON.stringify({ text }),
-  }).then(res => parse(res))
+  })
+}
+
+export function dsaEtfRotation(): Promise<EtfRotationJob> {
+  return dsaRequest<EtfRotationJob>('/api/dsa/jobs/etf-rotation', {
+    method: 'POST',
+    timeoutMs: DSA_ETF_ROTATION_TIMEOUT_MS,
+  })
+}
+
+export async function fetchShareImage(recordId: string): Promise<string> {
+  let res: Response
+  try {
+    res = await requestRaw(`/api/dsa/upstream/history/${encodeURIComponent(recordId)}/share-image`, {
+      quiet: true,
+      timeoutMs: DSA_SHARE_IMAGE_TIMEOUT_MS,
+    })
+  } catch (error) {
+    if (error instanceof ApiError) {
+      // 401 保留原始信息供全局认证拦截识别；其它裸状态码文案回退到分享图固定提示
+      const isGenericStatusText = error.status > 0 && error.status !== 401 && error.message.startsWith(`${error.status} `)
+      throw new DsaError(isGenericStatusText ? SHARE_IMAGE_FALLBACK : (error.message || SHARE_IMAGE_FALLBACK), error.status)
+    }
+    throw error
+  }
+  const contentType = res.headers.get('content-type') ?? ''
+  if (contentType.includes('image/')) {
+    const blob = await res.blob()
+    if (blob.size === 0) throw new DsaError(SHARE_IMAGE_FALLBACK, res.status)
+    return URL.createObjectURL(blob)
+  }
+  let data: unknown = null
+  try { data = await res.json() } catch { data = null }
+  throw new DsaError(messageFrom(data, SHARE_IMAGE_FALLBACK), res.status)
 }
 
 export interface EtfRotationHolding {
@@ -259,10 +316,6 @@ export interface EtfRotationJob {
   detail: string
   command: string
   result?: EtfRotationView
-}
-
-export function dsaEtfRotation(): Promise<EtfRotationJob> {
-  return fetch('/api/dsa/jobs/etf-rotation', { method: 'POST' }).then(res => parse(res))
 }
 
 export interface DsaSchedule {
@@ -295,32 +348,16 @@ export interface DsaScheduleInput {
   watchlist: string
 }
 
-const SHARE_IMAGE_FALLBACK = '分享图暂时无法生成。请确认决策服务已安装 wkhtmltopdf 和 Noto CJK 中文字体；Docker 部署执行 docker compose --profile dsa up --build 后重试。'
-
-export function fetchShareImage(recordId: string): Promise<string> {
-  return fetch(`/api/dsa/upstream/history/${encodeURIComponent(recordId)}/share-image`).then(async res => {
-    const contentType = res.headers.get('content-type') ?? ''
-    if (res.ok && contentType.includes('image/')) {
-      const blob = await res.blob()
-      if (blob.size === 0) throw new DsaError(SHARE_IMAGE_FALLBACK, res.status)
-      return URL.createObjectURL(blob)
-    }
-    let data: unknown = null
-    try { data = await res.json() } catch { data = null }
-    throw new DsaError(messageFrom(data, SHARE_IMAGE_FALLBACK), res.status)
-  })
-}
-
 export function fetchDsaSchedule(): Promise<DsaSchedule> {
-  return fetch('/api/dsa/schedule').then(res => parse<DsaSchedule>(res))
+  return dsaRequest<DsaSchedule>('/api/dsa/schedule', { timeoutMs: DSA_SCHEDULE_TIMEOUT_MS })
 }
 
 export function saveDsaSchedule(body: DsaScheduleInput): Promise<DsaSchedule> {
-  return fetch('/api/dsa/schedule', {
+  return dsaRequest<DsaSchedule>('/api/dsa/schedule', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    timeoutMs: DSA_SCHEDULE_TIMEOUT_MS,
     body: JSON.stringify(body),
-  }).then(res => parse<DsaSchedule>(res))
+  })
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -379,11 +416,10 @@ export function isSniperRegisterSuccess(result: SniperLineResult): boolean {
  * 这是**预期行为**，不是 bug。所以 UI 侧最好在提交前就拦住「三价全空」。
  */
 export function registerSniperLines(body: SniperLineInput): Promise<SniperLineResult> {
-  return fetch('/api/dsa/sniper-lines', {
+  return dsaRequest<SniperLineResult>('/api/dsa/sniper-lines', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  }).then(res => parse<SniperLineResult>(res))
+  })
 }
 
 export function sampleRecords(rows: readonly object[]): Record<string, unknown>[] {

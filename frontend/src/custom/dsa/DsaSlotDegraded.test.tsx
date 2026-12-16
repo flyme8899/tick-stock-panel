@@ -172,12 +172,12 @@ it('status 请求失败时自选按钮仍渲染（宿主页面不白屏）', asy
 // ── 共享缓存：不为一行提示多打一次 /status ───────────────────
 
 it('两个插槽共用 dsa-status 缓存键', async () => {
-  const fetchMock = vi.fn(async () => new Response(
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(
     JSON.stringify({ enabled: true, reachable: true, detail: '', base_url: 'http://x' }),
     { status: 200, headers: { 'content-type': 'application/json' } },
   ))
   vi.stubGlobal('fetch', fetchMock)
   await render(stockFooter())
-  expect(fetchMock).toHaveBeenCalledWith('/api/dsa/status')
+  expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/dsa/status')
   expect(client.getQueryData(['dsa-status'])).toBeTruthy()
 })

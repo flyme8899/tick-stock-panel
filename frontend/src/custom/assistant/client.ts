@@ -1,11 +1,14 @@
 /**
  * AI 助手自包含 HTTP 客户端 — NDJSON 流式解析 + 状态/快捷指令查询。
  *
- * 解耦取舍: 项目约定核心页面统一走 `lib/api.ts`, 但扩展模块以"不修改核心
- * 文件"为更高优先级, 故在此内建同款约定的最小客户端(同源 fetch + 统一
- * 错误文案), 不复用也不修改 api.ts。协议与后端 `app/custom/assistant/__init__.py`
- * 的注释一一对应; 未知事件类型(如 ping)静默忽略。
+ * 普通 JSON 请求复用 `lib/api.ts` 的统一 `request()`；NDJSON 对话流走
+ * `requestRaw()`（同一套超时/401/错误解析，但保留流式 body 读取）。
+ * 客户端统一传 quiet: true：助手 UI 自带会话内错误态，避免与全局 toast 双报。
+ * 协议与后端 `app/custom/assistant/__init__.py` 的注释一一对应; 未知事件类型
+ * (如 ping)静默忽略。
  */
+
+import { request, requestRaw } from '@/lib/api'
 
 export interface AssistantStatus {
   configured: boolean
@@ -62,29 +65,22 @@ export interface AssistantContext {
   symbol?: string
 }
 
-async function requestJson<T>(path: string): Promise<T> {
-  const res = await fetch(path)
-  if (!res.ok) throw new Error(`AI 助手接口请求失败: ${res.status}`)
-  return res.json() as Promise<T>
-}
-
 export function fetchAssistantStatus(): Promise<AssistantStatus> {
-  return requestJson<AssistantStatus>('/api/custom/assistant/status')
+  return request<AssistantStatus>('/api/custom/assistant/status', { quiet: true })
 }
 
 export function fetchAssistantSuggests(): Promise<QuickSuggest[]> {
-  return requestJson<{ suggests: QuickSuggest[] }>('/api/custom/assistant/suggests')
+  return request<{ suggests: QuickSuggest[] }>('/api/custom/assistant/suggests', { quiet: true })
     .then(body => body.suggests)
 }
 
 /** 动作工具确认卡回调: approve=false 拒绝执行(后端超时同样视为拒绝)。 */
 export async function decideAssistantAction(callId: string, approve: boolean): Promise<void> {
-  const res = await fetch(`/api/custom/assistant/actions/${callId}/decision`, {
+  await request<unknown>(`/api/custom/assistant/actions/${callId}/decision`, {
+    quiet: true,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ approve }),
   })
-  if (!res.ok) throw new Error(`确认请求失败: ${res.status}`)
 }
 
 /** 对话主入口: POST NDJSON, 逐行 yield 事件; signal 支持中断。 */
@@ -92,20 +88,12 @@ export async function* assistantChatStream(
   body: { messages: ChatHistoryMessage[]; context?: AssistantContext },
   signal?: AbortSignal,
 ): AsyncGenerator<AssistantEvent> {
-  const res = await fetch('/api/custom/assistant/chat', {
+  const res = await requestRaw('/api/custom/assistant/chat', {
+    quiet: true,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal,
   })
-  if (!res.ok) {
-    let detail = ''
-    try {
-      const parsed = JSON.parse(await res.text()) as { detail?: string; message?: string }
-      detail = parsed.detail ?? parsed.message ?? ''
-    } catch { /* 忽略解析失败, 走状态码文案 */ }
-    throw new Error(detail || `AI 助手请求失败: ${res.status}`)
-  }
   if (!res.body) throw new Error('响应无 body')
 
   const reader = res.body.getReader()

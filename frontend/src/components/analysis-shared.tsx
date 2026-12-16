@@ -83,7 +83,6 @@ export function AnalysisConfigDialog({
   const [draft, setDraft] = useState<AnalysisFieldConfig>({})
   useEffect(() => {
     setDraft(latestConfig.current)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   const backdrop = useDialogBackdrop(onClose)
   const { data: extList } = useQuery({

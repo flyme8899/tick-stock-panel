@@ -8,7 +8,7 @@ import type { TradeSignalsResponse, TradeTBlock } from '@/lib/trade-marks'
 
 const BASE = ''
 
-type RequestOptions = RequestInit & {
+export type RequestOptions = RequestInit & {
   /** 为 true 时不弹错误 toast（由调用方自行汇总提示，如多图串行队列） */
   quiet?: boolean
   /** 请求超时毫秒数; null 关闭。默认 30s — 后端依赖 polars, 偶发挂起时无超时
@@ -52,13 +52,33 @@ const FACTOR_BACKTEST_TIMEOUT_MS = 30 * 60 * 1000
  *  /day, 后端超时 120s) 必须把这层同步放宽。 */
 const extPullTimeoutMs = (timeoutSeconds?: number) => (timeoutSeconds ?? 30) * 1000 + 10_000
 
-async function request<T>(path: string, init?: RequestOptions): Promise<T> {
-  const { quiet, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {}
-  const isFormData = fetchInit.body instanceof FormData
+/** 合并 Content-Type 默认值与调用方 headers（兼容 plain object / Headers / tuple 数组）。 */
+function mergeRequestHeaders(init: HeadersInit | undefined, isFormData: boolean): Record<string, string> {
   const headers: Record<string, string> = {}
   if (!isFormData) headers['Content-Type'] = 'application/json'
-  // 合并调用方传入的 headers (此前会被整体覆盖丢弃)
-  Object.assign(headers, fetchInit.headers as Record<string, string> | undefined)
+  if (!init) return headers
+  const entries: [string, string][] = init instanceof Headers
+    ? Array.from(init.entries())
+    : Array.isArray(init)
+      ? init.map(([key, value]) => [String(key), String(value)])
+      : Object.entries(init)
+  for (const [key, value] of entries) {
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() === key.toLowerCase()) delete headers[existing]
+    }
+    headers[key] = value
+  }
+  return headers
+}
+
+/**
+ * 所有前端 HTTP 请求的统一底座：超时、JSON 头、错误解析、401 静默、错误 toast。
+ * 返回原始 Response，供 JSON / 流式 / 二进制调用方按需消费 body。
+ */
+async function performRequest(path: string, init?: RequestOptions): Promise<Response> {
+  const { quiet, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {}
+  const isFormData = fetchInit.body instanceof FormData
+  const headers = mergeRequestHeaders(fetchInit.headers, isFormData)
   // 自带 signal 的调用方 (上传/串行队列) 由其自行控制中止; 其余走默认超时。
   const ctl = timeoutMs == null || fetchInit.signal ? undefined : new AbortController()
   const timeoutSeconds = Math.round((timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) / 1000)
@@ -100,7 +120,21 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
     if (res.status !== 401 && !quiet) toast(msg, 'error')
     throw new ApiError(msg, res.status)
   }
+  return res
+}
+
+/** 统一 JSON 请求入口：解析 JSON 响应体。 */
+export async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+  const res = await performRequest(path, init)
   return res.json() as Promise<T>
+}
+
+/**
+ * 非 JSON 响应的统一请求入口（NDJSON/SSE 流、blob 等）：
+ * 复用同一套超时、401 静默与错误解析，但不消费 body。
+ */
+export async function requestRaw(path: string, init?: RequestOptions): Promise<Response> {
+  return performRequest(path, init)
 }
 
 // ===== Capabilities =====
