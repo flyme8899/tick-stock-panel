@@ -10,11 +10,14 @@ appendix so skill loading keeps working.
 
 1. ``_meta.as_of``：证据窗锚定日；缺了按 ``updated`` 兜底，两者都缺即视为
    无法判断时效 → 视为过期（fail-closed，宁可少注一条也不注入陈货）。
-2. 过期：显式 ``expires_on`` 优先（设了它就只按 ``expires_on`` 判过期）；
-   没设时 ``as_of`` 距今超过 ``EXPIRY_DAYS``（默认 90 日历日）→ ``expired=True``，
-   ``render_skill_appendix`` 返回空串并计数。距过期不超过 ``EXPIRY_WARN_DAYS``
-   （默认 14 天）时 ``freshness`` 返回 ``expiring_soon=True`` 并按天打 warning 日志。
-   「今天」一律取北京时间（``cn_now().date()``），不用服务器本地时区，避免 UTC 机器跨零点差一天。
+2. 过期：显式 ``expires_on`` 优先（设了它就只按 ``expires_on`` 判过期），但相对
+   ``as_of`` 有 ``MAX_EXPLICIT_EXPIRY_DAYS``（默认 180 日历日）硬上限 —— 超过上限的
+   ``expires_on`` 会被 clamp 到上限并打 warning，仍按 ``age_exceeded`` fail-closed，
+   防止写死 2099 绕过门禁。没设 ``expires_on`` 时 ``as_of`` 距今超过 ``EXPIRY_DAYS``
+   （默认 90 日历日）→ ``expired=True``；``render_skill_appendix`` 返回空串并计数。
+   距过期不超过 ``EXPIRY_WARN_DAYS``（默认 14 天）时 ``freshness`` 返回
+   ``expiring_soon=True`` 并按天打 warning 日志。「今天」一律取北京时间
+   （``cn_now().date()``），不用服务器本地时区，避免 UTC 机器跨零点差一天。
 3. 样本门槛：该 skill 的 ``sample_sizes`` **任一项** < ``MIN_SAMPLE_FOR_GUIDANCE``
    （默认 100）→ 该条 guidance 不注入，``summary`` 标 ``sample_below_threshold``。
    单条 59 笔的结论推不出「这类形态负期望」这种量级的判断。
@@ -58,8 +61,13 @@ CAVEAT = (
 MIN_SAMPLE_FOR_GUIDANCE: int = 100
 EXPIRY_DAYS: int = 90
 EXPIRY_WARN_DAYS: int = 14
+# 显式 expires_on 相对 as_of 的硬上限（日历日）。2026-10-08 + 180 天 = 2027-04-06，
+# 正好覆盖本次显式延期；超过上限（如 2099-01-01）一律 clamp 到上限并打 warning。
+MAX_EXPLICIT_EXPIRY_DAYS: int = 180
 # 临期 warning 已记录的 (截止日, 今天)；按天去重，避免每次渲染/请求都刷日志。
 _EXPIRY_WARNED: set[tuple[str, str]] = set()
+# expires_on 超硬上限 warning 已记录的 (as_of, 配置的 expires_on)。
+_CAP_WARNED: set[tuple[str, str]] = set()
 ENV_LABEL_MISSING: str = ""
 L5_STATUS_PINNED: str = "pinned"
 L5_STATUS_UNPINNED: str = "未定性·勿引用"
@@ -114,13 +122,29 @@ def _warn_expiring(*, deadline: date, today: date, days_left: int) -> None:
     )
 
 
+def _warn_capped_expiry(*, as_of: date, configured: date, cap: date) -> None:
+    key = (as_of.isoformat(), configured.isoformat())
+    if key in _CAP_WARNED:
+        return
+    _CAP_WARNED.add(key)
+    logger.warning(
+        "量化证据 expires_on=%s 超过硬上限 as_of(%s)+%d 天=%s；已按上限判有效期（防手滑永久有效）。",
+        configured.isoformat(),
+        as_of.isoformat(),
+        MAX_EXPLICIT_EXPIRY_DAYS,
+        cap.isoformat(),
+    )
+
+
 def freshness(meta: dict[str, Any], *, today: date | None = None, expiry_days: int = EXPIRY_DAYS) -> dict[str, Any]:
     """时效判定。**判不出来就是过期**，不给「也许还行」。
 
-    显式 ``expires_on`` 设了就以它为准（优先于 ``as_of + expiry_days`` 天数规则）；
-    没设时才按 ``as_of`` 对 ``expiry_days`` 判。返回里另带两个只读观测字段：
+    显式 ``expires_on`` 设了就以它为准（优先于 ``as_of + expiry_days`` 天数规则），
+    但晚于 ``as_of + MAX_EXPLICIT_EXPIRY_DAYS``（默认 180 天）时 clamp 到上限并打
+    warning；没设时才按 ``as_of`` 对 ``expiry_days`` 判。返回里另带只读观测字段：
     ``days_until_expiry``（距有效截止日的天数，已过期为负）与 ``expiring_soon``
-    （尚未过期且剩余不超过 ``EXPIRY_WARN_DAYS`` 天，命中时打 warning 日志）。
+    （尚未过期且剩余不超过 ``EXPIRY_WARN_DAYS`` 天，命中时打 warning 日志）以及
+    ``expires_on_capped``（配置的 expires_on 是否被 180 天上限截断）。
     ``today`` 缺省用北京时间日期（``cn_now().date()``），不用服务器本地时区。
     """
     moment = today or _cn_now().date()
@@ -136,12 +160,22 @@ def freshness(meta: dict[str, Any], *, today: date | None = None, expiry_days: i
             "reason": "as_of_missing",
             "days_until_expiry": None,
             "expiring_soon": False,
+            "expires_on_capped": False,
         }
     age_days = (moment - as_of).days
+    capped = False
     if expires_on is not None:
-        deadline = expires_on
-        expired = moment > expires_on
-        reason = "past_expires_on" if expired else ""
+        cap = as_of + timedelta(days=MAX_EXPLICIT_EXPIRY_DAYS)
+        if expires_on > cap:
+            _warn_capped_expiry(as_of=as_of, configured=expires_on, cap=cap)
+            deadline = cap
+            expired = moment > cap
+            reason = "age_exceeded" if expired else ""
+            capped = True
+        else:
+            deadline = expires_on
+            expired = moment > expires_on
+            reason = "past_expires_on" if expired else ""
     else:
         deadline = as_of + timedelta(days=int(expiry_days))
         expired = age_days > int(expiry_days)
@@ -159,6 +193,7 @@ def freshness(meta: dict[str, Any], *, today: date | None = None, expiry_days: i
         "reason": reason,
         "days_until_expiry": days_until_expiry,
         "expiring_soon": expiring_soon,
+        "expires_on_capped": capped,
     }
 
 
@@ -429,6 +464,7 @@ def _empty_meta() -> dict[str, Any]:
             "reason": "as_of_missing",
             "days_until_expiry": None,
             "expiring_soon": False,
+            "expires_on_capped": False,
         },
         "env_label_missing": True,
     }

@@ -9,6 +9,7 @@ mock 掉 ``server._client``（httpx.Client 实例），断言：
 """
 from __future__ import annotations
 
+import asyncio
 import importlib
 import inspect
 import sys
@@ -44,23 +45,26 @@ def srv(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TSP_TOKEN", "tsp_test_token")
     monkeypatch.setenv("TSP_BASE", "http://panel.test")
     monkeypatch.setenv("TSP_SCOPES", "read:market,read:ext,read:analysis,run:backtest")
+    # reload 会新建 httpx.Client：先关旧的，避免每次 fixture 泄漏一个连接池
+    server._client.close()
     module = importlib.reload(server)
-    old_client = module._client
+    fresh_client = module._client
     recorder = _Recorder()
+    recorder.default_timeout = fresh_client.timeout  # 记录未覆盖 timeout 时的默认值（60s）
     module._client = recorder
     try:
         yield module, recorder
     finally:
-        module._client = old_client
-        old_client.close()
+        module._client = fresh_client
+        fresh_client.close()
 
 
-def test_get_kline_takes_days_not_limit(srv) -> None:
+def test_get_kline_takes_days_with_deprecated_limit_alias(srv) -> None:
     module, recorder = srv
     params = inspect.signature(module.get_kline).parameters
 
     assert "days" in params
-    assert "limit" not in params
+    assert "limit" in params  # 仅作旧客户端兼容别名（见 limit 映射用例）
     assert params["days"].default == 120
 
     out = module.get_kline("600519.SH", days=60)
@@ -79,6 +83,52 @@ def test_get_kline_default_is_120_days(srv) -> None:
     module.get_kline("600519.SH")
 
     assert recorder.calls[-1]["kwargs"]["params"] == {"symbol": "600519.SH", "days": 120}
+
+
+def test_get_kline_schema_exposes_days_range(srv) -> None:
+    module, _recorder = srv
+
+    tools = asyncio.run(module.mcp.list_tools())
+    tool = next(item for item in tools if item.name == "get_kline")
+    schema = tool.input_schema
+
+    props = schema["properties"]
+    assert props["days"]["type"] == "integer"
+    assert props["days"]["minimum"] == 10
+    assert props["days"]["maximum"] == 2000
+    assert props["days"]["default"] == 120
+    assert schema["required"] == ["symbol"]
+    # 旧客户端缓存里的 limit 别名仍暴露为可选，便于平滑过渡
+    assert "limit" in props
+
+
+def test_get_kline_legacy_limit_alias_maps_to_days_with_warning(srv, caplog) -> None:
+    module, recorder = srv
+
+    with caplog.at_level("WARNING", logger=module.logger.name):
+        out = module.get_kline("600519.SH", limit=45)
+    assert out == '{"ok": true}'
+    assert recorder.calls[-1]["kwargs"]["params"] == {"symbol": "600519.SH", "days": 45}
+    warnings = [
+        record for record in caplog.records
+        if record.levelname == "WARNING" and "limit" in record.getMessage() and "弃用" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+    # 旧客户端同时传了非默认 days → days 优先，limit 仍打弃用 warning
+    caplog.clear()
+    module.get_kline("600519.SH", days=60, limit=10)
+    assert recorder.calls[-1]["kwargs"]["params"]["days"] == 60
+    assert any(
+        record.levelname == "WARNING" and "limit" in record.getMessage()
+        for record in caplog.records
+    )
+
+    # limit 别名也走 10..2000 校验，越界不发请求
+    calls_before = len(recorder.calls)
+    out = module.get_kline("600519.SH", limit=9)
+    assert "10..2000" in out
+    assert len(recorder.calls) == calls_before
 
 
 @pytest.mark.parametrize("bad", [9, 0, -1, 2001, 10_000])
@@ -118,6 +168,10 @@ def test_run_backtest_uses_300s_timeout_only_for_this_call(srv) -> None:
     # 其它轻量接口不传 timeout，继续走客户端默认 60s
     module.get_market_overview()
     assert "timeout" not in recorder.calls[-1]["kwargs"]
+    assert recorder.default_timeout.connect == 60.0
+    assert recorder.default_timeout.read == 60.0
+    assert recorder.default_timeout.write == 60.0
+    assert recorder.default_timeout.pool == 60.0
 
 
 def test_core_tool_contracts(srv) -> None:
@@ -152,3 +206,42 @@ def test_missing_token_returns_readable_error_without_request(srv, monkeypatch) 
 
     assert "TSP_TOKEN" in out
     assert recorder.calls == []
+
+
+def test_call_http_status_error_returns_readable_error(srv) -> None:
+    module, _recorder = srv
+    request = httpx.Request("GET", "http://panel.test/api/overview/market")
+    response = httpx.Response(422, json={"detail": "bad symbol"}, request=request)
+
+    class _StatusErrorClient:
+        def request(self, method: str, path: str, **kwargs) -> httpx.Response:
+            return response
+
+    module._client = _StatusErrorClient()
+    assert module.get_market_overview() == "HTTP 422: bad symbol"
+
+
+def test_call_http_status_error_non_json_body_falls_back_to_text(srv) -> None:
+    module, _recorder = srv
+    request = httpx.Request("GET", "http://panel.test/api/overview/market")
+    response = httpx.Response(500, text="oops", request=request)
+
+    class _TextErrorClient:
+        def request(self, method: str, path: str, **kwargs) -> httpx.Response:
+            return response
+
+    module._client = _TextErrorClient()
+    assert module.get_market_overview() == "HTTP 500: oops"
+
+
+def test_call_http_error_returns_readable_error(srv) -> None:
+    module, _recorder = srv
+
+    class _ConnectErrorClient:
+        def request(self, method: str, path: str, **kwargs) -> httpx.Response:
+            raise httpx.ConnectError("boom", request=httpx.Request(method, "http://panel.test" + path))
+
+    module._client = _ConnectErrorClient()
+    out = module.get_market_overview()
+    assert out.startswith("连接失败")
+    assert "boom" in out

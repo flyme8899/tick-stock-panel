@@ -6,7 +6,7 @@ env_label 在位（env_label_missing=False）、显式 expires_on 优先于天�
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -42,7 +42,9 @@ def test_shipped_evidence_is_extended_to_april_2027() -> None:
     assert meta["env_label_missing"] is False
     assert meta["freshness"]["expired"] is False
     assert meta["freshness"]["expiring_soon"] is False
+    assert meta["freshness"]["expires_on_capped"] is False  # 2027-04-06 恰为 as_of+180 天上限内
     assert meta["freshness"]["days_until_expiry"] == (date(2027, 4, 6) - date(2026, 12, 16)).days
+    assert date(2026, 10, 8) + timedelta(days=quant_evidence.MAX_EXPLICIT_EXPIRY_DAYS) == date(2027, 4, 6)
     # 旧 as_of+90 天界（2027-01-06）之后仍按显式 expires_on 保持有效
     after_old_boundary = quant_evidence.evidence_summary(_SHIPPED, today=date(2027, 3, 1))
     assert after_old_boundary["expired"] is False
@@ -58,16 +60,60 @@ def test_shipped_evidence_injects_between_old_and_new_expiry() -> None:
 
 
 def test_explicit_expires_on_overrides_age_rule() -> None:
-    meta = _meta(expires_on="2026-12-31")
-    fresh = quant_evidence.freshness(meta, today=date(2026, 12, 20))
+    meta = _meta(expires_on="2027-04-06")
+    fresh = quant_evidence.freshness(meta, today=date(2027, 3, 1))
     assert fresh["expired"] is False
     assert fresh["reason"] == ""
-    assert fresh["days_until_expiry"] == 11
-    assert fresh["expiring_soon"] is True
+    assert fresh["age_days"] > 90  # 已越过 as_of+90 天的老规则，但显式 expires_on 未到
+    assert fresh["days_until_expiry"] == 36
+    assert fresh["expires_on_capped"] is False
     # 没设 expires_on 时仍走 as_of + 90 天老规则
     no_expiry = quant_evidence.freshness(_meta(), today=date(2027, 1, 7))
     assert no_expiry["expired"] is True
     assert no_expiry["reason"] == "age_exceeded"
+
+
+def test_expires_on_beyond_180_day_cap_is_clamped_and_fails_closed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    quant_evidence._CAP_WARNED.clear()
+    meta = _meta(expires_on="2099-01-01")  # 手滑写成永久有效，必须被 180 天硬上限拦住
+
+    with caplog.at_level("WARNING", logger=quant_evidence.logger.name):
+        on_cap = quant_evidence.freshness(meta, today=date(2027, 4, 6))
+        before_cap = quant_evidence.freshness(meta, today=date(2027, 3, 1))
+        after_cap = quant_evidence.freshness(meta, today=date(2027, 4, 7))
+        far_future = quant_evidence.freshness(meta, today=date(2098, 12, 31))
+
+    assert on_cap["expires_on_capped"] is True
+    assert on_cap["expired"] is False
+    assert on_cap["reason"] == ""
+    assert on_cap["days_until_expiry"] == 0
+    assert before_cap["age_days"] > 90
+    assert before_cap["days_until_expiry"] == 36
+    assert before_cap["expired"] is False
+    assert after_cap["expired"] is True
+    assert after_cap["reason"] == "age_exceeded"
+    assert after_cap["days_until_expiry"] == -1
+    assert after_cap["expiring_soon"] is False
+    assert far_future["expired"] is True
+    assert far_future["reason"] == "age_exceeded"
+    cap_warnings = [
+        record for record in caplog.records
+        if record.levelname == "WARNING" and "硬上限" in record.getMessage()
+    ]
+    assert len(cap_warnings) == 1  # 同 (as_of, expires_on) 只告警一次
+    assert "2099-01-01" in cap_warnings[0].getMessage()
+    assert "2027-04-06" in cap_warnings[0].getMessage()
+
+
+def test_expires_on_exactly_at_180_day_cap_is_not_capped() -> None:
+    meta = _meta(expires_on="2027-04-06")
+    fresh = quant_evidence.freshness(meta, today=date(2026, 12, 16))
+    assert fresh["expires_on_capped"] is False
+    assert fresh["expired"] is False
+    # 2099 的配置越界的直查路径已在上一用例覆盖；恰好等于上限（180 天）合法
+    assert quant_evidence.MAX_EXPLICIT_EXPIRY_DAYS == 180
 
 
 def test_expiring_soon_window_is_14_days_and_warns_once_per_day(
