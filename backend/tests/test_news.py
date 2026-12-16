@@ -299,6 +299,44 @@ def test_duplicate_skips_extract_and_llm(tmp_path, monkeypatch, news_store_clock
     assert calls == {"extract": 1, "llm": 1}
 
 
+def test_retention_boundary_seconds_and_etf_flow_exemption(tmp_path, news_store_clock):
+    """45 天保留期按 published_at 严格小于 cutoff 删除（精确到秒）；etf_flow 豁免。"""
+    store = reset_store_for_tests(tmp_path / "news.sqlite")
+    cutoff = news_store_clock - timedelta(days=45)
+
+    def insert(source: str, source_id: str, published_at: datetime) -> None:
+        store.insert_item(
+            source=source,
+            source_id=source_id,
+            published_at=published_at,
+            author="",
+            title=source_id,
+            clean_text="保留期边界测试正文",
+            raw={},
+            content_hash=f"hash-{source_id}",
+            url="",
+            level="",
+            media_ids=[],
+            extra={},
+            mentions=[],
+        )
+
+    insert("cls", "cutoff-minus-1s", cutoff - timedelta(seconds=1))
+    insert("cls", "cutoff-plus-1s", cutoff + timedelta(seconds=1))
+    insert("cls", "cutoff-exact", cutoff)
+    insert("etf_flow", "etf-flow-old", cutoff - timedelta(days=30))
+
+    removed = store.apply_retention(45)
+
+    remaining = {
+        row["source_id"]
+        for row in store._conn.execute("SELECT source_id FROM news_items")
+    }
+    assert removed == 1
+    assert remaining == {"cutoff-plus-1s", "cutoff-exact", "etf-flow-old"}
+    assert "cutoff-minus-1s" not in remaining
+
+
 def test_text_name_weighs_less_than_structured_tag(tmp_path):
     reset_store_for_tests(tmp_path / "news.sqlite")
     lexicon = Lexicon([("600519.SH", "贵州茅台", "600519")], [])

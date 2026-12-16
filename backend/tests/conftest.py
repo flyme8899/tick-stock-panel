@@ -11,9 +11,11 @@ once the real clock is more than 45 days past those dates, retention deletes
 the freshly-ingested rows and those tests fail for calendar reasons rather
 than because of a code defect.
 
-``news_store_clock`` freezes only the store clock at a fixed anchor inside
-that fixture window.  Tests that build their timestamps relative to
-``cn_now()`` do not use it.
+``news_store_clock`` freezes the store clock and the matching service clocks
+(``app.news.service.datetime`` used by ``theme_board`` and
+``app.news.service.cn_now`` used by window queries) to the same fixed anchor
+inside that fixture window, so the two layers cannot drift 58 days apart.
+Tests that build their timestamps relative to ``cn_now()`` do not use it.
 """
 from __future__ import annotations
 
@@ -28,7 +30,8 @@ NEWS_FIXTURE_NOW = datetime.fromisoformat("2026-10-19T12:00:00+08:00")
 
 @pytest.fixture
 def news_store_clock(monkeypatch: pytest.MonkeyPatch) -> datetime:
-    """Freeze ``app.news.store``'s wall clock (retention / ingested_at)."""
+    """Freeze ``app.news.store`` + ``app.news.service`` clocks at one anchor."""
+    from app.news import service as news_service
     from app.news import store as news_store
 
     fixed = NEWS_FIXTURE_NOW
@@ -45,4 +48,9 @@ def news_store_clock(monkeypatch: pytest.MonkeyPatch) -> datetime:
             return fixed.astimezone(timezone.utc).replace(tzinfo=None)
 
     monkeypatch.setattr(news_store, "datetime", _FrozenDateTime)
+    # service.theme_board(days=...) 用 datetime.now(CN_TZ) 开窗；hot_candidates /
+    # backfill_mentions / health as_of 等用 cn_now()。与 store 钉同一时刻，避免
+    # 「保留期按 10-19、窗口按真实今天」的隐性 58 天错位。
+    monkeypatch.setattr(news_service, "datetime", _FrozenDateTime)
+    monkeypatch.setattr(news_service, "cn_now", lambda: fixed)
     return fixed

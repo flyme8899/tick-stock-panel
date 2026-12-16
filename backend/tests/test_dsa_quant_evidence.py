@@ -276,3 +276,47 @@ ma_golden_cross:
     appendix = patched.split("**量化回测参考**", 1)[1]
     assert "150 笔" in appendix
     assert "bad" not in appendix
+
+
+def test_bootstrap_load_renderer_executes_real_quant_evidence_file() -> None:
+    """真实的 importlib 单文件装载路径（不是 monkeypatch 替身）。"""
+    import types
+
+    from app.market_time import cn_now
+
+    renderer = dsa_bootstrap._load_renderer()
+
+    assert isinstance(renderer, types.ModuleType)
+    assert renderer.__name__ == "tsp_quant_evidence"
+    assert Path(renderer.__file__).name == "quant_evidence.py"
+    assert renderer._cn_now is cn_now  # 测试进程内有 app 包：走项目统一北京时间
+    text = renderer.render_skill_appendix(
+        "ma_golden_cross",
+        renderer.shipped_evidence_path(),
+        today=date(2026, 12, 16),
+    )
+    assert "量化回测参考" in text
+
+
+def test_bootstrap_load_renderer_fallback_without_app_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sidecar 镜像里没有 app 包：单文件装载仍成功，且时钟回退 UTC+8。"""
+    import sys
+    import types
+    from datetime import timedelta
+
+    monkeypatch.setitem(sys.modules, "app.market_time", None)
+    renderer = dsa_bootstrap._load_renderer()
+
+    assert isinstance(renderer, types.ModuleType)
+    assert renderer.__name__ == "tsp_quant_evidence"
+    now = renderer._cn_now()
+    assert now.tzinfo is not None
+    assert now.utcoffset() == timedelta(hours=8)
+    text = renderer.render_skill_appendix(
+        "ma_golden_cross",
+        renderer.shipped_evidence_path(),
+        today=date(2026, 12, 16),
+    )
+    assert "量化回测参考" in text
