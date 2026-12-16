@@ -111,7 +111,7 @@ def test_prefix_brackets_level_and_relative_route():
         parse_glh({"statusCode": 200})
 
 
-def test_mentions_use_source_origin_and_identical_text_dedupes(tmp_path):
+def test_mentions_use_source_origin_and_identical_text_dedupes(tmp_path, news_store_clock):
     reset_store_for_tests(tmp_path / "news.sqlite")
     items = parse_glh(_payload())
     assert ingest_items(items, Lexicon([], []))["inserted"] == 4

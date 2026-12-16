@@ -73,7 +73,7 @@ def test_knowledge_base_id_is_not_hardcoded():
         assert needle not in path.read_text(encoding="utf-8")
 
 
-def test_incremental_download_keeps_signed_urls_out_of_storage(tmp_path, monkeypatch):
+def test_incremental_download_keeps_signed_urls_out_of_storage(tmp_path, monkeypatch, news_store_clock):
     _enable(monkeypatch, tmp_path)
     monkeypatch.setattr("app.research_reports.ima_jobs.HOT_CAP", 1)
     clock = _Clock()

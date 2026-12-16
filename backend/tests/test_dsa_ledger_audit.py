@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.custom.dsa import EXTENSION_API_VERSION, EXTENSION_ID, ledger_audit, quant_evidence, setup
 from app.extensions.registry import BackendExtensionRegistrar
+from app.market_time import CN_TZ
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _ROOT = _BACKEND.parent
@@ -319,7 +320,9 @@ ma_golden_cross:
   note: 够样本
 """,
     )
-    text = quant_evidence.render_skill_appendix("ma_golden_cross", path)
+    text = quant_evidence.render_skill_appendix(
+        "ma_golden_cross", path, today=date(2026, 10, 20)
+    )
     assert "量化回测参考" in text
 
 
@@ -381,7 +384,9 @@ ma_golden_cross:
 """,
     )
     assert quant_evidence.resolve_as_of({"period": "2026-07-08 ~ 2026-09-30"}) == date(2026, 9, 30)
-    assert "量化回测参考" in quant_evidence.render_skill_appendix("ma_golden_cross", path)
+    assert "量化回测参考" in quant_evidence.render_skill_appendix(
+        "ma_golden_cross", path, today=date(2026, 10, 1)
+    )
 
 
 def test_sample_below_threshold_blocks_guidance(tmp_path: Path) -> None:
@@ -426,7 +431,8 @@ def test_shipped_evidence_all_below_threshold() -> None:
     写 yaml ≠ path#1 ≠ 清标签。D1 已成立（shrink）≠ 本拍清标签。
     tip≠prod：权威＝prod 面板。6/6 ≠ 清标签 ≠ 可放量。
     """
-    summary = quant_evidence.evidence_summary(_SHIPPED)
+    # 固定 today：出厂证据窗是 2026-10-08，不能把 CI 变红绑定在真实墙钟到期日上。
+    summary = quant_evidence.evidence_summary(_SHIPPED, today=date(2026, 12, 16))
     mins = {item["name"]: item["min_sample"] for item in summary["skills"]}
 
     assert mins == {
@@ -455,22 +461,34 @@ def test_shipped_evidence_all_below_threshold() -> None:
     assert len(by_name["dragon_head"]["returns"]) == 4
     assert summary["sample_below_threshold"] is False
     assert summary["expired"] is False, "时效没问题；六族均已过样本闸——两件事不能混"
-    appendix_shrink = quant_evidence.render_skill_appendix("shrink_pullback", _SHIPPED)
+    appendix_shrink = quant_evidence.render_skill_appendix(
+        "shrink_pullback", _SHIPPED, today=date(2026, 12, 16)
+    )
     assert appendix_shrink, "shrink 过样本闸后应可注入"
     assert "166 笔" in appendix_shrink
-    appendix_bull = quant_evidence.render_skill_appendix("bull_trend", _SHIPPED)
+    appendix_bull = quant_evidence.render_skill_appendix(
+        "bull_trend", _SHIPPED, today=date(2026, 12, 16)
+    )
     assert appendix_bull, "bull 过样本闸后应可注入"
     assert "110 笔" in appendix_bull
-    appendix_vb = quant_evidence.render_skill_appendix("volume_breakout", _SHIPPED)
+    appendix_vb = quant_evidence.render_skill_appendix(
+        "volume_breakout", _SHIPPED, today=date(2026, 12, 16)
+    )
     assert appendix_vb, "VB 过样本闸后应可注入"
     assert "102 笔" in appendix_vb
-    appendix_bottom = quant_evidence.render_skill_appendix("bottom_volume", _SHIPPED)
+    appendix_bottom = quant_evidence.render_skill_appendix(
+        "bottom_volume", _SHIPPED, today=date(2026, 12, 16)
+    )
     assert appendix_bottom, "bottom 过样本闸后应可注入"
     assert "102 笔" in appendix_bottom
-    appendix_ma = quant_evidence.render_skill_appendix("ma_golden_cross", _SHIPPED)
+    appendix_ma = quant_evidence.render_skill_appendix(
+        "ma_golden_cross", _SHIPPED, today=date(2026, 12, 16)
+    )
     assert appendix_ma, "ma 过样本闸后应可注入"
     assert "131 笔" in appendix_ma
-    appendix_dragon = quant_evidence.render_skill_appendix("dragon_head", _SHIPPED)
+    appendix_dragon = quant_evidence.render_skill_appendix(
+        "dragon_head", _SHIPPED, today=date(2026, 12, 16)
+    )
     assert appendix_dragon, "dragon 过样本闸后应可注入"
     assert "104 笔" in appendix_dragon
 
@@ -558,7 +576,10 @@ def test_ledger_audit_route_passes_items_through(client: TestClient, monkeypatch
     assert {entry["id"] for entry in body["audit_items"]} == {f"A{i}" for i in range(1, 8)}
 
 
-def test_quant_evidence_route_exposes_freshness(client: TestClient) -> None:
+def test_quant_evidence_route_exposes_freshness(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(quant_evidence, "_cn_now", lambda: datetime(2026, 12, 16, 12, 0, tzinfo=CN_TZ))
     body = client.get("/api/dsa/quant-evidence").json()
 
     assert body["meta"]["as_of"] == "2026-10-08"
