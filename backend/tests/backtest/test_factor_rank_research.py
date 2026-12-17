@@ -11,9 +11,17 @@ from fastapi import HTTPException
 
 from app.api import screener as screener_api
 from app.api import strategy as strategy_api
-from app.backtest.matrix import build_market_data_matrix, validate_signal_matrix
+from app.backtest.engine import BacktestEngine
+from app.backtest.matrix import (
+    build_market_data_matrix,
+    validate_signal_matrix,
+)
 from app.backtest.optimizer import expand_param_grid
-from app.backtest.strategy import StrategyDependencyResolver
+from app.backtest.strategy import (
+    StrategyBacktestConfig,
+    StrategyBacktestService,
+    StrategyDependencyResolver,
+)
 from app.strategy.engine import StrategyEngine
 
 STRATEGY_PATH = (
@@ -216,3 +224,121 @@ def test_strategy_rejects_uncontrolled_or_invalid_research_params(params, messag
 
     with pytest.raises(ValueError, match=message):
         strategy.compute_signals(_market(), params)
+
+
+def test_exit_on_score_drop_false_blanks_exit_signal_and_keeps_entry_score():
+    """关闭跌出阈值卖出: exit 全 False, entry/score 与默认完全一致。"""
+    strategy = StrategyEngine._load_file(STRATEGY_PATH).matrix_strategy
+    market = _market()
+    params = {
+        "scoring": {"amount": 1.0, "turnover_rate": 1.0},
+        "directions": {"amount": "high", "turnover_rate": "low"},
+        "entry_score": 60.0,
+        "exit_score": 25.0,
+        "top_rank": 1,
+    }
+    default = strategy.compute_signals(market, dict(params))
+    disabled = strategy.compute_signals(
+        market, {**params, "exit_on_score_drop": False}
+    )
+
+    validate_signal_matrix(disabled, market.shape)
+    assert disabled.exit.sum() == 0
+    assert not disabled.exit.any()
+    assert disabled.exit_signal_ids == default.exit_signal_ids
+    assert disabled.entry_signal_ids == default.entry_signal_ids
+    np.testing.assert_array_equal(disabled.entry, default.entry)
+    np.testing.assert_array_equal(disabled.score, default.score)
+    # 默认 (True) 行为不变: 跌出阈值仍然卖出。
+    assert default.exit.sum() == 2
+
+
+def test_meta_declares_exit_on_score_drop_bool_param_default_true():
+    meta = StrategyEngine._load_file(STRATEGY_PATH).meta
+
+    assert {
+        "id": "exit_on_score_drop",
+        "label": "跌出阈值即卖出",
+        "type": "bool",
+        "default": True,
+    } in meta["params"]
+
+
+class _RepoStub:
+    def get_index_daily(self, *args, **kwargs) -> pl.DataFrame:
+        return pl.DataFrame()
+
+
+def _research_backtest_panel() -> pl.DataFrame:
+    """两标的: A 始终高 amount 入选, 入选后第 2 天跌破 8% 止损线。"""
+    days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 8)]
+    rows = []
+    for index, day in enumerate(days):
+        a_close = 10.0 if index < 2 else 8.0
+        rows.append({
+            "symbol": "000001.SZ", "name": "A", "date": day,
+            "open": a_close, "high": a_close, "low": a_close, "close": a_close,
+            "raw_close": a_close, "raw_high": a_close, "raw_low": a_close,
+            "volume": 1000.0, "amount": 200.0, "turnover_rate": 4.0,
+        })
+        rows.append({
+            "symbol": "000002.SZ", "name": "B", "date": day,
+            "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+            "raw_close": 10.0, "raw_high": 10.0, "raw_low": 10.0,
+            "volume": 1000.0, "amount": 100.0, "turnover_rate": 4.0,
+        })
+    return pl.DataFrame(rows).sort(["symbol", "date"])
+
+
+def _run_research_backtest(overrides: dict):
+    panel = _research_backtest_panel()
+    bt_engine = BacktestEngine(_RepoStub())
+
+    def _load_mdm(self, symbols, start, end, feature_plan, asset_type="stock", **kw):
+        df = panel.filter((pl.col("date") >= start) & (pl.col("date") <= end))
+        if symbols:
+            df = df.filter(pl.col("symbol").is_in(symbols))
+        columns = sorted(set(feature_plan.base_columns) & set(df.columns))
+        return build_market_data_matrix(
+            df.select(columns), field_columns=feature_plan.matrix_columns
+        )
+
+    bt_engine.load_market_data_matrix_for_backtest = _load_mdm.__get__(bt_engine)
+    service = StrategyBacktestService(
+        bt_engine, StrategyEngine(strategy_dirs=[STRATEGY_PATH.parent])
+    )
+    result = service.run(StrategyBacktestConfig(
+        strategy_id="factor_rank_research",
+        symbols=None,
+        start=date(2024, 1, 2),
+        end=date(2024, 1, 8),
+        params={"scoring": {"amount": 1.0}},
+        overrides={
+            "basic_filter": {"enabled": False},
+            "params": {"scoring": {"amount": 1.0}, "exit_on_score_drop": False},
+            **overrides,
+        },
+        matching="close_t",
+        fees_pct=0,
+        commission_pct=None,
+        stamp_tax_pct=None,
+        slippage_bps=0,
+    ))
+    return result
+
+
+def test_backtest_stop_loss_none_disables_stop_loss_exit():
+    """overrides={"stop_loss": None} → 端到端回测不产生 stop_loss 出场原因。"""
+    result = _run_research_backtest({"stop_loss": None})
+
+    assert result.error is None, f"回测失败: {result.error}"
+    assert result.trades, "应产出交易"
+    assert all(trade["exit_reason"] != "stop_loss" for trade in result.trades)
+
+
+def test_backtest_stop_loss_zero_still_triggers_exit():
+    """反例契约: stop_loss=0 不是关闭止损, 而是「pnl <= 0 立即出场」。"""
+    result = _run_research_backtest({"stop_loss": 0})
+
+    assert result.error is None, f"回测失败: {result.error}"
+    assert any(trade["exit_reason"] == "stop_loss" for trade in result.trades)
