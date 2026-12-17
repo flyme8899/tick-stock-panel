@@ -10,7 +10,7 @@ from pathlib import Path
 
 import polars as pl
 
-from app.fund_flow import config, etf_meta, normalize, store
+from app.fund_flow import config, datacenter, etf_meta, normalize, store
 from app.fund_flow.circuit import CircuitBreaker, CircuitOpenError, call_with_retry
 from app.fund_flow.sources import NORTHBOUND_SYMBOL, SOUTHBOUND_SYMBOL, SourceClients
 
@@ -160,6 +160,7 @@ _BOARD_LABEL = {
     "star": "科创板",
     "sz_main": "深市主板",
     "sz_gem": "创业板",
+    "b_share": "B股",
     "bj": "北交所",
 }
 # push2 行情列表在部分云服务器上一直 502。个股资金流改走数据中心，和龙虎榜、两融、PE 同一套。
@@ -183,7 +184,7 @@ def _entirely_missing_labels(missing_codes: list[str], universe_codes: list[str]
         found: dict[str, int] = {}
         for code in codes:
             board = store.board_of(code)
-            if board == "unknown":
+            if board == "unknown" or board not in store.COVERAGE_BOARDS:
                 continue
             found[board] = found.get(board, 0) + 1
         return found
@@ -281,6 +282,31 @@ def _rank_fallback(clients: SourceClients, symbols: list[str], trade_date: str) 
     return list(merged.values())
 
 
+def _fetch_datacenter_market_day(trade_date: str) -> list[dict] | None:
+    """优先取东财数据中心全市场。失败或行数不足返回 None 并打 WARNING。"""
+    try:
+        rows = datacenter.fetch_market_day(trade_date)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "eastmoney_datacenter 全市场资金流 %s 抓取失败，"
+            "已降级走原有 fallback 链路: %s",
+            trade_date,
+            str(exc)[:300],
+        )
+        return None
+    count = len(rows) if isinstance(rows, list) else 0
+    if not isinstance(rows, list) or count < store.FULL_MARKET_MIN:
+        logger.warning(
+            "eastmoney_datacenter 全市场资金流 %s 仅返回 %d 行，不足 %d，"
+            "已降级走原有 fallback 链路",
+            trade_date,
+            count,
+            store.FULL_MARKET_MIN,
+        )
+        return None
+    return rows
+
+
 def sync_stock(
     data_dir: Path,
     symbols: list[str],
@@ -296,12 +322,44 @@ def sync_stock(
 ) -> RunResult:
     """全市场个股账单。首跑每个代码留最近 120 个日期，之后只补缺。
 
+    日调度盘后同步在给定 ``trade_date`` 时优先走东财数据中心全市场接口
+    （``datacenter.fetch_market_day``）：返回行数达到 ``FULL_MARKET_MIN`` 且
+    覆盖五大 A 股板块时直接落盘并提前返回；接口异常、行数不足或结果缺整段
+    板块时打 WARNING 并降级回落既有逐只历史账单 / 全市场排名链路。新部署首次
+    拉取历史需显式执行 ``python -m app.fund_flow.backfill --days 120``。
+
     ``trade_date`` 对应的分区不足全市场时，已有代码也会重拉。熔断只停下东财
     逐只请求，已经拿到的行照常落盘；还没请求的代码改走全市场排名，不整批交给妙想。
     """
     result = RunResult(kind="stock")
     pace = pace or Pace()
     sleep = sleeper or time.sleep
+    if trade_date:
+        market_rows = _fetch_datacenter_market_day(trade_date)
+        if market_rows is not None:
+            probe = store.frame_of("stock", market_rows)
+            expected, full = store.board_coverage(data_dir)
+            missing_boards = store.missing_boards(probe, expected=expected, full=full)
+            if not missing_boards:
+                result.wrote = store.write_rows(data_dir, "stock", trade_date, market_rows)
+                store.update_kind_state(
+                    data_dir,
+                    "stock",
+                    last_error=None,
+                    pace_rps=pace.requests_per_sec,
+                    mx_calls=0,
+                )
+                return result
+            boards = "、".join(
+                f"{_BOARD_LABEL.get(board, board)}({board})" for board in missing_boards
+            )
+            logger.warning(
+                "eastmoney_datacenter 全市场资金流 %s 返回 %d 行但缺整段板块（%s），"
+                "不提前落盘，已降级走原有 fallback 链路",
+                trade_date,
+                len(market_rows),
+                boards,
+            )
     key = config.mx_api_key() if mx_key is None else mx_key
     quota_left = mx_max_calls if mx_max_calls is not None else config.mx_max_calls()
     mx_calls = 0

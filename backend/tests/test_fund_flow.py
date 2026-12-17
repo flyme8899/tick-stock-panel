@@ -11,7 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.fund_flow import config, factors, jobs, normalize, query, scheduler, store
+from app.fund_flow import config, datacenter, factors, jobs, normalize, query, scheduler, store
 from app.fund_flow.circuit import BACKOFF_SECONDS, CircuitBreaker, CircuitOpenError, call_with_retry
 from app.fund_flow.jobs import Pace
 from app.fund_flow.sources import (
@@ -25,6 +25,10 @@ from app.fund_flow.units import BARE_YI, BARE_YUAN, money_to_yuan, percent_point
 from app.services import dragon_tiger as dt
 
 CN = timezone(timedelta(hours=8))
+
+
+def _fail_market_day(_day: str, **_kwargs):
+    raise RuntimeError("datacenter down")
 
 
 def _day(hour: int, minute: int = 0) -> datetime:
@@ -349,6 +353,7 @@ def test_defer_cap_forces_a_round(tmp_path, monkeypatch) -> None:
     """
     monkeypatch.setenv("FUND_FLOW_ENABLED", "true")
     monkeypatch.setenv("FUND_FLOW_STOCK", "true")
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     worker = scheduler.FundFlowWorker()
 
     def run_once(busy: bool):
@@ -931,6 +936,7 @@ def test_worker_runs_stock_without_taking_run_slot(tmp_path, monkeypatch) -> Non
 
     monkeypatch.setenv("FUND_FLOW_ENABLED", "true")
     monkeypatch.setenv("FUND_FLOW_STOCK", "true")
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     monkeypatch.setattr(pipeline_jobs, "try_acquire_run_slot", lambda owner="": (_ for _ in ()).throw(AssertionError("不应占用任务槽")))
     calls = {"n": 0}
 
@@ -1399,7 +1405,8 @@ def test_eastmoney_secid_and_bill_request(monkeypatch: pytest.MonkeyPatch) -> No
         fetch_history_bill("not-a-code")
 
 
-def test_circuit_open_keeps_rows_and_ranks_the_rest(tmp_path) -> None:
+def test_circuit_open_keeps_rows_and_ranks_the_rest(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     seen: list[str] = []
 
     def bill(symbol: str):
@@ -1454,7 +1461,8 @@ def test_circuit_open_keeps_rows_and_ranks_the_rest(tmp_path) -> None:
     assert "000002" not in mx_calls
 
 
-def test_rank_fallback_not_called_when_history_covers_the_day(tmp_path) -> None:
+def test_rank_fallback_not_called_when_history_covers_the_day(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     def bill(symbol: str):
         return [{"日期": "2026-10-09", "主力净流入": 10, "大单净流入": 1, "超大单净流入": 1}]
 
@@ -1529,6 +1537,7 @@ def _saturday(hour: int = 11, minute: int = 0) -> datetime:
 def test_weekend_catchup_fills_missing_stock_partition(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("FUND_FLOW_ENABLED", "true")
     monkeypatch.setenv("FUND_FLOW_STOCK", "true")
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     calls: list[str] = []
 
     def bill(symbol: str):
@@ -1552,6 +1561,7 @@ def test_weekend_catchup_fills_missing_stock_partition(tmp_path, monkeypatch) ->
 def test_catchup_skips_complete_partition_and_respects_retry_gap(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("FUND_FLOW_ENABLED", "true")
     monkeypatch.setenv("FUND_FLOW_STOCK", "true")
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     # 覆盖判定现在会读 instruments 维表算各板块应有只数（深主板整段缺失才判不完整）。
     # 测试库的"全市场"就是这一只沪市主板股，维表必须同步写上。
     inst = tmp_path / "instruments"
@@ -2347,6 +2357,7 @@ def test_four_missing_star_names_are_not_an_entire_board() -> None:
 def test_sz_main_gap_uses_one_board_batch(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(store, "ranking_limit", lambda _universe: 1)
     monkeypatch.setattr(store, "missing_boards", lambda _frame, **_kwargs: ["sz_main"])
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     store.write_rows(tmp_path, "stock", "2026-10-09", [{
         "symbol": "600519",
         "code": "600519",
@@ -2418,6 +2429,7 @@ def test_bj_gap_uses_code_range_pages_and_converts_wan_to_yuan(tmp_path, monkeyp
     """同花顺榜没有北交所。数据中心按代码段分页补，万元换成元，不打 push2，也不逐只回历史账单。"""
     monkeypatch.setattr(store, "ranking_limit", lambda _universe: 1)
     monkeypatch.setattr(store, "missing_boards", lambda _frame, **_kwargs: ["bj"])
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     store.write_rows(tmp_path, "stock", "2026-10-09", [{
         "symbol": "600519",
         "code": "600519",
@@ -2508,6 +2520,7 @@ def test_bj_gap_uses_code_range_pages_and_converts_wan_to_yuan(tmp_path, monkeyp
 def test_bj_batch_failure_does_not_fall_back_to_history_bill(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(store, "ranking_limit", lambda _universe: 1)
     monkeypatch.setattr(store, "missing_boards", lambda _frame, **_kwargs: ["bj"])
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     store.write_rows(tmp_path, "stock", "2026-10-09", [{
         "symbol": "600519",
         "code": "600519",
@@ -2544,6 +2557,7 @@ def test_bj_batch_failure_does_not_fall_back_to_history_bill(tmp_path, monkeypat
 def test_sz_main_batch_failure_does_not_fall_back_to_history_bill(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(store, "ranking_limit", lambda _universe: 1)
     monkeypatch.setattr(store, "missing_boards", lambda _frame, **_kwargs: ["sz_main"])
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     store.write_rows(tmp_path, "stock", "2026-10-09", [{
         "symbol": "600519",
         "code": "600519",
