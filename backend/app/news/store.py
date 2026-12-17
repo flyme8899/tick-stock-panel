@@ -61,9 +61,16 @@ CREATE TABLE IF NOT EXISTS feed_http_cache (
 """
 
 _RAW_LIMIT = 24_000
+# 申赎稿要保留 300 只 ETF 的整条 raw JSON；单独放宽 etf_flow 上限，
+# 并与 app.news.etf_flow._RAW_BUDGET 保持显式单测约束（64,000 <= 80,000）。
+_RAW_LIMIT_BY_SOURCE = {"etf_flow": 80_000}
 _RETENTION_DAYS = 45
 # 申赎稿按交易日回补，会早于 45 天。其余资讯仍按短保留期清理。
 _KEEP_SOURCES = ("etf_flow",)
+
+
+def _raw_limit_for(source: str) -> int:
+    return _RAW_LIMIT_BY_SOURCE.get(source, _RAW_LIMIT)
 
 
 class NewsStore:
@@ -103,7 +110,7 @@ class NewsStore:
     ) -> str:
         """返回 inserted 或 duplicate。同一来源的 source_id 只保留第一份。"""
         now = datetime.now(CN_TZ).isoformat(timespec="seconds")
-        raw_text = json.dumps(raw or {}, ensure_ascii=False)[:_RAW_LIMIT]
+        raw_text = json.dumps(raw or {}, ensure_ascii=False)[:_raw_limit_for(source)]
         with self._lock:
             cur = self._conn.execute(
                 """

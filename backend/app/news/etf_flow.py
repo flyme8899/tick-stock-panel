@@ -146,6 +146,9 @@ MAX_ETF = 300
 # 原始 JSON 序列化字符预算。旧的 18,000 在 127 只时已接近上限；放宽上限后
 # 同步提到 64,000，仍保留兜底，超出预算按净申赎绝对值裁剪并告警。
 _RAW_BUDGET = 64_000
+# 单类行解析的安全上限：宽松到覆盖 300 只 ETF 及正常宽基/分类余量，
+# 同时防止模型异常输出超长数组时全量物化。
+_MAX_ROWS = MAX_BROAD + MAX_ETF
 # DeepSeek fetch 兜底至少要解析出这么多行（分类 + ETF）才入库。
 FETCH_MIN_ROWS = 10
 
@@ -1554,8 +1557,12 @@ def normalize_flow(payload: dict) -> dict:
         "trade_date": _vision_date_token(payload.get("trade_date")),
         "unit": _unit(payload.get("unit")),
         "overview": overview,
-        "broad_index": _cap_rows(kept_broad, MAX_BROAD, label="宽基", cap_name="MAX_BROAD"),
-        "categories": _cap_rows(categories, MAX_CATEGORY, label="分类", cap_name="MAX_CATEGORY"),
+        "broad_index": _cap_rows(
+            kept_broad, MAX_BROAD, label="宽基", cap_name="MAX_BROAD", dedupe=False
+        ),
+        "categories": _cap_rows(
+            categories, MAX_CATEGORY, label="分类", cap_name="MAX_CATEGORY", dedupe=False
+        ),
         "etfs": _cap_etfs(etfs),
     }
     if not _has_number(extracted):
@@ -3600,10 +3607,13 @@ def _rows(value, limit: int | None = None, *, with_code: bool) -> list[dict]:
     rows: list[dict] = []
     if not isinstance(value, list):
         return rows
+    cap = _MAX_ROWS if limit is None else min(max(limit, 0), _MAX_ROWS)
+    if cap == 0:
+        return rows
     for item in value:
         if not isinstance(item, dict):
             continue
-        if limit is not None and len(rows) >= limit:
+        if len(rows) >= cap:
             break
         name = str(item.get("name") or "").strip()[:40]
         if not name:
@@ -3622,9 +3632,11 @@ def _rows(value, limit: int | None = None, *, with_code: bool) -> list[dict]:
     return rows
 
 
-def _cap_rows(rows: list[dict], limit: int, *, label: str, cap_name: str) -> list[dict]:
+def _cap_rows(
+    rows: list[dict], limit: int, *, label: str, cap_name: str, dedupe: bool = True
+) -> list[dict]:
     """去重后按上限截断；真的截断时留下可排查的 WARNING，返回结构不变。"""
-    deduped = _dedupe_rows(rows)
+    deduped = _dedupe_rows(rows) if dedupe else list(rows)
     if len(deduped) <= limit:
         return deduped
     logger.warning(
@@ -3643,8 +3655,9 @@ def _cap_etfs(rows: list[dict]) -> list[dict]:
     if len(deduped) <= MAX_ETF:
         return deduped
     logger.warning(
-        "ETF申赎抽取到 %d 只 ETF，超过上限 MAX_ETF=%d，截断保留前 %d 只",
+        "ETF申赎去重后抽取到 %d 只 ETF（去重前 %d 行），超过上限 MAX_ETF=%d，截断保留前 %d 只",
         len(deduped),
+        len(rows),
         MAX_ETF,
         MAX_ETF,
     )
@@ -3847,12 +3860,20 @@ def _has_number(extracted: dict) -> bool:
     return False
 
 
-def _shrink(extracted: dict) -> dict:
+def _json_len(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def _shrink(extracted: dict, *, measure=None) -> dict:
     etfs = extracted.get("etfs")
     if not isinstance(etfs, list):
         return extracted
     total = len(etfs)
-    while etfs and len(json.dumps(extracted, ensure_ascii=False)) > _RAW_BUDGET:
+
+    def current_len() -> int:
+        return measure() if measure is not None else _json_len(extracted)
+
+    while etfs and current_len() > _RAW_BUDGET:
         etfs.sort(key=_abs_flow)
         etfs.pop(0)
     if len(etfs) < total:
@@ -3898,9 +3919,46 @@ def _fmt(value, unit: str) -> str:
     return f"{text}{unit}"
 
 
+def _trim_nested_strings(value, max_len: int):
+    if isinstance(value, str):
+        return value[:max_len]
+    if isinstance(value, list):
+        return [_trim_nested_strings(item, max_len) for item in value]
+    if isinstance(value, dict):
+        return {key: _trim_nested_strings(item, max_len) for key, item in value.items()}
+    return value
+
+
+def _clip_nested_lists(value, max_items: int):
+    if isinstance(value, list):
+        return [_clip_nested_lists(item, max_items) for item in value[:max_items]]
+    if isinstance(value, dict):
+        return {key: _clip_nested_lists(item, max_items) for key, item in value.items()}
+    return value
+
+
 def _fit_raw(raw: dict) -> dict:
     clone = json.loads(json.dumps(raw, ensure_ascii=False))
     extracted = clone.get("extracted")
     if isinstance(extracted, dict):
-        clone["extracted"] = _shrink(extracted)
+        # 按待入库整条 clone 的序列化长度校验预算，含图片 URL 与包装字段，
+        # 而不是只看 extracted；否则整条 raw 仍可能超过 store 的切片上限。
+        clone["extracted"] = _shrink(extracted, measure=lambda: _json_len(clone))
+    if _json_len(clone) <= _RAW_BUDGET:
+        return clone
+    logger.warning(
+        "ETF申赎原始 JSON 清空 etfs 后仍超过预算 %d 字符（当前 %d），"
+        "继续裁剪其他字段以保持合法 JSON",
+        _RAW_BUDGET,
+        _json_len(clone),
+    )
+    # 极限情况：包装字段自身过长。按字符串/列表逐级收紧，结构保持合法 JSON。
+    for max_str, max_items in ((512, 12), (128, 8), (64, 4), (32, 2), (16, 1), (8, 0)):
+        clone = _clip_nested_lists(_trim_nested_strings(clone, max_str), max_items)
+        if _json_len(clone) <= _RAW_BUDGET:
+            return clone
+    for max_str in (4, 2, 1):
+        clone = _trim_nested_strings(clone, max_str)
+        if _json_len(clone) <= _RAW_BUDGET:
+            return clone
     return clone
