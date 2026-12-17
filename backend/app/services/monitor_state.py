@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 STATE_VERSION = 1
 STATE_FILENAME = "monitor_state.json"
 KEY_SEP = "\x1f"
+# 允许的时钟抖动上限：fired_at 超过 now + 60s 视为时钟回拨产生的未来时间戳并剪除。
+FUTURE_TIMESTAMP_TOLERANCE_SECONDS = 60.0
 
 _lock = threading.Lock()
 
@@ -76,7 +78,8 @@ def load(path: Path) -> dict[tuple[str, str, str], float]:
     if not isinstance(payload, dict):
         logger.warning("监控状态文件结构不合法，按空状态启动: %s", target)
         return {}
-    if payload.get("version") != STATE_VERSION:
+    version = payload.get("version")
+    if isinstance(version, bool) or version != STATE_VERSION:
         logger.warning(
             "监控状态文件版本不受支持 (%r)，按空状态启动: %s",
             payload.get("version"), target,
@@ -130,6 +133,7 @@ def prune(
     仅保留同时满足:
       - ``rule_id`` 在 ``active_cooldowns`` 中且 cooldown > 0
       - ``now - fired_at < cooldown_seconds`` (缩短 cooldown 后的过期项会被清掉)
+      - ``fired_at <= now + 60s`` (时钟回拨产生的未来时间戳剪除，不永久保留)
       - date 规则的 ``_date_YYYY-MM-DD`` 键必须属于当前北京日期（跨日失效清掉）
     """
     moment = time.time() if now is None else float(now)
@@ -154,6 +158,8 @@ def prune(
         except (TypeError, ValueError):
             continue
         if not math.isfinite(fired):
+            continue
+        if fired > moment + FUTURE_TIMESTAMP_TOLERANCE_SECONDS:
             continue
         if moment - fired < cooldown_s:
             kept[key] = fired

@@ -33,6 +33,17 @@ from app.strategy.validation_status import annotate_strategy_push, pushes
 
 logger = logging.getLogger(__name__)
 
+# 各规则类型评估路径的分型默认冷却（秒）；set_rules 对未归一化规则按同口径兜底。
+_RULE_DEFAULT_COOLDOWN: dict[str, int] = {
+    "date": 86400,
+    "ladder": 600,
+    "volume_delta": 300,
+}
+
+
+def _rule_default_cooldown(rule: dict) -> float:
+    return _RULE_DEFAULT_COOLDOWN.get(rule.get("type"), 3600)
+
 # 信号 / 字段中文名映射 — 与前端 lib/signals.ts 对齐, 用于告警 message / 推送文案。
 # signal_* 为内置原子信号, 其余为技术指标/行情字段。
 _SIGNAL_CN: dict[str, str] = {
@@ -440,6 +451,20 @@ class MonitorRuleEngine:
         self._state_pending.clear()
         self._state_dirty = False
 
+    def state_checkpoint(self) -> tuple[frozenset[tuple[str, str, str]], bool]:
+        """记录当前待确认冷却键与 dirty 标志，供内层子调用失败时按点回滚。"""
+        return frozenset(self._state_pending), self._state_dirty
+
+    def rollback_to(
+        self, checkpoint: tuple[frozenset[tuple[str, str, str]], bool],
+    ) -> None:
+        """只丢弃 checkpoint 之后新产生的未确认冷却键，保留同轮此前子调用已成功的键。"""
+        pending_at_checkpoint, dirty_at_checkpoint = checkpoint
+        for key in list(self._state_pending - set(pending_at_checkpoint)):
+            self._last_fire.pop(key, None)
+            self._state_pending.discard(key)
+        self._state_dirty = dirty_at_checkpoint or bool(self._state_pending)
+
     def _signal_label(self, field: str) -> str:
         """信号/字段 → 中文名: 内置查 _SIGNAL_CN; 自定义 csg_/csgi_ 查用户命名。
 
@@ -542,7 +567,11 @@ class MonitorRuleEngine:
         self._rules = new_rules
         active_ids = set(new_rules) - changed_ids
         active_cooldowns = {
-            rule_id: rule.get("cooldown_seconds")
+            rule_id: (
+                rule["cooldown_seconds"]
+                if rule.get("cooldown_seconds") is not None
+                else _rule_default_cooldown(rule)
+            )
             for rule_id, rule in new_rules.items()
             if rule_id in active_ids
         }
@@ -848,7 +877,6 @@ class MonitorRuleEngine:
             last = self._last_fire.get(key)
             if last is not None and (now - last) < cooldown:
                 continue
-            self._last_fire[key] = now
 
             symbols = [s for s in rule.get("symbols", []) if s]
             single_symbol = symbols[0] if len(symbols) == 1 else None
@@ -881,6 +909,8 @@ class MonitorRuleEngine:
                 "logic": "and",
             }
             events.append(ev)
+            # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
+            self._last_fire[key] = now
             self._record_emit(key)
             if self._alert_handler:
                 try:
@@ -965,7 +995,6 @@ class MonitorRuleEngine:
             cooldown = int(rule.get("cooldown_seconds", 3600))
             if last is not None and now - last < cooldown:
                 continue
-            self._last_fire[cooldown_key] = now
             message = rule.get("message", "") or self._sector_message(
                 snapshot, trigger, direction, threshold, window, value,
             )
@@ -1000,6 +1029,8 @@ class MonitorRuleEngine:
                 "leader": snapshot.get("leader"),
             }
             events.append(event)
+            # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
+            self._last_fire[cooldown_key] = now
             self._record_emit(cooldown_key)
             if self._alert_handler:
                 try:
@@ -1147,7 +1178,6 @@ class MonitorRuleEngine:
             cooldown = int(rule.get("cooldown_seconds", 3600))
             if last is not None and now - last < cooldown:
                 continue
-            self._last_fire[cooldown_key] = now
             event = {
                 "ts": int(now * 1000),
                 "rule_id": rule["id"],
@@ -1170,6 +1200,8 @@ class MonitorRuleEngine:
                 "abnormal_closeness": round(best[1], 4),
             }
             events.append(event)
+            # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
+            self._last_fire[cooldown_key] = now
             self._record_emit(cooldown_key)
             if self._alert_handler:
                 try:
@@ -1265,9 +1297,6 @@ class MonitorRuleEngine:
                 if annotated is None:
                     continue
                 message = annotated
-            # 冷却写入放在过滤之后: 未 emit 的事件不得记冷却, 更不得落盘。
-            self._last_fire[key] = now
-
             ev = {
                 "ts": int(now * 1000),
                 "rule_id": rule["id"],
@@ -1288,6 +1317,8 @@ class MonitorRuleEngine:
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
             events.append(ev)
+            # 冷却写入放在过滤与事件构造完成之后: 未 emit/构造异常不得记冷却。
+            self._last_fire[key] = now
             self._record_emit(key)
             if self._alert_handler:
                 try:
@@ -1733,8 +1764,9 @@ class MonitorRuleEngine:
             last = self._last_fire.get(key)
             if last is not None and (now - last) < cooldown:
                 return []
-            self._last_fire[key] = now
             event = _event("", "", message)
+            # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
+            self._last_fire[key] = now
             self._record_emit(key)
             return [event]
 
@@ -1745,13 +1777,14 @@ class MonitorRuleEngine:
             last = self._last_fire.get(key)
             if last is not None and (now - last) < cooldown:
                 continue
-            self._last_fire[key] = now
             delta = row.get(cmp_col)
             message = f"放量 · 单轮增量 {_fmt(delta)} >= {th_text}{span_text}"
             events.append(_event(
                 sym, _name_of(row), message,
                 delta=delta, price=row.get("close"), pct=row.get("change_pct"),
             ))
+            # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
+            self._last_fire[key] = now
             self._record_emit(key)
         return events
 
@@ -1796,7 +1829,6 @@ class MonitorRuleEngine:
             last = self._last_fire.get(key)
             if last is not None and (now - last) < cooldown:
                 continue
-            self._last_fire[key] = now
 
             name = row.get("name") or self._name_map.get(sym) or sym
             price = row.get("close")
@@ -1832,6 +1864,8 @@ class MonitorRuleEngine:
                 "sealed_value": sealed_value,   # 预警封单量/额 (飞书+记录展示)
                 "sealed_metric": metric,
             })
+            # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
+            self._last_fire[key] = now
             self._record_emit(key)
         return events
 

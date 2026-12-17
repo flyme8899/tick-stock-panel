@@ -107,6 +107,7 @@ def test_idle_round_keeps_state_file_untouched(tmp_path):
         "not json at all",
         "[]",
         '{"version": 99, "last_fire": {}}',
+        '{"version": true, "last_fire": {}}',
         '{"version": 1, "last_fire": []}',
         '{"version": 1}',
     ],
@@ -272,8 +273,8 @@ def test_user_data_dir_helper_points_to_project_user_data(tmp_path):
     assert monitor_state.state_path(tmp_path).name == "monitor_state.json"
 
 
-def test_all_six_emit_paths_mark_state_dirty(tmp_path):
-    """date / sector / abnormal / 通用规则 / volume_delta / ladder 触发都置 dirty。"""
+def test_all_emit_paths_mark_state_dirty(tmp_path):
+    """date / sector / abnormal / 通用规则 / volume_delta(单条+批量) / ladder 触发都置 dirty。"""
     from app.services import monitor_state
 
     path = monitor_state.state_path(tmp_path)
@@ -360,6 +361,24 @@ def test_all_six_emit_paths_mark_state_dirty(tmp_path):
     assert len(eng_v.evaluate(vd_df)) == 1
     assert eng_v._state_dirty is True
 
+    # 5b) volume_delta 批量分支 (>5 只命中合并为单条批量事件)
+    eng_vb = MonitorRuleEngine()
+    eng_vb.load_state(path)
+    eng_vb.set_rules([vd_rule])
+    batch_size = 6
+    vd_batch_df = pl.DataFrame({
+        "symbol": [f"6000{i:02d}.SH" for i in range(batch_size)],
+        "close": [10.0] * batch_size,
+        "change_pct": [0.05] * batch_size,
+        "_volume_delta": [20000.0] * batch_size,
+        "_volume_delta_span": [30.0] * batch_size,
+    })
+    batch_events = eng_vb.evaluate(vd_batch_df)
+    assert len(batch_events) == 1
+    assert batch_events[0]["symbol"] == ""
+    assert ("r_vd", "_volume_delta_batch", "volume_delta") in eng_vb._last_fire
+    assert eng_vb._state_dirty is True
+
     # 6) ladder
     ladder_rule = {
         "id": "r_ladder", "name": "炸板", "type": "ladder", "scope": "all",
@@ -375,6 +394,186 @@ def test_all_six_emit_paths_mark_state_dirty(tmp_path):
     })
     assert len(eng_l.evaluate(ladder_df)) == 1
     assert eng_l._state_dirty is True
+
+
+def test_formatting_failure_leaves_no_orphan_cooldown_key(tmp_path):
+    """消息/事件构造抛异常时不得留下未进入 _state_pending 的孤儿冷却键。"""
+    from datetime import date as date_cls
+
+    def _assert_clean(engine, path, key):
+        assert key not in engine._last_fire
+        assert key not in engine._state_pending
+        assert engine._state_dirty is False
+        assert engine.flush_state() is False
+        assert not path.exists()
+
+    # 1) sector: _sector_message 格式化抛异常
+    sector_rule = {
+        "id": "r_sec", "name": "板块", "type": "sector", "enabled": True,
+        "sector_scope": "targets", "sector_trigger": "change_pct",
+        "direction": "up", "threshold_pct": 1.0, "window_minutes": 5,
+        "cooldown_seconds": 3600, "severity": "info",
+        "sector_targets": [{
+            "key": "index:000001.SH", "kind": "index",
+            "name": "上证指数", "symbol": "000001.SH",
+        }],
+    }
+    path = tmp_path / "sector_state.json"
+    eng_s = MonitorRuleEngine()
+    eng_s.load_state(path)
+    eng_s.set_rules([sector_rule])
+    snap_base = {
+        "valid": True, "kind": "index", "name": "上证指数",
+        "symbol": "000001.SH", "change_pct": 0.005,
+    }
+    assert eng_s._evaluate_sector_rule(sector_rule, {"index:000001.SH": snap_base}, 1000.0) == []
+    snap_hit = {**snap_base, "change_pct": 0.012}
+    with (
+        patch.object(MonitorRuleEngine, "_sector_message", side_effect=RuntimeError("fmt boom")),
+        pytest.raises(RuntimeError),
+    ):
+        eng_s._evaluate_sector_rule(sector_rule, {"index:000001.SH": snap_hit}, 1006.0)
+    _assert_clean(eng_s, path, ("r_sec", "index:000001.SH", "sector_change_pct_up"))
+
+    # 2) date: 多标的拼接消息时类型异常
+    date_rule = {
+        "id": "r_date", "name": "到期", "type": "date", "scope": "symbols",
+        "symbols": ["600000.SH", 123], "remind_date": "2026-08-28", "lead_days": 0,
+        "cooldown_seconds": 86400, "severity": "info", "enabled": True,
+    }
+    path = tmp_path / "date_state.json"
+    eng_d = MonitorRuleEngine()
+    eng_d.load_state(path)
+    eng_d.set_rules([date_rule])
+    with (
+        patch("app.strategy.monitor.cn_today", return_value=date_cls(2026, 8, 28)),
+        pytest.raises(TypeError),
+    ):
+        eng_d.evaluate_date_rules()
+    _assert_clean(eng_d, path, ("r_date", "_date_2026-08-28", "date"))
+
+    # 3) abnormal: 消息格式化抛异常
+    ab_rule = {
+        "id": "r_ab", "name": "异动", "type": "abnormal", "scope": "all",
+        "symbols": [], "threshold_pct": 70, "direction": "both",
+        "abnormal_window": "any", "cooldown_seconds": 3600, "severity": "warn",
+        "enabled": True,
+    }
+    path = tmp_path / "abnormal_state.json"
+    eng_a = MonitorRuleEngine()
+    eng_a.load_state(path)
+    eng_a.set_rules([ab_rule])
+
+    def _ab_row(value: float) -> dict:
+        return {
+            "symbol": "600000.SH", "name": "浦发银行", "board": "主板",
+            "st": False, "close": 10.0, "rt_pct": 0.05,
+            "windows": {"3d": {"value": value, "threshold": 0.2, "closeness": value / 0.2}},
+        }
+
+    assert eng_a.evaluate_abnormal([_ab_row(0.10)], now=1000.0) == []
+    with (
+        patch.object(MonitorRuleEngine, "_abnormal_message", side_effect=RuntimeError("fmt boom")),
+        pytest.raises(RuntimeError),
+    ):
+        eng_a._evaluate_abnormal_rule(ab_rule, [_ab_row(0.16)], 1006.0)
+    _assert_clean(eng_a, path, ("r_ab", "600000.SH", "abnormal_up"))
+
+    # 4) ladder: name 回退查找抛异常
+    class _BoomMap(dict):
+        def get(self, *args, **kwargs):
+            raise RuntimeError("name map boom")
+
+    ladder_rule = {
+        "id": "r_ladder", "name": "炸板", "type": "ladder", "scope": "all",
+        "metric": "sealed_vol", "threshold": 10000, "direction": "up",
+        "cooldown_seconds": 600, "severity": "warn", "enabled": True,
+    }
+    path = tmp_path / "ladder_state.json"
+    eng_l = MonitorRuleEngine()
+    eng_l.load_state(path)
+    eng_l.set_rules([ladder_rule])
+    eng_l.set_name_map(_BoomMap({"600000.SH": "浦发银行"}))
+    ladder_df = pl.DataFrame({
+        "symbol": ["600000.SH"], "close": [10.0], "change_pct": [0.05],
+        "_sealed_vol": [5000.0],
+    })
+    assert eng_l.evaluate(ladder_df) == []
+    _assert_clean(eng_l, path, ("r_ladder", "600000.SH", "ladder"))
+
+
+def test_set_rules_falls_back_to_type_default_cooldown(tmp_path):
+    """规则未带 cooldown_seconds（未归一化调用方）时按分型默认冷却剪枝，不清空全部键。"""
+    from datetime import datetime
+
+    from app.market_time import CN_TZ
+    from app.services import monitor_state
+
+    now = time.time()
+    today_iso = datetime.fromtimestamp(now, tz=CN_TZ).date().isoformat()
+    path = monitor_state.state_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({
+            "version": 1,
+            "last_fire": {
+                "r_px\x1f600000.SH\x1fprice": now - 100,
+                "r_vd\x1f600000.SH\x1fvolume_delta": now - 400,
+                "r_ladder\x1f600000.SH\x1fladder": now - 700,
+                f"r_date\x1f_date_{today_iso}\x1fdate": now - 100,
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    price_rule = _price_rule()
+    price_rule.pop("cooldown_seconds")
+    vd_rule = {
+        "id": "r_vd", "name": "放量", "type": "volume_delta", "scope": "all",
+        "metric": "volume", "threshold_volume": 9000, "conditions": [],
+        "severity": "warn", "enabled": True,
+    }
+    ladder_rule = {
+        "id": "r_ladder", "name": "炸板", "type": "ladder", "scope": "all",
+        "metric": "sealed_vol", "threshold": 10000, "direction": "up",
+        "severity": "warn", "enabled": True,
+    }
+    date_rule = {
+        "id": "r_date", "name": "到期", "type": "date", "scope": "symbols",
+        "symbols": ["600000.SH"], "remind_date": today_iso, "lead_days": 0,
+        "severity": "info", "enabled": True,
+    }
+
+    engine = MonitorRuleEngine()
+    engine.load_state(path)
+    engine.set_rules([price_rule, vd_rule, ladder_rule, date_rule])
+
+    # 默认 3600 / 86400 的键保留；默认 300（volume_delta）与 600（ladder）的过期键剪掉
+    assert ("r_px", "600000.SH", "price") in engine._last_fire
+    assert ("r_date", f"_date_{today_iso}", "date") in engine._last_fire
+    assert ("r_vd", "600000.SH", "volume_delta") not in engine._last_fire
+    assert ("r_ladder", "600000.SH", "ladder") not in engine._last_fire
+
+
+def test_prune_drops_future_timestamps():
+    """时钟回拨产生的未来时间戳（fired_at > now + 60）必须剪除而非永久保留。"""
+    from app.services import monitor_state
+
+    now = 1_800_000_000.0
+    last_fire = {
+        ("r_ok", "600000.SH", "price"): now - 10,
+        ("r_skew_ok", "600000.SH", "price"): now + 30,
+        ("r_future", "600000.SH", "price"): now + 61,
+    }
+    kept = monitor_state.prune(
+        last_fire,
+        {"r_ok": 3600, "r_skew_ok": 3600, "r_future": 3600},
+        now=now,
+    )
+    assert set(kept) == {
+        ("r_ok", "600000.SH", "price"),
+        ("r_skew_ok", "600000.SH", "price"),
+    }
 
 
 def test_filtered_event_does_not_mark_state_dirty(tmp_path, monkeypatch):
@@ -488,6 +687,136 @@ def _run_quote_service_monitors(tmp_path, engine, append_many):
     ):
         svc._evaluate_monitors(pl.DataFrame(), None)
     return broadcast
+
+
+def _run_quote_service_stock_round(tmp_path, engine, append_many, *, today=None):
+    """股票快照就绪（stock_ready=True）的真实股票轮监控评估。"""
+    from datetime import date as date_cls
+
+    from app.services.quote_service import QuoteService
+
+    today = today or date_cls(2026, 9, 18)
+    repo = _EtfRepo(tmp_path, today)
+    svc = QuoteService.__new__(QuoteService)
+    svc._repo = repo
+    svc._app_state = SimpleNamespace(monitor_engine=engine, repo=repo)
+    svc._abnormal_last_eval = 0.0
+    stock_df = pl.DataFrame({
+        "symbol": ["600000.SH"], "close": [12.0], "change_pct": [0.05],
+    })
+    broadcast: list[dict] = []
+    with (
+        patch.object(QuoteService, "_is_continuous_trading", return_value=True),
+        patch.object(QuoteService, "get_enriched_today", return_value=(stock_df, today)),
+        patch.object(QuoteService, "_inject_intraday_signals", side_effect=lambda df, e, at: df),
+        patch.object(QuoteService, "_enrich_alerts_ext", lambda self, alerts: None),
+        patch.object(QuoteService, "_broadcast_alerts", lambda self, alerts: broadcast.extend(alerts)),
+        patch.object(QuoteService, "_maybe_send_system_notifications", lambda self, alerts: None),
+        patch.object(QuoteService, "_maybe_send_webhook", lambda self, events, engine: None),
+        patch("app.services.alert_store.append_many", append_many),
+        patch("app.services.quote_service.cn_today", return_value=today),
+        patch("app.strategy.monitor.cn_today", return_value=today),
+    ):
+        svc._evaluate_monitors(stock_df, None)
+    return broadcast
+
+
+def test_quote_service_persists_real_stock_round_and_rolls_back_on_failure(tmp_path):
+    from app.services import monitor_state
+
+    path = monitor_state.state_path(tmp_path)
+    engine = MonitorRuleEngine()
+    engine.load_state(path)
+    engine.set_rules([_price_rule()])
+
+    appended: list[dict] = []
+    broadcast = _run_quote_service_stock_round(
+        tmp_path, engine, lambda _data_dir, evs: appended.extend(evs),
+    )
+    assert [ev["rule_id"] for ev in appended] == ["r_px"]
+    assert [alert["rule_id"] for alert in broadcast] == ["r_px"]
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert "r_px\x1f600000.SH\x1fprice" in payload["last_fire"]
+    assert engine._state_dirty is False
+
+    restarted = MonitorRuleEngine()
+    restarted.load_state(path)
+    restarted.set_rules([_price_rule()])
+    assert restarted.evaluate(_price_df()) == []
+
+    # 失败回滚：append_many 抛异常时股票轮的键不得落盘
+    fail_path = tmp_path / "failed_stock_state.json"
+    engine_fail = MonitorRuleEngine()
+    engine_fail.load_state(fail_path)
+    engine_fail.set_rules([_price_rule()])
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    broadcast_fail = _run_quote_service_stock_round(tmp_path, engine_fail, _boom)
+    assert broadcast_fail
+    assert ("r_px", "600000.SH", "price") not in engine_fail._last_fire
+    assert engine_fail._state_dirty is False
+    assert not fail_path.exists()
+
+
+@pytest.mark.parametrize("inner", ["etf", "date"])
+def test_inner_subcall_failure_rolls_back_only_failed_keys(tmp_path, monkeypatch, inner):
+    """内层 ETF/日期轮 emit 后抛异常：只回滚失败子调用的键，保留股票轮成功键。"""
+    from datetime import date as date_cls
+
+    from app.services import monitor_state
+
+    today = date_cls(2026, 9, 18)
+    today_iso = today.isoformat()
+    path = monitor_state.state_path(tmp_path)
+    engine = MonitorRuleEngine()
+    engine.load_state(path)
+    if inner == "etf":
+        inner_rule = _etf_rule()
+        inner_key = ("etf_px", "510300.SH", "price")
+    else:
+        inner_rule = {
+            "id": "r_date", "name": "到期", "type": "date", "scope": "symbols",
+            "symbols": ["600000.SH"], "remind_date": today_iso, "lead_days": 0,
+            "cooldown_seconds": 86400, "severity": "info", "enabled": True,
+        }
+        inner_key = ("r_date", f"_date_{today_iso}", "date")
+    engine.set_rules([_price_rule(), inner_rule])
+
+    orig_evaluate = engine.evaluate
+    orig_date = engine.evaluate_date_rules
+
+    def _evaluate_with_boom(df, *args, **kwargs):
+        events = orig_evaluate(df, *args, **kwargs)
+        if kwargs.get("asset_type") == "etf":
+            raise RuntimeError("etf midway boom")
+        return events
+
+    def _date_with_boom(*args, **kwargs):
+        orig_date(*args, **kwargs)
+        raise RuntimeError("date midway boom")
+
+    if inner == "etf":
+        monkeypatch.setattr(engine, "evaluate", _evaluate_with_boom)
+    else:
+        monkeypatch.setattr(engine, "evaluate_date_rules", _date_with_boom)
+
+    appended: list[dict] = []
+    broadcast = _run_quote_service_stock_round(
+        tmp_path, engine, lambda _data_dir, evs: appended.extend(evs), today=today,
+    )
+
+    # 股票轮成功：进入 rule_events、落盘并广播
+    assert [ev["rule_id"] for ev in appended] == ["r_px"]
+    assert [alert["rule_id"] for alert in broadcast] == ["r_px"]
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert "r_px\x1f600000.SH\x1fprice" in payload["last_fire"]
+    # 失败的内层子调用：已 emit 的键回滚，不落盘也不残留
+    assert inner_key not in payload["last_fire"]
+    assert inner_key not in engine._last_fire
+    assert engine._state_pending == set()
+    assert engine._state_dirty is False
 
 
 def test_quote_service_does_not_flush_when_append_many_fails(tmp_path):

@@ -71,6 +71,30 @@ def _body_with_quote(body: str, ev: dict) -> str:
 
 logger = logging.getLogger(__name__)
 
+
+def _checkpoint_monitor_state(engine):
+    """内层子调用前的冷却状态检查点 (不支持的引擎返回 None)。"""
+    checkpoint = getattr(engine, "state_checkpoint", None)
+    if callable(checkpoint):
+        try:
+            return checkpoint()
+        except Exception:  # noqa: BLE001 — 检查点失败不阻断监控
+            logger.warning("监控冷却状态检查点失败", exc_info=True)
+    return None
+
+
+def _rollback_monitor_state(engine, checkpoint) -> None:
+    """只回滚该内层子调用失败后新产生的未确认冷却键，保留同轮已成功子调用的键。"""
+    if checkpoint is None:
+        return
+    rollback_to = getattr(engine, "rollback_to", None)
+    if callable(rollback_to):
+        try:
+            rollback_to(checkpoint)
+        except Exception as e:  # noqa: BLE001 — 回滚失败不阻断监控
+            logger.warning("监控冷却状态回滚失败: %s", e)
+
+
 # Webhook(飞书等)投递专用线程池 —— 与行情轮询线程隔离。
 # send_feishu 内置重试(最坏 ~3×5s 超时 + 退避), 若在 _poll_loop 上同步投递,
 # webhook 慢/宕机会逐条累加, 拖垮整条实时行情+告警轮询。这里 fire-and-forget,
@@ -1259,6 +1283,7 @@ class QuoteService:
                         _now_ts = time.time()
                         if _now_ts - self._abnormal_last_eval >= 30.0:
                             self._abnormal_last_eval = _now_ts
+                            checkpoint = _checkpoint_monitor_state(engine)
                             try:
                                 from app.services import abnormal_moves
                                 _overview = abnormal_moves.build_overview(
@@ -1268,12 +1293,15 @@ class QuoteService:
                                 )
                                 rule_events += engine.evaluate_abnormal(_overview.get("rows") or [])
                             except Exception as e:  # noqa: BLE001
+                                _rollback_monitor_state(engine, checkpoint)
                                 logger.warning("异动监控规则评估失败 (不影响其他告警): %s", e)
                     # 日期提醒轮: 纯日历、无行情, 已在盘中; 引擎内按天 cooldown 保证每天一次
                     if engine.has_rule_type("date"):
+                        checkpoint = _checkpoint_monitor_state(engine)
                         try:
                             rule_events = rule_events + engine.evaluate_date_rules()
                         except Exception as e:  # noqa: BLE001
+                            _rollback_monitor_state(engine, checkpoint)
                             logger.warning("日期提醒评估失败 (不影响其他告警): %s", e)
                     # ETF 规则轮: 股票快照不含 ETF, 用 ETF enriched 快照单独评估。
                     # 独立 try —— ETF 轮任何异常都不得丢弃本轮已算出的股票告警。
@@ -1282,6 +1310,7 @@ class QuoteService:
                     # 日期守卫同指数轮: 自选/选股等页面会把磁盘上一交易日的 ETF 快照读进缓存,
                     # ETF 实时拉取关闭 (默认) 或休市时它不会被当日数据替换, 不得当作当日评估。
                     if engine.has_asset_rules("etf") and self._repo is not None:
+                        checkpoint = _checkpoint_monitor_state(engine)
                         try:
                             etf_enriched, etf_date = self._repo.get_enriched_latest_asset("etf", refresh=False)
                             if not etf_enriched.is_empty() and etf_date == cn_today():
@@ -1290,11 +1319,13 @@ class QuoteService:
                                     etf_enriched, asset_type="etf", reset_strategy_results=False,
                                 )
                         except Exception as e:  # noqa: BLE001
+                            _rollback_monitor_state(engine, checkpoint)
                             logger.warning("ETF 监控评估失败 (不影响股票告警): %s", e)
                     # 指数规则轮: 复刻 ETF 轮。快照由指数实时 flush 焐热;
                     # refresh=False 冷缓存不同步重算; 显式日期守卫防陈旧 parquet 误告警
                     # (与 ETF 轮同口径)。
                     if engine.has_asset_rules("index") and self._repo is not None:
+                        checkpoint = _checkpoint_monitor_state(engine)
                         try:
                             index_enriched, index_date = self._repo.get_enriched_latest_asset("index", refresh=False)
                             if not index_enriched.is_empty() and index_date == cn_today():
@@ -1303,6 +1334,7 @@ class QuoteService:
                                     index_enriched, asset_type="index", reset_strategy_results=False,
                                 )
                         except Exception as e:  # noqa: BLE001
+                            _rollback_monitor_state(engine, checkpoint)
                             logger.warning("指数监控评估失败 (不影响股票/ETF 告警): %s", e)
                     if rule_events:
                         rule_events = self._format_extension_notifications(rule_events)
