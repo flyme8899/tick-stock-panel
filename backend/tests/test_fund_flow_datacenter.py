@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 
 import pytest
 
-from app.fund_flow import jobs, store
+from app.fund_flow import datacenter, jobs, store
 from app.fund_flow.backfill import backfill_dates, main, resolve_dates
 from app.fund_flow.circuit import CircuitBreaker
 from app.fund_flow.datacenter import SOURCE, fetch_market_day, map_datacenter_row
@@ -15,6 +16,10 @@ from app.fund_flow.sources import SourceClients
 
 def _response(payload: dict):
     return type("Response", (), {"json": lambda self: payload})()
+
+
+def _fail_market_day(_day: str, **_kwargs):
+    raise RuntimeError("datacenter down")
 
 
 def _page(rows: list[dict], *, pages: int = 1) -> dict:
@@ -325,6 +330,8 @@ def test_ths_still_fills_codes_without_eastmoney_and_replaces_older_ths(tmp_path
 
 def test_sync_stock_rank_fallback_keeps_existing_eastmoney(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(store, "ranking_limit", lambda _universe: 10_000)
+    # 本用例覆盖旧 fallback 链路：显式让全市场东财路径失败，避免单测出网。
+    monkeypatch.setattr(datacenter, "fetch_market_day", _fail_market_day)
     store.write_rows(
         tmp_path,
         "stock",
@@ -373,6 +380,155 @@ def test_sync_stock_rank_fallback_keeps_existing_eastmoney(tmp_path, monkeypatch
     assert by_code["000001"]["source"] == "akshare_ths"
     assert by_code["000001"]["main_net"] == pytest.approx(500_000_000)
     assert by_code["000001"]["symbol"] == "000001.SZ"
+
+
+def _market_day_rows(day: str, count: int = store.FULL_MARKET_MIN) -> list[dict]:
+    rows = []
+    for index in range(count):
+        code = f"{600000 + index:06d}"
+        rows.append({
+            "symbol": f"{code}.SH",
+            "code": code,
+            "name": f"样本{index}",
+            "trade_date": day,
+            "main_net": 100.0 + index,
+            "large_net": 50.0 + index,
+            "super_net": 20.0 + index,
+            "source": SOURCE,
+        })
+    return rows
+
+
+def test_sync_stock_prefers_datacenter_market_day(tmp_path, monkeypatch) -> None:
+    calls: list[str] = []
+    rows = _market_day_rows("2026-10-13")
+
+    def fake_market_day(day: str, **_kwargs):
+        calls.append(day)
+        return rows
+
+    monkeypatch.setattr(datacenter, "fetch_market_day", fake_market_day)
+
+    def forbidden_bill(_symbol: str):
+        raise AssertionError("全市场东财达标后不应再逐只请求历史账单")
+
+    def forbidden_ak(name: str, **_kwargs):
+        raise AssertionError(f"全市场东财达标后不应调用降级源: {name}")
+
+    result = jobs.sync_stock(
+        tmp_path,
+        ["600519.SH", "000001.SZ"],
+        SourceClients(history_bill=forbidden_bill, ak_call=forbidden_ak),
+        efinance=CircuitBreaker("efinance", clock=lambda: 0),
+        mx=CircuitBreaker("mx", clock=lambda: 0),
+        sleeper=lambda _seconds: None,
+        mx_key="",
+        trade_date="2026-10-13",
+    )
+
+    assert calls == ["2026-10-13"]
+    assert result.errors == []
+    assert result.wrote == store.FULL_MARKET_MIN
+    frame = store.read_partition(tmp_path, "stock", "2026-10-13")
+    assert frame.height == store.FULL_MARKET_MIN
+    assert set(frame["source"].to_list()) == {SOURCE}
+
+
+def test_sync_stock_market_day_failure_warns_and_falls_back(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    def fake_market_day(day: str, **_kwargs):
+        raise RuntimeError("datacenter timeout")
+
+    monkeypatch.setattr(datacenter, "fetch_market_day", fake_market_day)
+
+    def bill(_symbol: str):
+        return [{
+            "日期": "2026-10-13",
+            "主力净流入": 10.0,
+            "大单净流入": 1.0,
+            "超大单净流入": 2.0,
+        }]
+
+    def forbidden_ak(name: str, **_kwargs):
+        raise AssertionError(f"历史账单已覆盖，不应调用排名: {name}")
+
+    with caplog.at_level(logging.WARNING):
+        result = jobs.sync_stock(
+            tmp_path,
+            ["600519.SH"],
+            SourceClients(history_bill=bill, ak_call=forbidden_ak),
+            efinance=CircuitBreaker("efinance", clock=lambda: 0),
+            mx=CircuitBreaker("mx", clock=lambda: 0),
+            sleeper=lambda _seconds: None,
+            mx_key="",
+            trade_date="2026-10-13",
+        )
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+    assert any(
+        "eastmoney_datacenter" in message
+        and "2026-10-13" in message
+        and "降级" in message
+        and "datacenter timeout" in message
+        for message in warnings
+    ), warnings
+    frame = store.read_partition(tmp_path, "stock", "2026-10-13")
+    assert frame.height == 1
+    assert frame["source"][0] == "efinance"
+    assert frame["main_net"][0] == pytest.approx(10.0)
+    assert result.wrote == 1
+
+
+def test_sync_stock_market_day_short_rows_warns_and_falls_back(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(
+        datacenter,
+        "fetch_market_day",
+        lambda day, **_kwargs: _market_day_rows(day, count=10),
+    )
+
+    def bill(_symbol: str):
+        return [{
+            "日期": "2026-10-13",
+            "主力净流入": 10.0,
+            "大单净流入": 1.0,
+            "超大单净流入": 2.0,
+        }]
+
+    with caplog.at_level(logging.WARNING):
+        result = jobs.sync_stock(
+            tmp_path,
+            ["600519.SH"],
+            SourceClients(history_bill=bill, ak_call=lambda *_a, **_k: []),
+            efinance=CircuitBreaker("efinance", clock=lambda: 0),
+            mx=CircuitBreaker("mx", clock=lambda: 0),
+            sleeper=lambda _seconds: None,
+            mx_key="",
+            trade_date="2026-10-13",
+        )
+
+    assert result.errors == []
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+    assert any(
+        "eastmoney_datacenter" in message
+        and "仅返回 10 行" in message
+        and str(store.FULL_MARKET_MIN) in message
+        and "降级" in message
+        for message in warnings
+    ), warnings
+    frame = store.read_partition(tmp_path, "stock", "2026-10-13")
+    assert frame.height == 1
+    assert frame["source"][0] == "efinance"
 
 
 def test_resolve_dates_prefers_local_calendar_and_weekdays(tmp_path) -> None:

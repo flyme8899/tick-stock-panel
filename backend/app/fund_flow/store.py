@@ -541,7 +541,186 @@ def read_range(data_dir: Path, kind: str, *, start: str | None = None, end: str 
     if not dates:
         return empty_frame(kind)
     frames = [read_partition(data_dir, kind, item) for item in dates]
-    return pl.concat(frames, how="vertical_relaxed")
+    frame = pl.concat(frames, how="vertical_relaxed")
+    if kind == "stock" and not frame.is_empty():
+        _warn_stock_range_anomalies(frame)
+    return frame
+
+
+_MIXED_SOURCE_LIMIT = 0.02
+"""交易日非东财数据中心行占比超过这个比例就在读侧告警。"""
+
+
+def _warn_stock_range_anomalies(frame: pl.DataFrame) -> None:
+    """读侧检测整日全空列和大比例混源，只打 WARNING，不改变返回的 DataFrame。"""
+    if "trade_date" not in frame.columns:
+        return
+    if not {"large_net", "super_net", "source"}.issubset(frame.columns):
+        return
+    grouped = (
+        frame.group_by("trade_date")
+        .agg(
+            pl.len().alias("rows"),
+            pl.col("large_net").is_not_null().sum().alias("large_non_null"),
+            pl.col("super_net").is_not_null().sum().alias("super_non_null"),
+            pl.col("source")
+            .eq("eastmoney_datacenter")
+            .fill_null(False)
+            .sum()
+            .alias("datacenter_rows"),
+        )
+        .filter(pl.col("rows") > 0)
+        .sort("trade_date")
+    )
+    if grouped.is_empty():
+        return
+    total_days = grouped.height
+
+    empty_days = grouped.filter(
+        (pl.col("large_non_null") == 0) | (pl.col("super_non_null") == 0)
+    )
+    if not empty_days.is_empty():
+        dates = empty_days.get_column("trade_date").to_list()
+        logger.warning(
+            "个股资金流读侧检测到整日全空列: %d 个交易日中有 %d 个交易日 "
+            "large_net 或 super_net 整日为 null（受影响日期: %s 至 %s）",
+            total_days,
+            len(dates),
+            dates[0],
+            dates[-1],
+        )
+
+    mixed = grouped.with_columns(
+        (
+            (pl.col("rows") - pl.col("datacenter_rows")).cast(pl.Float64)
+            / pl.col("rows")
+        ).alias("non_datacenter_ratio")
+    ).filter(pl.col("non_datacenter_ratio") > _MIXED_SOURCE_LIMIT)
+    if not mixed.is_empty():
+        dates = mixed.get_column("trade_date").to_list()
+        affected_dates = pl.DataFrame({"trade_date": dates}, schema={"trade_date": pl.Utf8})
+        non_dc = (
+            frame.filter(pl.col("source").ne("eastmoney_datacenter").fill_null(True))
+            .join(affected_dates, on="trade_date", how="inner")
+        )
+        tops = (
+            non_dc.get_column("source")
+            .fill_null("(空)")
+            .value_counts()
+            .sort("count", descending=True)
+            .get_column("source")
+            .head(3)
+            .to_list()
+        )
+        logger.warning(
+            "个股资金流读侧检测到非东财混源: %d 个交易日中有 %d 个交易日 "
+            "非 eastmoney_datacenter 行占比超过 %.0f%%（受影响日期: %s 至 %s；"
+            "主要混入源: %s）",
+            total_days,
+            len(dates),
+            _MIXED_SOURCE_LIMIT * 100,
+            dates[0],
+            dates[-1],
+            "、".join(str(name) for name in tops) or "无",
+        )
+
+
+def audit_stock_source_purity(
+    data_dir: Path,
+    last_n_days: int = 5,
+    min_datacenter_ratio: float = 0.98,
+    min_non_null_ratio: float = 0.99,
+) -> dict:
+    """只读自检最近若干交易日的个股资金流源纯度。
+
+    检查最近 ``last_n_days`` 个有数据的 ``stock`` 分区：东财数据中心行占比和
+    ``large_net`` / ``super_net`` 非空率。返回结构化结果供运维巡检或单测复用。"""
+    all_days = list_dates(data_dir, "stock")
+    picked = all_days[-last_n_days:] if last_n_days > 0 else []
+    issues: list[str] = []
+    daily: list[dict] = []
+    if not picked:
+        issues.append("没有可检查的 stock 分区")
+    for day in picked:
+        frame = read_partition(data_dir, "stock", day)
+        rows = frame.height
+        sources: dict[str, int] = {}
+        if rows and "source" in frame.columns:
+            counts = (
+                frame.get_column("source")
+                .fill_null("unknown")
+                .value_counts()
+                .sort("count", descending=True)
+            )
+            sources = {
+                str(name): int(count)
+                for name, count in zip(
+                    counts.get_column("source").to_list(),
+                    counts.get_column("count").to_list(),
+                    strict=False,
+                )
+            }
+        if rows == 0:
+            datacenter_ratio = 0.0
+            large_ratio = 0.0
+            super_ratio = 0.0
+            issues.append(f"{day} 分区没有有效行")
+        else:
+            datacenter_rows = (
+                int(
+                    frame.get_column("source")
+                    .eq("eastmoney_datacenter")
+                    .fill_null(False)
+                    .sum()
+                )
+                if "source" in frame.columns
+                else 0
+            )
+            large_rows = (
+                int(frame.get_column("large_net").is_not_null().sum())
+                if "large_net" in frame.columns
+                else 0
+            )
+            super_rows = (
+                int(frame.get_column("super_net").is_not_null().sum())
+                if "super_net" in frame.columns
+                else 0
+            )
+            datacenter_ratio = datacenter_rows / rows
+            large_ratio = large_rows / rows
+            super_ratio = super_rows / rows
+            if datacenter_ratio < min_datacenter_ratio:
+                top_sources = "、".join(
+                    f"{name} {count}" for name, count in list(sources.items())[:3]
+                )
+                issues.append(
+                    f"{day} 东财数据中心行占比 {datacenter_ratio:.2%} "
+                    f"低于阈值 {min_datacenter_ratio:.0%}（来源: {top_sources or '未知'}）"
+                )
+            if large_ratio < min_non_null_ratio:
+                issues.append(
+                    f"{day} large_net 非空率 {large_ratio:.2%} "
+                    f"低于阈值 {min_non_null_ratio:.0%}"
+                )
+            if super_ratio < min_non_null_ratio:
+                issues.append(
+                    f"{day} super_net 非空率 {super_ratio:.2%} "
+                    f"低于阈值 {min_non_null_ratio:.0%}"
+                )
+        daily.append({
+            "trade_date": day,
+            "rows": rows,
+            "datacenter_ratio": datacenter_ratio,
+            "large_non_null_ratio": large_ratio,
+            "super_non_null_ratio": super_ratio,
+            "sources": sources,
+        })
+    return {
+        "ok": bool(daily) and not issues,
+        "days_checked": len(picked),
+        "issues": issues,
+        "daily": daily,
+    }
 
 
 # 各板块的代码前缀。用来分桶校验覆盖：同花顺的个股资金榜只给创业板/科创板/
@@ -552,6 +731,8 @@ _BOARD_PREFIXES: dict[str, tuple[str, ...]] = {
     "star": ("688", "689"),
     "sz_main": ("000", "001", "002", "003"),
     "sz_gem": ("300", "301", "302"),
+    # B 股：沪市 900，深市 200/201。不单独分桶会静默落进 unknown。
+    "b_share": ("200", "201", "900"),
     # 北交所：430/830 等老代码用 43x/83x，「8」兜住 82x/83x/87x/88x/889；
     # 920 是新段（线上 348 只），不能漏。
     "bj": ("430", "8", "920"),
@@ -564,6 +745,10 @@ _BOARD_MIN_RATIO = 0.2
 
 # 没有维表时的固定门槛：一个板块至少要有这么多只才算「拉到过」。
 _BOARD_MIN = 20
+
+# 覆盖完整性只要求 A 股五大板块。B 股单独归到 b_share，但上游个股资金榜和
+# 数据中心全市场都不保证覆盖 B 股，强制要求会把每天的完整分区误判成不完整。
+COVERAGE_BOARDS = frozenset({"sh_main", "star", "sz_main", "sz_gem", "bj"})
 
 
 def _board_counts(codes) -> dict[str, int]:
@@ -621,7 +806,7 @@ def missing_boards(frame: pl.DataFrame, *, expected: set[str] | None = None,
     if frame.is_empty() or "code" not in frame.columns:
         return []
     counts = _board_counts(frame.get_column("code").drop_nulls().to_list())
-    scope = expected if expected is not None else set(_BOARD_PREFIXES)
+    scope = (expected if expected is not None else set(_BOARD_PREFIXES)) & COVERAGE_BOARDS
     gaps = []
     for board in scope:
         have = counts.get(board, 0)
@@ -641,6 +826,7 @@ def board_coverage(data_dir: Path) -> tuple[set[str] | None, dict[str, int] | No
     if frame is None:
         return None, None
     counts = _board_counts(frame.get_column("code").drop_nulls().to_list())
+    counts = {board: count for board, count in counts.items() if board in COVERAGE_BOARDS}
     if not counts:
         return None, None
     return set(counts), counts
