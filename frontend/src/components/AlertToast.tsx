@@ -7,6 +7,7 @@ import { fmtPct, fmtPrice } from '@/lib/format'
 import {
   alertBarStateLabel,
   alertEvidenceClassLabel,
+  alertEvidenceClassTitle,
   monitorDisplayText,
   monitorTagLabel,
 } from '@/lib/monitorLabels'
@@ -163,6 +164,7 @@ export function AlertToastContainer() {
           const badgeCls = SOURCE_BADGE_CLASS[badgeKey] ?? SOURCE_BADGE_CLASS[ev.source] ?? 'bg-elevated text-muted'
           const badgeLabel = monitorTagLabel(badgeKey, customNames)
           const evidenceLabel = alertEvidenceClassLabel(ev.evidence_class, ev.source)
+          const evidenceTitle = alertEvidenceClassTitle(ev.evidence_class, ev.source)
           const barStateLabel = alertBarStateLabel(ev.bar_state)
           const pct = ev.change_pct ?? 0
           const isStrategy = ev.source === 'strategy'
@@ -213,7 +215,7 @@ export function AlertToastContainer() {
               {(evidenceLabel || barStateLabel) && (
                 <div className="mt-1 flex flex-wrap items-center gap-1 pl-0.5">
                   {evidenceLabel && (
-                    <span className={cn('rounded px-1 py-px text-[9px] font-medium', EVIDENCE_BADGE_CLASS[ev.evidence_class ?? ''] ?? 'bg-elevated text-muted')}>
+                    <span title={evidenceTitle || undefined} className={cn('rounded px-1 py-px text-[9px] font-medium', EVIDENCE_BADGE_CLASS[ev.evidence_class ?? ''] ?? 'bg-elevated text-muted')}>
                       {evidenceLabel}
                     </span>
                   )}

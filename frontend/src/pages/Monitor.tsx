@@ -12,7 +12,7 @@ import { QK } from '@/lib/queryKeys'
 import { fmtPrice, fmtPct, priceColorClass } from '@/lib/format'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { cn } from '@/lib/cn'
-import { abnormalWindowLabel, alertBarStateLabel, alertEvidenceClassLabel, hitDirectionLabel, hitFamilyLabel, monitorBadgeText, monitorDisplayText, monitorScopeLabel, monitorTagLabel } from '@/lib/monitorLabels'
+import { abnormalWindowLabel, alertBarStateLabel, alertEvidenceClassLabel, alertEvidenceClassTitle, hitDirectionLabel, hitFamilyLabel, monitorBadgeText, monitorDisplayText, monitorScopeLabel, monitorTagLabel } from '@/lib/monitorLabels'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { LEGACY_STRATEGY_NOTIFY_EVENTS, STRATEGY_NOTIFY_EVENT_OPTIONS, strategyEventMeta, strategyName } from '@/lib/strategyMonitorEvents'
 import { boardTag } from '@/components/stock-table/primitives'
@@ -67,12 +67,13 @@ const BAR_STATE_BADGE_STYLE: Record<string, string> = {
 /** 告警证据分级徽章: 老历史记录缺字段或 bar_state=n/a 时不渲染。 */
 function AlertEvidenceBadges({ ev }: { ev: AlertEvent }) {
   const evidenceLabel = alertEvidenceClassLabel(ev.evidence_class, ev.source)
+  const evidenceTitle = alertEvidenceClassTitle(ev.evidence_class, ev.source)
   const barLabel = alertBarStateLabel(ev.bar_state)
   if (!evidenceLabel && !barLabel) return null
   return (
     <>
       {evidenceLabel && (
-        <span className={cn('rounded border px-1.5 py-0.5 text-[9px] font-medium', EVIDENCE_BADGE_STYLE[ev.evidence_class ?? ''] ?? 'bg-elevated text-muted border-border')}>
+        <span title={evidenceTitle || undefined} className={cn('rounded border px-1.5 py-0.5 text-[9px] font-medium', EVIDENCE_BADGE_STYLE[ev.evidence_class ?? ''] ?? 'bg-elevated text-muted border-border')}>
           {evidenceLabel}
         </span>
       )}

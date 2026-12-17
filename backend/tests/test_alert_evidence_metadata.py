@@ -372,3 +372,91 @@ def test_quote_service_persisted_and_sse_payload_share_alert_metadata(tmp_path):
         }
 
     assert _by_rule(broadcast) == _by_rule(persisted)
+
+
+# ── 手工触发 trigger-ladder 与自动引擎 ladder 同源 ────────────
+
+
+class _LadderRepo:
+    def __init__(self, data_dir, today):
+        self.store = SimpleNamespace(data_dir=data_dir)
+        self._today = today
+
+    def enriched_latest_date(self):
+        return self._today
+
+    def get_enriched_latest(self):
+        return pl.DataFrame({
+            "symbol": ["600000.SH"], "close": [10.0], "change_pct": [0.05],
+        }), self._today
+
+    def get_instruments(self):
+        return pl.DataFrame({"symbol": ["600000.SH"], "name": ["浦发银行"]})
+
+
+class _LadderDepth:
+    def get_sealed_map(self, latest, is_down=False):
+        return {} if is_down else {"600000.SH": {"vol": 5000}}
+
+
+class _LadderEngine:
+    def __init__(self, rules):
+        self.rules = {r["id"]: r for r in rules}
+
+    def has_rule_type(self, rule_type):
+        return rule_type == "ladder"
+
+
+class _LadderQuote:
+    def __init__(self):
+        self.pushed: list[dict] = []
+        self.webhook_events: list[dict] = []
+
+    def push_alerts(self, alerts):
+        self.pushed.extend(alerts)
+
+    def _maybe_send_webhook(self, events, engine):
+        self.webhook_events.extend(events)
+
+
+def test_trigger_ladder_persists_and_broadcasts_metadata(tmp_path):
+    """手工触发 ladder 事件与自动引擎同源: 落盘 + SSE payload 都带二分元数据。"""
+    from app.api.monitor_rules import trigger_ladder
+
+    today = date_cls(2026, 9, 18)
+    rule = {
+        "id": "r_ladder", "name": "炸板", "type": "ladder", "scope": "all",
+        "symbols": ["600000.SH"], "metric": "sealed_vol", "threshold": 10000,
+        "direction": "up", "cooldown_seconds": 600, "severity": "warn", "enabled": True,
+    }
+    quote = _LadderQuote()
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        repo=_LadderRepo(tmp_path, today),
+        depth_service=_LadderDepth(),
+        monitor_engine=_LadderEngine([rule]),
+        quote_service=quote,
+    )))
+
+    result = trigger_ladder(request)
+
+    assert result["ok"] is True
+    assert result["triggered"] == 1
+
+    lines = (tmp_path / "user_data" / "alerts.jsonl").read_text(encoding="utf-8").splitlines()
+    persisted = [json.loads(line) for line in lines if line.strip()]
+    assert len(persisted) == 1
+    assert persisted[0]["source"] == "ladder"
+    assert persisted[0]["bar_state"] == "intraday_forming"
+    assert persisted[0]["evidence_class"] == "alert_only"
+
+    assert len(quote.pushed) == 1
+    assert quote.pushed[0]["rule_id"] == "r_ladder"
+    assert quote.pushed[0]["bar_state"] == "intraday_forming"
+    assert quote.pushed[0]["evidence_class"] == "alert_only"
+
+    # 手工触发与自动引擎 ladder 告警的两键完全一致。
+    meta = _alert_evidence_metadata("ladder")
+    for ev in (persisted[0], quote.pushed[0]):
+        assert (ev["bar_state"], ev["evidence_class"]) == (
+            meta["bar_state"], meta["evidence_class"],
+        )
