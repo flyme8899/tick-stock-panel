@@ -65,7 +65,8 @@ except ImportError:
 _MATRIX_CACHE_VERSION = 1
 # 6: total_shares 从「当前股本广播」改为按交易日的股本矩阵。
 # 7: price_limit_pct / ST 过滤按 st_history 区间, 不再把当前名称套到每一天。
-_DIRECT_MATRIX_LOADER_VERSION = 7
+# 8: 历史总股本严格按公告日 (缺 announce_date 的行不再回退 period_end), 旧缓存作废。
+_DIRECT_MATRIX_LOADER_VERSION = 8
 _MATRIX_AXIS_INDEX_VERSION = 1
 _ARROW_BATCH_SIZE = 131_072
 _SCORE_ASSET_CHUNK_SIZE = 256
@@ -73,6 +74,19 @@ _ROLLING_MATERIALIZED_WINDOW_BUDGET_BYTES = 32 * 1024 * 1024
 _MATRIX_DISK_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
+_warned_missing_announce_date = False
+
+
+def _warn_missing_announce_date_once() -> None:
+    """一次性告警: 缺 announce_date 时历史总股本整体回退当前维表股本。"""
+    global _warned_missing_announce_date
+    if _warned_missing_announce_date:
+        return
+    _warned_missing_announce_date = True
+    logger.warning(
+        "财务股本表缺少 announce_date 列：历史总股本回退为 instruments 当前值, "
+        "历史总市值/流通市值口径可能失真"
+    )
 
 
 class MatrixPrewarmCancelledError(RuntimeError):
@@ -2479,7 +2493,11 @@ def _share_history_fingerprint(parquet_root: Path) -> str:
 
 
 def _load_matrix_share_history(parquet_root: Path) -> pl.DataFrame | None:
-    """读取财务股本里按日总股本要用的列。未同步时返回 None, 不告警。"""
+    """读取财务股本里按日总股本要用的列。未同步时返回 None, 不告警。
+
+    严格按公告日生效 (CONTRIBUTING §3.4): 整列缺 ``announce_date`` 时历史不可用,
+    返回 None 走 instruments 当前股本回退, 并只告警一次。
+    """
     path = _share_history_path(parquet_root)
     if not path.exists():
         return None
@@ -2488,9 +2506,10 @@ def _load_matrix_share_history(parquet_root: Path) -> pl.DataFrame | None:
         if not {"symbol", "period_end", "total_shares"} <= schema_names:
             logger.warning("matrix share history missing total_shares columns: %s", path)
             return None
-        columns = ["symbol", "period_end", "total_shares"]
-        if "announce_date" in schema_names:
-            columns.append("announce_date")
+        if "announce_date" not in schema_names:
+            _warn_missing_announce_date_once()
+            return None
+        columns = ["symbol", "period_end", "total_shares", "announce_date"]
         return pl.read_parquet(path, columns=columns)
     except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
         logger.warning("matrix share history unreadable %s: %s", path, exc)
@@ -2510,30 +2529,31 @@ def _total_share_events(history: pl.DataFrame, symbols: Sequence[str]) -> pl.Dat
     """按可用日压缩成每个 (symbol, 可用日) 的最后一条总股本。
 
     可用日是 period_end 与 announce_date 中较晚的那个: 报告期还没结束,
-    或者公告还没发布, 这条股本都不能进当天的回测。公告日列整列缺失,
-    或单行公告日为空时, 只能退到报告期。
+    或者公告还没发布, 这条股本都不能进当天的回测。公告日为空的行直接丢弃,
+    绝不回退到 period_end (否则年报 12-31 会在次年公告前泄露, CONTRIBUTING §3.4)。
+    整列缺 announce_date 时历史不可用, 返回 None 由调用方回退 instruments 股本。
     """
     if history.is_empty() or not {"symbol", "period_end", "total_shares"} <= set(history.columns):
         return None
+    if "announce_date" not in history.columns:
+        _warn_missing_announce_date_once()
+        return None
     schema = history.schema
     period = _share_date_expr("period_end", schema)
-    if "announce_date" in history.columns:
-        available = pl.max_horizontal(
-            _share_date_expr("period_end", schema),
-            _share_date_expr("announce_date", schema),
-        )
-    else:
-        available = period
+    announce = _share_date_expr("announce_date", schema)
+    available = pl.max_horizontal(period, announce)
     events = (
         history.select(
             pl.col("symbol").cast(pl.Utf8),
             available.alias("_available"),
-            _share_date_expr("period_end", schema).alias("_period_end"),
+            period.alias("_period_end"),
             pl.col("total_shares").cast(pl.Float64, strict=False),
+            announce.alias("_announce_date"),
         )
         .filter(
             pl.col("symbol").is_in(list(symbols))
             & pl.col("symbol").is_not_null()
+            & pl.col("_announce_date").is_not_null()
             & pl.col("_available").is_not_null()
             & pl.col("total_shares").is_not_null()
             & (pl.col("total_shares") > 0)
@@ -4718,6 +4738,8 @@ def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
         return valid_rolling_sum(hits, close_valid, window)
     # --- 扩充批次 (2026-09-05): numpy 内核实现, 口径与 strategy/scoring.py 一致 ---
     if name == "log_float_mv":
+        # 口径备注: market.close 是前复权价, 与 raw_close 不是同一口径; 由此推算的
+        # 历史流通市值会随未来分红送转复权变化。口径切换须单独立项并出新旧差异报告。
         turnover = market.field("turnover_rate")
         valid = close_valid & np.isfinite(turnover) & (turnover > 0) & (market.volume > 0)
         out = np.full(market.shape, np.nan, dtype=np.float32)
