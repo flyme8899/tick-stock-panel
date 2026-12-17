@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import time
 import uuid
@@ -2137,6 +2138,73 @@ def compute_enriched_single(daily_for_symbol: pl.DataFrame) -> pl.DataFrame:
 # 盘中增量计算: 只算今天 5500 行 (不复算历史)
 # ================================================================
 
+# ── 盘中量比: A 股 U 型日内成交量累计占比校准 ──────────────────────────────
+# 校准来源 (只读抽样生产 data/kline_minute): 2026-12-04 (5578 只) +
+# 2026-12-08 (5579 只), 共 11,157 个 symbol-day。分钟 bar 结束标注 (09:30 竞价 bar
+# + 09:31..11:30 / 13:01..15:00): elapsed_minutes=e 时已完成 bar 行号=e+1,
+# 取各 symbol-day 累计成交量 / 全天成交量 的中位数为锚点, 分段线性插值。
+# elapsed >= 240 严格 1.0 (= 全天量); 折算后的 vol_ratio_5d 与盘后日线回测
+# 一致到约 1e-12 相对误差 (日线 rolling_mean(5) 与本路径 sum/5 浮点累加顺序差异,
+# 不是逐位相等):
+#   - 旧线性 240/e 在 09:35(e=5) 高估 ~3.26 倍、09:45(e=15) ~2.30 倍、
+#     10:00(e=30) ~1.86 倍、10:30(e=60) ~1.44 倍、11:30/13:00(e=120) ~1.22 倍。
+_INTRADAY_CUM_VOL_ANCHORS: tuple[tuple[float, float], ...] = (
+    (0.0, 0.002664),
+    (1.0, 0.025974),
+    (5.0, 0.067946),
+    (10.0, 0.108709),
+    (15.0, 0.143552),
+    (30.0, 0.232223),
+    (60.0, 0.359844),
+    (120.0, 0.607829),
+    (180.0, 0.806853),
+    (210.0, 0.882522),
+    (240.0, 1.0),
+)
+# 开盘前 5 分钟 (含 0): 累计量太小且单笔撮合/集合竞价噪音大 → vol_ratio_5d
+# 置 null 且不触发 signal_volume_surge, 避免 09:30→09:31 断崖与早盘假放量告警。
+_INTRADAY_VOL_RATIO_MIN_ELAPSED_MINUTES = 5.0
+
+
+def expected_cum_vol_fraction(elapsed_minutes: float) -> float:
+    """A 股日内累计成交量占全天比例 (锚点分段线性插值, 240 分钟 = 1.0)。"""
+    if elapsed_minutes >= 240.0:
+        return 1.0
+    if elapsed_minutes <= 0.0:
+        return _INTRADAY_CUM_VOL_ANCHORS[0][1]
+    for i in range(len(_INTRADAY_CUM_VOL_ANCHORS) - 1):
+        x0, y0 = _INTRADAY_CUM_VOL_ANCHORS[i]
+        x1, y1 = _INTRADAY_CUM_VOL_ANCHORS[i + 1]
+        if elapsed_minutes <= x1:
+            if x1 <= x0:
+                return y1
+            return y0 + (y1 - y0) * (elapsed_minutes - x0) / (x1 - x0)
+    return 1.0
+
+
+def vol_ratio_time_factor(elapsed_minutes: float | None) -> float | None:
+    """盘中量比折算因子: 部分量 → 全天量级。
+
+    None (盘后/时间不可用) 或 >=240 → 1.0 (volume 已是全天量; 折算结果与日线回测
+    一致到约 1e-12 相对误差, rolling_mean 与 sum/5 浮点累加顺序差异, 非逐位相等);
+    NaN/±inf 等非有限值 → None (时间不可信, 不静默按 1.0 处理, 量比置空);
+    <5 (含 0, 开盘极早期) → None (调用方置空 vol_ratio_5d, 不折算/不触发放量);
+    其余 → 1.0 / expected_cum_vol_fraction(elapsed_minutes)。
+    """
+    if elapsed_minutes is None:
+        return 1.0
+    if not math.isfinite(elapsed_minutes):
+        return None
+    if elapsed_minutes >= 240.0:
+        return 1.0
+    if elapsed_minutes < _INTRADAY_VOL_RATIO_MIN_ELAPSED_MINUTES:
+        return None
+    frac = expected_cum_vol_fraction(elapsed_minutes)
+    if frac <= 0.0:
+        return None
+    return 1.0 / frac
+
+
 def compute_enriched_today(
     live_agg: pl.DataFrame,
     prev_enriched: pl.DataFrame,
@@ -2153,11 +2221,16 @@ def compute_enriched_today(
 
     参数:
         live_agg:       repo.get_live_agg() — 包含所有递推状态 + 窗口聚合
-        prev_enriched:  repo.get_enriched_latest() — 昨天的完整 enriched (用于信号交叉判断)
+        prev_enriched:  repo.get_prev_enriched(today) — 严格 T-1 完整 enriched (信号交叉基准)
         today_ohlcv:    今天的 OHLCV (symbol, date, open, high, low, close, volume, amount)
         instruments:    维表 (涨跌停/换手率需要)
         elapsed_minutes: 当日已交易分钟数(用于标准量比的时间折算)。
-            None 或 0 表示不折算(盘后或时间不可用, 此时 volume 已是全天量)。
+            None 表示不折算(盘后或时间不可用, 此时 volume 已是全天量);
+            NaN/±inf 非有限值 → 时间不可信, vol_ratio_5d 置空 (不按 1.0 折算);
+            >=240 折算因子严格 1.0 (与日线回测一致到约 1e-12 相对误差:
+            rolling_mean 与 sum/5 浮点累加顺序差异, 非逐位相等);
+            0~<5 为开盘极早期保护 (vol_ratio_5d 置空, 不触发 signal_volume_surge);
+            其余按 A 股 U 型日内累计成交量曲线 expected_cum_vol_fraction 折算。
 
     返回:
         今天的 enriched DataFrame (~5500 行, 64 列)
@@ -2300,18 +2373,20 @@ def compute_enriched_today(
     # vol_ma5/vol_ma10 保留原语义(含当天的均量), 其他地方在用
     vol_ma5 = (pl.col("_vol_ma5_partial_sum") + pl.col("volume")) / 5
     vol_ma10 = (pl.col("_vol_ma10_partial_sum") + pl.col("volume")) / 10
-    # 标准量比(同花顺/东财): 今日累计成交量 / (前5日均量 × 已交易分钟数/240)
+    # 标准量比: 今日累计成交量折算到全天量级 / 前5日均量 (与日线 vol_ratio_5d 同口径)
     # _vol_ma5_prev_sum 是前5个交易日成交量之和(tail(5)), 不含当天
-    # 盘中 volume 是部分量, 按 elapsed_minutes 折算到全天量级
+    # 盘中 volume 是部分量, 按 U 型累计量曲线折算到全天量级 (elapsed>=240 → 1.0)
     vol_ma5_prev = pl.col("_vol_ma5_prev_sum") / 5  # 前5日均量(不含当天)
-    if elapsed_minutes and elapsed_minutes > 0:
-        time_factor = 240.0 / elapsed_minutes  # 盘中折算: 部分量 → 全天量级
-    else:
-        time_factor = 1.0  # 盘后/无效时间: 不折算(此时 volume 已是全天量)
+    time_factor = vol_ratio_time_factor(elapsed_minutes)
+    vol_ratio_expr = (
+        pl.lit(None, dtype=pl.Float64)
+        if time_factor is None
+        else (pl.col("volume") * time_factor) / vol_ma5_prev
+    )
     df = df.with_columns([
         vol_ma5.alias("vol_ma5"),
         vol_ma10.alias("vol_ma10"),
-        ((pl.col("volume") * time_factor) / vol_ma5_prev).alias("vol_ratio_5d"),
+        vol_ratio_expr.alias("vol_ratio_5d"),
     ])
 
     # ---- 极值 60 日 (收盘价口径, 与全量 close.rolling_max/min(60) 一致) ----

@@ -6,18 +6,22 @@
 - 引擎加载校验: 只能声明 filter_minute_history、timeframes 必须且只能是 ["1m"]
 - 引擎 1m 运行: enriched 联表基础过滤 (剔除ST / 股价区间)、entry hits、
   日线 context 拒绝
-- ScreenerService 1m context: 当日分区优先、缺失回退最近分区、空库报错、
-  非股票资产拒绝
+- ScreenerService 1m context: 当日分区优先、缺失当日分区显式报错(不回退其它日)、
+  空库报错、非股票资产拒绝、日线窗口严格 T-1
 """
 from __future__ import annotations
 
 import datetime as _dt
 import importlib.util
+import logging
 from datetime import date, datetime
 from pathlib import Path
 
 import polars as pl
+import pytest
 
+import app.services.screener as screener_module
+from app.market_time import CN_TZ
 from app.services.screener import ScreenerService
 from app.strategy.engine import StrategyDataContext, StrategyEngine
 
@@ -443,6 +447,9 @@ class _FakeMinuteRepo:
     def latest_minute_date_global(self):
         return max(self.partitions) if self.partitions else None
 
+    def list_minute_dates(self, start, end, asset_type="stock"):
+        return sorted(d for d in self.partitions if start <= d <= end)
+
 
 def _svc(partitions: dict[date, pl.DataFrame], asset_type: str = "stock") -> ScreenerService:
     return ScreenerService(_FakeMinuteRepo(partitions), asset_type=asset_type)  # type: ignore[arg-type]
@@ -462,17 +469,74 @@ def test_minute_context_prefers_as_of_partition():
     assert ctx.timeframe == "1m"
 
 
-def test_minute_context_falls_back_to_latest_partition():
+def test_minute_context_missing_as_of_partition_rejects_without_fallback(caplog):
     d1, d2 = date(2026, 8, 24), date(2026, 8, 25)
     svc = _svc({
         d1: _bars("600001.SH", [(10.0, 10.2, 10.3)] * 3),
         d2: _bars("600001.SH", [(10.0, 10.2, 10.3)] * 4),
     })
+    with (
+        caplog.at_level(logging.WARNING, logger="app.services.screener"),
+        pytest.raises(ValueError) as ei,
+    ):
+        svc.build_strategy_context(
+            None, date(2026, 8, 20), [], timeframe="1m",
+            current=pl.DataFrame({"symbol": ["600001.SH"]}),
+        )
+    msg = str(ei.value)
+    assert "2026-08-20" in msg and "2026-08-25" in msg and "分钟" in msg
+    assert "不回退" in msg
+    assert any("2026-08-20" in r.getMessage() for r in caplog.records)
+
+
+def test_minute_context_existing_as_of_partition_with_no_symbol_match_returns_empty(caplog):
+    """as_of 分区存在但标的池无命中 (即使更新分区存在) → 告警并返回空, 不误报缺分区。"""
+    d1, d2 = date(2026, 8, 24), date(2026, 8, 25)
+    svc = _svc({
+        d1: _bars("600001.SH", [(10.0, 10.2, 10.3)] * 3),
+        d2: _bars("600001.SH", [(10.0, 10.2, 10.3)] * 4),
+    })
+    with caplog.at_level(logging.WARNING, logger="app.services.screener"):
+        ctx = svc.build_strategy_context(
+            None, d1, [], timeframe="1m",
+            current=pl.DataFrame({"symbol": ["999999.SZ"]}),
+        )
+    assert ctx.history.is_empty()
+    assert any("无命中" in r.getMessage() for r in caplog.records)
+
+
+def test_minute_context_live_day_filters_forming_bar(monkeypatch):
+    """as_of=今天时只给已完成 bar (datetime <= now); 形成中的 09:31 bar 不泄漏。"""
+    live_day = date(2026, 8, 25)
+    svc = _svc({live_day: _bars("600001.SH", [(10.0, 10.2, 10.3)] * 3)})
+    monkeypatch.setattr(screener_module, "cn_today", lambda: live_day)
+    monkeypatch.setattr(
+        screener_module, "cn_now",
+        lambda: datetime(2026, 8, 25, 9, 30, 59, tzinfo=CN_TZ),
+    )
     ctx = svc.build_strategy_context(
-        None, date(2026, 8, 20), [], timeframe="1m",
+        None, live_day, [], timeframe="1m",
         current=pl.DataFrame({"symbol": ["600001.SH"]}),
     )
-    assert ctx.history.height == 4  # 回退到最近分区 d2
+    assert ctx.history["datetime"].dt.strftime("%H:%M").to_list() == ["09:30"]
+
+
+def test_minute_context_missing_datetime_column_raises_readable_value_error(monkeypatch):
+    """分钟分区缺 datetime 列 → 可读 ValueError, 不泄漏 KeyError→500。"""
+    live_day = date(2026, 8, 25)
+    bad = _bars("600001.SH", [(10.0, 10.2, 10.3)] * 3).drop("datetime")
+    svc = _svc({live_day: bad})
+    monkeypatch.setattr(screener_module, "cn_today", lambda: live_day)
+    monkeypatch.setattr(
+        screener_module, "cn_now",
+        lambda: datetime(2026, 8, 25, 9, 30, 59, tzinfo=CN_TZ),
+    )
+    with pytest.raises(ValueError) as excinfo:
+        svc.build_strategy_context(
+            None, live_day, [], timeframe="1m",
+            current=pl.DataFrame({"symbol": ["600001.SH"]}),
+        )
+    assert "datetime" in str(excinfo.value)
 
 
 def test_minute_context_empty_store_raises_with_guidance():
@@ -515,6 +579,43 @@ def test_minute_context_loads_daily_history_for_declared_strategies():
     )
     assert ctx.daily_history is not None
     assert ctx.daily_history.height == 6  # 引擎声明 5 → 装配日线窗口
+
+
+def test_minute_context_daily_history_strictly_before_as_of():
+    """分钟策略日线窗口与 minute_replay 对齐: 只含 T-1 及更早, 不含 as_of 当日。"""
+    class _FakeEngine:
+        def minute_daily_history_bars(self, strategy_ids):
+            return 5
+
+    as_of = date(2026, 8, 24)  # 周一; 前一交易日为 8/21 周五
+    days = [date(2026, 8, 19), date(2026, 8, 20), date(2026, 8, 21), as_of]
+    daily_all = pl.DataFrame({
+        "symbol": ["600001.SH"] * len(days),
+        "date": days,
+        "close": [10.0 + i for i in range(len(days))],
+    })
+    seen_targets: list[date] = []
+
+    class _DailyRepo(_FakeMinuteRepo):
+        def get_enriched_history(self, target_date, lookback_days):
+            seen_targets.append(target_date)
+            return daily_all.filter(pl.col("date") <= target_date).tail(
+                lookback_days + 1
+            )
+
+        def get_instruments_asset(self, asset_type):
+            return None
+
+    repo = _DailyRepo({as_of: _bars("600001.SH", [(10.0, 10.2, 10.3)] * 3)})
+    svc = ScreenerService(repo, asset_type="stock")  # type: ignore[arg-type]
+    ctx = svc.build_strategy_context(
+        _FakeEngine(), as_of, ["m_x"], timeframe="1m",
+        current=pl.DataFrame({"symbol": ["600001.SH"], "name": ["x"]}),
+    )
+    assert ctx.daily_history is not None
+    assert ctx.daily_history["date"].max() == date(2026, 8, 21)
+    assert as_of not in ctx.daily_history["date"].to_list()
+    assert seen_targets == [as_of - _dt.timedelta(days=1)]
 
 
 def test_minute_context_without_engine_skips_daily_history():

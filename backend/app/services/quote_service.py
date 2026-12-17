@@ -1843,6 +1843,9 @@ class QuoteService:
 
         quote_extra: API 直接提供的补充字段 (prev_close, change_pct 等),
                      不写 daily, 直接传给 compute_enriched_today 避免重复计算。
+
+        增量路径要求 live_agg 的递推基准日与 prev_enriched 同为 T-1; 若基准日
+        不一致 (如 T-1 分区缺失使 prev 退到 T-2) 记 WARNING 并回退全量计算。
         """
         try:
             today = cn_today()
@@ -1850,17 +1853,36 @@ class QuoteService:
 
             # ---- 尝试增量路径 ----
             live_agg = self._repo.get_live_agg() if asset_type == "stock" else pl.DataFrame()
-            prev_enriched, prev_date = (
-                self._repo.get_enriched_latest()
-                if asset_type == "stock"
-                else self._repo.get_enriched_latest_asset(asset_type)
+            # 严格取 T-1 完整 enriched: _enriched_cache 每轮 flush 后已是今天, 不能当"昨天"。
+            # 仅 stock 增量路径需要 (且 live_agg 为空时直接走全量回退), 不在预热/回退时
+            # 让 ETF/指数或空 live_agg 轮询触发 150 日重算。
+            prev_enriched: pl.DataFrame = pl.DataFrame()
+            prev_date = None
+            if asset_type == "stock" and not live_agg.is_empty():
+                prev_enriched, prev_date = self._repo.get_prev_enriched(today, "stock")
+
+            # 增量递推要求 live_agg 的递推基准日与 prev_enriched 同为 T-1:
+            # 若 T-1 分区缺失使 prev 退到 T-2, 两者基准错位会把今日和前天比, 必须
+            # 显式告警并回退全量, 绝不静默走增量。
+            live_agg_date = getattr(self._repo, "_live_agg_cache_date", None)
+            baseline_mismatch = (
+                asset_type == "stock"
+                and not live_agg.is_empty()
+                and prev_date is not None
+                and prev_date != live_agg_date
             )
+            if baseline_mismatch:
+                logger.warning(
+                    "prev enriched 基准日与 live_agg 不一致 (prev_date=%s, live_agg_date=%s): 回退全量计算",
+                    prev_date, live_agg_date,
+                )
 
             use_incremental = (
                 asset_type == "stock"
                 and not live_agg.is_empty()
                 and not prev_enriched.is_empty()
                 and prev_date is not None
+                and not baseline_mismatch
             )
 
             if use_incremental:

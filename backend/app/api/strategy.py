@@ -405,7 +405,10 @@ def run_strategy(req: RunRequest, request: Request):
             overrides=overrides or None,
         )
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        # 策略不存在仍为 404 (与 screener 同口径); 缺当日分钟分区/参数非法等
+        # 数据与参数类 ValueError → 400, 不得一律 404 或漏成 500。
+        status_code = 404 if "unknown strategy" in str(e) else 400
+        raise HTTPException(status_code=status_code, detail=str(e)) from e
 
     return _safe(asdict(result))
 
@@ -437,21 +440,32 @@ def run_all(req: RunAllRequest, request: Request):
         sid: dict((all_overrides.get(sid) or {}).get("params") or {})
         for sid in strategy_ids
     }
-    context = svc.build_strategy_context(
-        engine,
-        as_of,
-        strategy_ids,
-        timeframe=req.timeframe,
-        params_map=params_map,
-        overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
-    )
+    try:
+        context = svc.build_strategy_context(
+            engine,
+            as_of,
+            strategy_ids,
+            timeframe=req.timeframe,
+            params_map=params_map,
+            overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
+        )
+    except ValueError as e:
+        # 批量为分钟策略装配上下文时, 缺当日分钟分区等 ValueError 应返回 400,
+        # 不再因未捕获而变成 500。
+        status_code = 404 if "unknown strategy" in str(e) else 400
+        raise HTTPException(status_code=status_code, detail=str(e)) from e
     results: dict[str, dict] = {}
-    for sid, result in engine.run_all(
-        context,
-        params_map=params_map,
-        overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
-        strategy_ids=strategy_ids,
-    ).items():
+    try:
+        run_results = engine.run_all(
+            context,
+            params_map=params_map,
+            overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
+            strategy_ids=strategy_ids,
+        )
+    except ValueError as e:
+        status_code = 404 if "unknown strategy" in str(e) else 400
+        raise HTTPException(status_code=status_code, detail=str(e)) from e
+    for sid, result in run_results.items():
         results[sid] = {"total": result.total, "as_of": str(as_of)}
 
     return {"as_of": str(as_of), "results": results}

@@ -24,7 +24,7 @@ META = {
     "tags": ["分钟", "形态", "短线"],
     "asset_types": ["stock"],
     "timeframes": ["1m"],
-    # 日线 enriched 窗口 (交易日语义, 含 as_of): 覆盖 limit_up_days 参数上限
+    # 日线 enriched 窗口 (交易日语义, 截至 T-1, 不含 as_of 当日): 覆盖 limit_up_days 参数上限
     "daily_history_bars": 60,
     "params": [
         {

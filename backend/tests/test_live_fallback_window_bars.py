@@ -60,6 +60,9 @@ class _StubRepo:
     def get_enriched_latest_asset(self, asset_type: str):
         return pl.DataFrame(), None
 
+    def get_prev_enriched(self, before_date, asset_type: str = "stock"):
+        return pl.DataFrame(), None
+
     def flush_live_enriched_asset(self, asset_type: str, df: pl.DataFrame) -> None:
         self.flushed[asset_type] = df
 

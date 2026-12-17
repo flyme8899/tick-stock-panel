@@ -1,9 +1,10 @@
 """当日已交易分钟数 — 量比时间折算的分母来源。
 
-compute_enriched_today 用 `time_factor = 240 / elapsed_minutes` 把盘中的部分
-成交量折算到全天量级。周末/非交易日没有"当日已交易分钟", 必须按全天 240 算,
-否则手动刷新一次行情就会把全市场量比放大 240/已过分钟数 倍, 「放量」
-(vol_ratio_5d >= 2) 整片误触发。
+compute_enriched_today 用 elapsed_minutes 查 A 股 U 型日内累计成交量曲线
+(expected_cum_vol_fraction) 把盘中的部分成交量折算到全天量级 (>=240 → 因子 1.0;
+<5 开盘极早期 → vol_ratio 置空防断崖/假放量)。周末/非交易日没有"当日已交易分钟",
+必须按全天 240 算, 否则手动刷新一次行情会把量比放大, 「放量」(vol_ratio_5d >= 2)
+整片误触发。
 """
 from __future__ import annotations
 
