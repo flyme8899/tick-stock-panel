@@ -12,7 +12,7 @@ import { api, type MarketSnapshotRow, type OverviewDimensionRankItem, type Overv
 import { fmtBigNum, fmtPct } from '@/lib/format'
 import { dimensionKindForSourceField, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { cn } from '@/lib/cn'
-import { monitorDisplayText, monitorTagLabel } from '@/lib/monitorLabels'
+import { alertBarStateLabel, alertEvidenceClassLabel, alertEvidenceClassTitle, monitorDisplayText, monitorTagLabel } from '@/lib/monitorLabels'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { strategyEventMeta, strategyName } from '@/lib/strategyMonitorEvents'
 import { boardTag } from '@/components/stock-table/primitives'
@@ -378,6 +378,17 @@ const _SEVERITY_BAR: Record<string, string> = {
   info: 'bg-accent/40', warn: 'bg-warning', critical: 'bg-danger',
 }
 
+// 告警/可回测信号二分徽章: 与监控页/Toast 同口径的中文徽章。
+const _EVIDENCE_BADGE: Record<string, string> = {
+  alert_only: 'bg-sky-500/10 text-sky-600 dark:text-sky-300',
+  backtestable_signal: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300',
+}
+const _BAR_STATE_BADGE: Record<string, string> = {
+  intraday_forming: 'bg-amber-500/10 text-amber-600 dark:text-amber-300',
+  bar_closed: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300',
+  eod_confirmed: 'bg-accent/10 text-accent',
+}
+
 export function MonitorWidget({ onStockClick, activeSymbol }: {
   onStockClick: (event: AlertEvent, navList?: NavItem[]) => void
   activeSymbol?: string
@@ -409,6 +420,9 @@ export function MonitorWidget({ onStockClick, activeSymbol }: {
           const isSector = ev.source === 'sector'
           const sname = isStrategy ? strategyName(ev.message ?? '') : ''
           const eventMeta = strategyEventMeta(ev.type)
+          const evidenceLabel = alertEvidenceClassLabel(ev.evidence_class, ev.source)
+          const evidenceTitle = alertEvidenceClassTitle(ev.evidence_class, ev.source)
+          const barStateLabel = alertBarStateLabel(ev.bar_state)
           return (
             <motion.div
               key={`${ev.ts}-${i}`}
@@ -446,6 +460,21 @@ export function MonitorWidget({ onStockClick, activeSymbol }: {
                   </span>
                 )}
               </div>
+              {/* 二分元数据徽章: 老事件缺字段 / bar_state=n/a 时不渲染 */}
+              {(evidenceLabel || barStateLabel) && (
+                <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                  {evidenceLabel && (
+                    <span title={evidenceTitle || undefined} className={cn('rounded px-1 py-px text-[8px] font-medium', _EVIDENCE_BADGE[ev.evidence_class ?? ''] ?? 'bg-elevated text-muted')}>
+                      {evidenceLabel}
+                    </span>
+                  )}
+                  {barStateLabel && (
+                    <span className={cn('rounded px-1 py-px text-[8px] font-medium', _BAR_STATE_BADGE[ev.bar_state ?? ''] ?? 'bg-elevated text-muted')}>
+                      {barStateLabel}
+                    </span>
+                  )}
+                </div>
+              )}
               {/* 第二行: 策略类型走新格式, 其他走旧格式 */}
               {isStrategy ? (
                 <>

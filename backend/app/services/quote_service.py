@@ -1393,6 +1393,7 @@ class QuoteService:
                                 "abnormal_window", "abnormal_value", "abnormal_threshold",
                                 "abnormal_closeness", "volume_delta", "volume_delta_span",
                                 "volume_delta_amount",
+                                "bar_state", "evidence_class",
                             ):
                                 if key in ev:
                                     alert[key] = ev[key]

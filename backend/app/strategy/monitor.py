@@ -87,6 +87,24 @@ def _signal_cn_name(name: str) -> str:
     return _SIGNAL_CN.get(name, name)
 
 
+def _alert_evidence_metadata(source: str) -> dict[str, str]:
+    """监控事件的二分元数据: bar_state (bar 状态) + evidence_class (证据分级)。
+
+    - bar_state: `date` 规则是无行情的纯日历提醒 → "n/a"; 其余规则只在连续
+      竞价时段 (09:30-11:30 / 13:00-15:00) 评估, 事件都基于当日未收盘快照 →
+      "intraday_forming"。
+    - evidence_class: 仅 `strategy` 事件对应仓内现存回测验证路径 →
+      "backtestable_signal" (不代表正期望, 与既有 validation_status /
+      validation_note 并存); 其余 (price/market/signal/ladder/volume_delta/
+      sector/abnormal/date) → "alert_only"。
+    """
+    src = str(source or "")
+    return {
+        "bar_state": "n/a" if src == "date" else "intraday_forming",
+        "evidence_class": "backtestable_signal" if src == "strategy" else "alert_only",
+    }
+
+
 def format_alert_quote(price, change_pct) -> str:
     """告警正文尾部: '现价 1650.0 · +10.0%'。price/pct 均可缺; pct 为小数制。"""
     parts = []
@@ -1039,6 +1057,7 @@ class MonitorRuleEngine:
                 "severity": rule.get("severity", "info"),
                 "conditions": [],
                 "logic": "and",
+                **_alert_evidence_metadata("date"),
             }
             events.append(ev)
             # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
@@ -1159,6 +1178,7 @@ class MonitorRuleEngine:
                 "up_count": snapshot.get("up_count"),
                 "down_count": snapshot.get("down_count"),
                 "leader": snapshot.get("leader"),
+                **_alert_evidence_metadata("sector"),
             }
             events.append(event)
             # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
@@ -1336,6 +1356,7 @@ class MonitorRuleEngine:
                 "abnormal_value": round(best[2], 4),
                 "abnormal_threshold": best[3],
                 "abnormal_closeness": round(best[1], 4),
+                **_alert_evidence_metadata("abnormal"),
             }
             events.append(event)
             # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
@@ -1453,6 +1474,7 @@ class MonitorRuleEngine:
                 # 「命中了什么条件」。strategy 类型靠策略选股池 diff, 不写条件。
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
+                **_alert_evidence_metadata(source),
             }
             events.append(ev)
             # 冷却写入放在过滤与事件构造完成之后: 未 emit/构造异常不得记冷却。
@@ -1895,6 +1917,7 @@ class MonitorRuleEngine:
                 "logic": "and",
                 "volume_delta": delta,
                 "volume_delta_span": round(span_s, 1),
+                **_alert_evidence_metadata("volume_delta"),
             }
             if metric == "amount":
                 ev["volume_delta_amount"] = delta
@@ -2010,6 +2033,7 @@ class MonitorRuleEngine:
                 "logic": "and",
                 "sealed_value": sealed_value,   # 预警封单量/额 (飞书+记录展示)
                 "sealed_metric": metric,
+                **_alert_evidence_metadata("ladder"),
             })
             # 冷却写入放在消息/事件构造完成之后: 格式化异常不得留孤儿键。
             self._last_fire[key] = now

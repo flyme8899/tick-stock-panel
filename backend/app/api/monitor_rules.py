@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from app.market_time import cn_today
 from app.strategy import monitor_rules
 from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_signals
+from app.strategy.monitor import _alert_evidence_metadata
 
 router = APIRouter(prefix="/api/monitor-rules", tags=["monitor-rules"])
 
@@ -800,6 +801,7 @@ def trigger_ladder(request: Request):
             "logic": "and",
             "sealed_value": cur_val,
             "sealed_metric": metric,
+            **_alert_evidence_metadata("ladder"),
         })
 
     if not rule_events:
@@ -819,6 +821,7 @@ def trigger_ladder(request: Request):
             "message": ev["message"], "price": ev["price"], "change_pct": ev["change_pct"],
             "signals": ev["signals"], "severity": ev["severity"],
             "conditions": ev["conditions"], "logic": ev["logic"],
+            "bar_state": ev["bar_state"], "evidence_class": ev["evidence_class"],
         } for ev in rule_events]
         try:
             quote_svc.push_alerts(sse_alerts)

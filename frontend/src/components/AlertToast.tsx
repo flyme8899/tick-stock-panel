@@ -4,7 +4,13 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { Bell, TrendingUp, TrendingDown, X } from 'lucide-react'
 import type { AlertEvent } from '@/lib/api'
 import { fmtPct, fmtPrice } from '@/lib/format'
-import { monitorDisplayText, monitorTagLabel } from '@/lib/monitorLabels'
+import {
+  alertBarStateLabel,
+  alertEvidenceClassLabel,
+  alertEvidenceClassTitle,
+  monitorDisplayText,
+  monitorTagLabel,
+} from '@/lib/monitorLabels'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { cn } from '@/lib/cn'
 import { playNotificationSound } from '@/lib/notificationSound'
@@ -107,6 +113,17 @@ const SOURCE_BADGE_CLASS: Record<string, string> = {
   paper_fill: 'bg-sky-400/15 text-sky-500 dark:text-sky-300',
 }
 
+// 告警/可回测信号二分徽章: 清楚区隔「盘中告警」与「可回测信号」。
+const EVIDENCE_BADGE_CLASS: Record<string, string> = {
+  alert_only: 'bg-sky-500/15 text-sky-600 dark:text-sky-300',
+  backtestable_signal: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
+}
+const BAR_STATE_BADGE_CLASS: Record<string, string> = {
+  intraday_forming: 'bg-amber-500/10 text-amber-600 dark:text-amber-300',
+  bar_closed: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-300',
+  eod_confirmed: 'bg-accent/15 text-accent',
+}
+
 // ===== 容器 — 挂在 Layout =====
 export function AlertToastContainer() {
   const [items, setItems] = useState<Item[]>([])
@@ -146,6 +163,9 @@ export function AlertToastContainer() {
           const badgeKey = (ev.source === 'strategy' && ev.type) ? ev.type : ev.source
           const badgeCls = SOURCE_BADGE_CLASS[badgeKey] ?? SOURCE_BADGE_CLASS[ev.source] ?? 'bg-elevated text-muted'
           const badgeLabel = monitorTagLabel(badgeKey, customNames)
+          const evidenceLabel = alertEvidenceClassLabel(ev.evidence_class, ev.source)
+          const evidenceTitle = alertEvidenceClassTitle(ev.evidence_class, ev.source)
+          const barStateLabel = alertBarStateLabel(ev.bar_state)
           const pct = ev.change_pct ?? 0
           const isStrategy = ev.source === 'strategy'
           const sname = isStrategy ? strategyName(ev.message ?? '') : ''
@@ -190,6 +210,22 @@ export function AlertToastContainer() {
                   <X className="h-3 w-3" />
                 </button>
               </div>
+
+              {/* 二分元数据徽章: 老历史记录无这两字段 / bar_state=n/a 时不渲染 */}
+              {(evidenceLabel || barStateLabel) && (
+                <div className="mt-1 flex flex-wrap items-center gap-1 pl-0.5">
+                  {evidenceLabel && (
+                    <span title={evidenceTitle || undefined} className={cn('rounded px-1 py-px text-[9px] font-medium', EVIDENCE_BADGE_CLASS[ev.evidence_class ?? ''] ?? 'bg-elevated text-muted')}>
+                      {evidenceLabel}
+                    </span>
+                  )}
+                  {barStateLabel && (
+                    <span className={cn('rounded px-1 py-px text-[9px] font-medium', BAR_STATE_BADGE_CLASS[ev.bar_state ?? ''] ?? 'bg-elevated text-muted')}>
+                      {barStateLabel}
+                    </span>
+                  )}
+                </div>
+              )}
 
               {/* 底行: 策略类型走新格式, 其他走旧格式 */}
               {isStrategy ? (

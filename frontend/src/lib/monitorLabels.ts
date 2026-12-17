@@ -132,3 +132,58 @@ export function monitorScopeLabel(scope: string | null | undefined): string {
   if (!raw) return '其他'
   return MONITOR_SCOPE_LABELS[raw] ?? '其他'
 }
+
+/**
+ * 告警/可回测信号二分元数据 → 中文徽章。
+ * 老历史记录没有这两个字段: 空值返回 '' (不渲染徽章), 未知键安全回退「其他」。
+ */
+export const ALERT_EVIDENCE_CLASS_LABELS: Record<string, string> = {
+  alert_only: '盘中告警',
+  backtestable_signal: '可回测信号',
+}
+
+export const ALERT_BAR_STATE_LABELS: Record<string, string> = {
+  intraday_forming: '盘中形成中',
+  bar_closed: 'K线已闭合',
+  eod_confirmed: '收盘确认',
+  'n/a': '',
+}
+
+/** 「可回测信号」徽章的 title 提示: 避免与 reverse 策略的「风险提示」误读。 */
+export const BACKTESTABLE_SIGNAL_TITLE =
+  '具备仓内回测路径，不代表已验证正期望；请结合策略验证标注判断'
+
+function _alertLabelKey(value: unknown): string {
+  // 损坏 JSON 可能把字段写成数字/对象: 只接受字符串, 其余按缺失处理 (不抛 TypeError)。
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function _alertLabel(table: Record<string, string>, raw: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(table, raw) ? table[raw] : undefined
+}
+
+export function alertEvidenceClassLabel(
+  evidenceClass: unknown,
+  source?: unknown,
+): string {
+  const raw = _alertLabelKey(evidenceClass)
+  if (!raw) return ''
+  if (raw === 'alert_only' && source === 'date') return '规则提醒'
+  return _alertLabel(ALERT_EVIDENCE_CLASS_LABELS, raw) ?? '其他'
+}
+
+/** 仅「可回测信号」附带 title 提示; 其余分级/老记录无提示。 */
+export function alertEvidenceClassTitle(
+  evidenceClass: unknown,
+  source?: unknown,
+): string {
+  return alertEvidenceClassLabel(evidenceClass, source) === ALERT_EVIDENCE_CLASS_LABELS.backtestable_signal
+    ? BACKTESTABLE_SIGNAL_TITLE
+    : ''
+}
+
+export function alertBarStateLabel(barState: unknown): string {
+  const raw = _alertLabelKey(barState)
+  if (!raw) return ''
+  return _alertLabel(ALERT_BAR_STATE_LABELS, raw) ?? '其他'
+}

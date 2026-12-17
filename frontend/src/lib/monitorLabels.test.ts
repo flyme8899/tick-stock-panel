@@ -1,6 +1,9 @@
 import { expect, it } from 'vitest'
 import {
   abnormalWindowLabel,
+  alertBarStateLabel,
+  alertEvidenceClassLabel,
+  alertEvidenceClassTitle,
   hitDirectionLabel,
   hitFamilyLabel,
   monitorBadgeText,
@@ -52,6 +55,50 @@ it('maps buy-sell hit families to chips and refuses to label composite', () => {
   expect(hitFamilyLabel('')).toBeNull()
   expect(hitFamilyLabel(null)).toBeNull()
   expect(hitFamilyLabel(undefined)).toBeNull()
+})
+
+it('maps alert evidence class and bar state to Chinese without leaking raw keys', () => {
+  expect(alertEvidenceClassLabel('alert_only')).toBe('盘中告警')
+  expect(alertEvidenceClassLabel('alert_only', 'date')).toBe('规则提醒')
+  expect(alertEvidenceClassLabel('backtestable_signal')).toBe('可回测信号')
+  expect(alertEvidenceClassLabel('unknown_key')).toBe('其他')
+  expect(alertEvidenceClassLabel('')).toBe('')
+  expect(alertEvidenceClassLabel(null)).toBe('')
+  expect(alertEvidenceClassLabel(undefined)).toBe('')
+
+  expect(alertBarStateLabel('intraday_forming')).toBe('盘中形成中')
+  expect(alertBarStateLabel('bar_closed')).toBe('K线已闭合')
+  expect(alertBarStateLabel('eod_confirmed')).toBe('收盘确认')
+  expect(alertBarStateLabel('n/a')).toBe('')
+  expect(alertBarStateLabel('')).toBe('')
+  expect(alertBarStateLabel('unknown_state')).toBe('其他')
+
+  for (const raw of ['alert_only', 'backtestable_signal', 'intraday_forming', 'bar_closed', 'eod_confirmed']) {
+    expect(alertEvidenceClassLabel(raw)).not.toContain(raw)
+    expect(alertBarStateLabel(raw)).not.toContain(raw)
+  }
+})
+
+it('safely treats non-string evidence/bar inputs as missing instead of throwing', () => {
+  // 损坏 JSON 可能把字段变成数字/对象/数组/布尔: 不得抛 TypeError, 也不回显原值。
+  expect(alertEvidenceClassLabel(123)).toBe('')
+  expect(alertEvidenceClassLabel({ evidence_class: 'backtestable_signal' })).toBe('')
+  expect(alertEvidenceClassLabel(['alert_only'])).toBe('')
+  expect(alertEvidenceClassLabel(true)).toBe('')
+  expect(alertEvidenceClassLabel(123, 'date')).toBe('')
+
+  expect(alertBarStateLabel(123)).toBe('')
+  expect(alertBarStateLabel({ bar_state: 'intraday_forming' })).toBe('')
+  expect(alertBarStateLabel(['intraday_forming'])).toBe('')
+  expect(alertBarStateLabel(false)).toBe('')
+})
+
+it('gives only backtestable_signal a title hint to avoid the reverse risk-note confusion', () => {
+  expect(alertEvidenceClassTitle('backtestable_signal')).toContain('不代表已验证正期望')
+  expect(alertEvidenceClassTitle('alert_only')).toBe('')
+  expect(alertEvidenceClassTitle('alert_only', 'date')).toBe('')
+  expect(alertEvidenceClassTitle(null)).toBe('')
+  expect(alertEvidenceClassTitle(123)).toBe('')
 })
 
 it('maps direction_label to research wording, never to trading verbs', () => {
