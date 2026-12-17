@@ -477,6 +477,28 @@ def test_engine_abnormal_stale_symbol_state_cleared() -> None:
     assert len(engine.evaluate_abnormal([_row("600000.SH", ("3d", 0.18))], now=1018.0)) == 1
 
 
+def test_engine_abnormal_remove_rule_and_clear_drop_condition_state() -> None:
+    """remove_rule / clear 必须一并清理 _abnormal_condition_state (既有漏清)。"""
+    engine = MonitorRuleEngine()
+    engine.set_rules([
+        _ab_rule(),
+        _ab_rule(id="r_ab2", scope="symbols", symbols=["000001.SZ"]),
+    ])
+    engine.evaluate_abnormal(
+        [_row("600000.SH", ("3d", 0.10)), _row("000001.SZ", ("3d", 0.10))],
+        now=1000.0,
+    )
+    assert ("r_ab", "600000.SH") in engine._abnormal_condition_state
+    assert ("r_ab2", "000001.SZ") in engine._abnormal_condition_state
+
+    engine.remove_rule("r_ab")
+    assert all(key[0] != "r_ab" for key in engine._abnormal_condition_state)
+    assert ("r_ab2", "000001.SZ") in engine._abnormal_condition_state
+
+    engine.clear()
+    assert engine._abnormal_condition_state == {}
+
+
 def test_engine_abnormal_direction_window_scope_filters() -> None:
     # 方向: 只报上涨偏离
     engine = MonitorRuleEngine()

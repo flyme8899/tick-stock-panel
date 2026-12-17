@@ -1306,13 +1306,24 @@ class QuoteService:
                     if rule_events:
                         rule_events = self._format_extension_notifications(rule_events)
                         # 落盘到 alerts.jsonl
+                        persisted = False
                         try:
                             from app.services import alert_store
                             alert_store.append_many(
                                 self._app_state.repo.store.data_dir, rule_events,
                             )
+                            persisted = True
                         except Exception as e:  # noqa: BLE001
                             logger.warning("告警落盘失败: %s", e)
+                        # 冷却状态必须在告警日志成功落盘之后才持久化: 崩在中间宁可
+                        # 重启多推一条 (fail-open on duplicates), 也不静默丢告警。
+                        if persisted:
+                            flush_state = getattr(engine, "flush_state", None)
+                            if callable(flush_state):
+                                try:
+                                    flush_state()
+                                except Exception as e:  # noqa: BLE001
+                                    logger.warning("监控冷却状态落盘失败: %s", e)
                         # 转为 SSE 推送格式 (兼容旧 alert schema)
                         for ev in rule_events:
                             alert = {

@@ -507,6 +507,13 @@ async def _application_lifespan(app: FastAPI):
     # ETF 版历史加载器: asset_type=etf 的 strategy 型规则用 (读 kline_etf_enriched)。
     monitor_engine.set_history_loader_etf(_etf_screener_svc._load_enriched_history)
 
+    # 冷却状态恢复: 必须先于 set_rules (set_rules 按当前规则集与 cooldown 剪枝)。
+    try:
+        from app.services import monitor_state
+        monitor_engine.load_state(monitor_state.state_path(store.data_dir))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("monitor state load failed: %s", e)
+
     # 自动迁移: 把旧 strategy_monitor_ids 同步为 type=strategy 规则 (统一到监控页)
     try:
         if preferences.get_strategy_monitor_enabled():

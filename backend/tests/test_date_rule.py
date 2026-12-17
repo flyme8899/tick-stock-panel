@@ -132,6 +132,27 @@ def test_date_engine_alerts_handler_called(monkeypatch):
     assert len(seen) == 1 and seen[0]["source"] == "date"
 
 
+def test_date_engine_restart_does_not_repeat_same_day(tmp_path):
+    """当天触发并落盘后，重启引擎在冷却期内不重复提醒。"""
+    from datetime import timedelta
+
+    from app.market_time import cn_today
+    from app.services import monitor_state
+
+    remind = (cn_today() + timedelta(days=2)).isoformat()
+    path = monitor_state.state_path(tmp_path)
+    eng = MonitorRuleEngine()
+    eng.load_state(path)
+    eng.set_rules([_rule(remind_date=remind, lead_days=3)])
+    assert len(eng.evaluate_date_rules()) == 1
+    assert eng.flush_state() is True
+
+    restarted = MonitorRuleEngine()
+    assert restarted.load_state(path) == 1
+    restarted.set_rules([_rule(remind_date=remind, lead_days=3)])
+    assert restarted.evaluate_date_rules() == []
+
+
 def test_date_not_evaluated_by_quote_evaluate(monkeypatch):
     """date 规则不走 evaluate(df) 主循环, 避免与 date_rule 专用路径双触发。"""
     _monkey_today(monkeypatch, "2026-08-28")

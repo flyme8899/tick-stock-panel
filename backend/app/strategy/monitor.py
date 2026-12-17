@@ -17,11 +17,13 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 import polars as pl
 
 from app.market_time import cn_today
+from app.services import monitor_state
 from app.strategy import config as _strategy_config
 from app.strategy.custom_signals import _OP_BUILDERS  # type: ignore  # 复用运算符构造器
 from app.strategy.custom_signals import signal_names as _custom_signal_names
@@ -374,6 +376,10 @@ class MonitorRuleEngine:
         # abnormal 规则边缘触发状态: (rule_id, symbol) → 上一轮是否已达阈值。
         # 只在 False → True 跳变时告警 (首轮观测不触发, 防止新建规则瞬间刷屏)。
         self._abnormal_condition_state: dict[tuple[str, str], bool] = {}
+        # 冷却状态持久化: 状态文件路径 (load_state 绑定) 与待落盘标记。
+        # _state_dirty 只在真正 emit 告警的点置位, 每轮聚合一并落盘。
+        self._state_path: Path | None = None
+        self._state_dirty: bool = False
 
     def set_strategy_engine(self, engine) -> None:
         """注入 StrategyEngine, type=strategy 规则据此跑选股。"""
@@ -382,6 +388,38 @@ class MonitorRuleEngine:
     def set_data_dir(self, data_dir) -> None:
         """注入数据目录, 用于加载策略的用户覆盖配置。"""
         self._data_dir = data_dir
+
+    # ── 冷却状态持久化 ─────────────────────────────────
+    def load_state(self, path: Path | str | None = None) -> int:
+        """从 monitor_state.json 恢复 _last_fire；path 同时绑定为默认落盘路径。
+
+        文件缺失返回 0；损坏/结构非法由 monitor_state.load 记 WARNING 并返回空。
+        """
+        if path is not None:
+            self._state_path = Path(path)
+        if self._state_path is None:
+            return 0
+        loaded = monitor_state.load(self._state_path)
+        self._last_fire = dict(loaded)
+        self._state_dirty = False
+        return len(loaded)
+
+    def flush_state(self, path: Path | str | None = None) -> bool:
+        """把 _last_fire 原子落盘；_state_dirty 为 False 时直接返回（零磁盘写）。"""
+        if path is not None:
+            self._state_path = Path(path)
+        if self._state_path is None or not self._state_dirty:
+            return False
+        snapshot = dict(self._last_fire)
+        # 先清标记再写: 写盘期间新 emit 的告警会重新置 True, 不会被吞掉。
+        self._state_dirty = False
+        try:
+            monitor_state.save(self._state_path, snapshot)
+        except Exception:  # noqa: BLE001 — 落盘失败不阻断监控轮询
+            self._state_dirty = True
+            logger.warning("监控冷却状态落盘失败: %s", self._state_path, exc_info=True)
+            return False
+        return True
 
     def _signal_label(self, field: str) -> str:
         """信号/字段 → 中文名: 内置查 _SIGNAL_CN; 自定义 csg_/csgi_ 查用户命名。
@@ -484,9 +522,14 @@ class MonitorRuleEngine:
         }
         self._rules = new_rules
         active_ids = set(new_rules) - changed_ids
-        self._last_fire = {
-            key: value for key, value in list(self._last_fire.items()) if key[0] in active_ids
+        active_cooldowns = {
+            rule_id: rule.get("cooldown_seconds")
+            for rule_id, rule in new_rules.items()
+            if rule_id in active_ids
         }
+        self._last_fire = monitor_state.prune(
+            self._last_fire, active_cooldowns, now=time.time(),
+        )
         self._strategy_pools = {
             key: value for key, value in list(self._strategy_pools.items()) if key[0] in active_ids
         }
@@ -535,6 +578,11 @@ class MonitorRuleEngine:
         self._sector_condition_state = {
             k: v for k, v in self._sector_condition_state.items() if k[0] != rule_id
         }
+        self._abnormal_condition_state = {
+            k: v
+            for k, v in list(self._abnormal_condition_state.items())
+            if k[0] != rule_id
+        }
         self._rules_version += 1
 
     def clear(self) -> None:
@@ -544,6 +592,7 @@ class MonitorRuleEngine:
         self._strategy_signal_state.clear()
         self._strategy_signal_seen.clear()
         self._sector_condition_state.clear()
+        self._abnormal_condition_state.clear()
         self._rules_version += 1
 
     @property
@@ -789,6 +838,7 @@ class MonitorRuleEngine:
                 "logic": "and",
             }
             events.append(ev)
+            self._state_dirty = True
             if self._alert_handler:
                 try:
                     self._alert_handler(ev)
@@ -907,6 +957,7 @@ class MonitorRuleEngine:
                 "leader": snapshot.get("leader"),
             }
             events.append(event)
+            self._state_dirty = True
             if self._alert_handler:
                 try:
                     self._alert_handler(event)
@@ -1076,6 +1127,7 @@ class MonitorRuleEngine:
                 "abnormal_closeness": round(best[1], 4),
             }
             events.append(event)
+            self._state_dirty = True
             if self._alert_handler:
                 try:
                     self._alert_handler(event)
@@ -1192,6 +1244,7 @@ class MonitorRuleEngine:
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
             events.append(ev)
+            self._state_dirty = True
             if self._alert_handler:
                 try:
                     self._alert_handler(ev)
@@ -1637,6 +1690,7 @@ class MonitorRuleEngine:
             if last is not None and (now - last) < cooldown:
                 return []
             self._last_fire[key] = now
+            self._state_dirty = True
             return [_event("", "", message)]
 
         events: list[dict] = []
@@ -1653,6 +1707,7 @@ class MonitorRuleEngine:
                 sym, _name_of(row), message,
                 delta=delta, price=row.get("close"), pct=row.get("change_pct"),
             ))
+            self._state_dirty = True
         return events
 
     def _evaluate_ladder(self, scoped: pl.DataFrame, rule: dict, now: float) -> list[dict]:
@@ -1732,6 +1787,7 @@ class MonitorRuleEngine:
                 "sealed_value": sealed_value,   # 预警封单量/额 (飞书+记录展示)
                 "sealed_metric": metric,
             })
+            self._state_dirty = True
         return events
 
     def _default_message(self, rule: dict, ev_type: str = "", sym: str = "",
