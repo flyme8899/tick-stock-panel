@@ -49,11 +49,11 @@ def test_group_scope_validation():
         monitor_rules.validate(_group_rule(group_id="  "))
     with pytest.raises(ValueError, match="仅支持个股"):
         monitor_rules.validate(_group_rule(asset_type="etf"))
-    # 分时穿越信号仅支持指定标的 (沿用既有限制)
-    with pytest.raises(ValueError, match="分时穿越"):
-        monitor_rules.validate(_group_rule(
-            conditions=[{"field": "signal_intraday_avg_cross_up", "op": "truth"}],
-        ))
+    # 自选分组支持分时穿越信号 (all/sector 仍由 validate 拒绝, 见
+    # test_intraday_monitor_signals.py::test_intraday_rule_rejects_non_symbol_scope)
+    monitor_rules.validate(_group_rule(
+        conditions=[{"field": "signal_intraday_avg_cross_up", "op": "truth"}],
+    ))
     monitor_rules.validate(_group_rule())  # 合法
 
 

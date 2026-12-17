@@ -55,6 +55,58 @@ def _sync_engine(request: Request) -> None:
         engine.set_rules(rules)
 
 
+_SNAPSHOT_UNSET = object()
+
+
+def _asset_type_snapshot(repo) -> tuple[set[str], set[str]] | None:
+    """一次请求内取一次 ETF/指数维表快照 (避免逐标的重复扫描)。"""
+    if repo is None:
+        return None
+    try:
+        etf_symbols = set(repo.get_etf_symbol_set())
+        index_symbols = set(repo.get_index_symbol_set())
+    except Exception:  # noqa: BLE001 — 维表异常时保留标的, 不误删
+        return None
+    return etf_symbols, index_symbols
+
+
+def _resolved_rule_symbols(
+    rule: dict,
+    data_dir: Path,
+    repo,
+    asset_snapshot: object = _SNAPSHOT_UNSET,
+) -> set[str]:
+    """解析规则当前成员并按资产类型过滤动态作用域 (自选分组/持仓批次)。
+
+    持仓批次文件不存资产类型, 可能混有 ETF 标的; 若直接计入 stock 规则的分时
+    标的池, 会挤占配额甚至把有效 stock 标的截断。symbols 作用域维持原样。
+    """
+    from app.strategy.monitor import resolve_rule_symbols
+
+    resolved = resolve_rule_symbols(rule, data_dir)
+    if rule.get("scope") not in {"watchlist_group", "holdings"}:
+        return resolved
+    asset_type = str(rule.get("asset_type") or "stock")
+    if asset_type not in ("stock", "etf"):
+        return resolved
+    if asset_snapshot is _SNAPSHOT_UNSET:
+        asset_snapshot = _asset_type_snapshot(repo)
+    if asset_snapshot is None:
+        return resolved
+    etf_symbols, index_symbols = asset_snapshot
+    filtered: set[str] = set()
+    for symbol in resolved:
+        if symbol in etf_symbols:
+            kind = "etf"
+        elif symbol in index_symbols:
+            kind = "index"
+        else:
+            kind = "stock"
+        if kind == asset_type:
+            filtered.add(symbol)
+    return filtered
+
+
 # ── Pydantic 模型 ───────────────────────────────────────
 class ConditionModel(BaseModel):
     field: str
@@ -82,7 +134,7 @@ class RuleModel(BaseModel):
     enabled: bool = True
     type: str          # strategy | signal | price | market | sector | abnormal
     asset_type: str = "stock"   # stock | etf (etf: strategy 型走 ETF 历史加载器)
-    scope: str = "symbols"   # symbols | all | sector | watchlist_group
+    scope: str = "symbols"   # symbols | all | sector | watchlist_group | holdings
     symbols: list[str] = []
     # watchlist_group 作用域: 绑定的自选分组 id (成员动态解析, 增删自选自动生效)
     group_id: str | None = None
@@ -131,12 +183,12 @@ def get_options(request: Request):
     """返回可选字段、信号列、运算符、枚举,供前端表单使用。"""
     from app.indicators.pipeline import ENRICHED_COLUMNS
     from app.services.kline_sync import intraday_monitor_support
-    from app.strategy.custom_signals import ALLOWED_FIELDS, load_all as load_csg
+    from app.strategy import custom_signals as custom_signal_defs
 
     # 阈值字段 (带中文标签)
     threshold_fields = [
         {"key": f, "label": ENRICHED_COLUMNS.get(f, f)}
-        for f in sorted(ALLOWED_FIELDS)
+        for f in sorted(custom_signal_defs.ALLOWED_FIELDS)
     ]
     # 内置信号列 (布尔, 用于 op=truth)
     builtin_signals = [
@@ -148,14 +200,20 @@ def get_options(request: Request):
         {"key": key, "label": label}
         for key, label in INTRADAY_SIGNAL_LABELS.items()
     )
-    # 自定义信号列 (csg_)
+    # 自定义信号列 (日线 csg_ / 盘中 csgi_)
     custom_sigs = []
     try:
-        for cs in load_csg(_data_dir(request)):
+        for cs in custom_signal_defs.load_all(_data_dir(request)):
             if cs.get("enabled") is not False:
+                is_intraday = cs.get("timeframe") == custom_signal_defs.TIMEFRAME_INTRADAY
                 custom_sigs.append({
-                    "key": f"csg_{cs['id']}",
+                    "key": (
+                        custom_signal_defs.intraday_column_name(cs["id"])
+                        if is_intraday
+                        else custom_signal_defs.column_name(cs["id"])
+                    ),
                     "label": cs.get("name", cs["id"]),
+                    "timeframe": "intraday" if is_intraday else "daily",
                 })
     except Exception:
         pass
@@ -183,6 +241,7 @@ def get_options(request: Request):
         "scopes": [
             {"key": "symbols", "label": "指定标的"},
             {"key": "watchlist_group", "label": "自选分组"},
+            {"key": "holdings", "label": "持仓标的"},
             {"key": "all", "label": "全市场"},
             {"key": "sector", "label": "板块"},
         ],
@@ -212,9 +271,10 @@ def get_options(request: Request):
 @router.get("")
 def list_rules(request: Request):
     repo = request.app.state.repo
+    data_dir = _data_dir(request)
     rules = [
         _reconcile_index_asset_type(r, repo)
-        for r in monitor_rules.load_all(_data_dir(request))
+        for r in monitor_rules.load_all(data_dir)
     ]
     from app.services.kline_sync import intraday_monitor_support
 
@@ -223,22 +283,80 @@ def list_rules(request: Request):
         rule for rule in rules
         if rule.get("enabled", True) and uses_intraday_signals(rule)
     ]
-    pooled_symbols = {
-        str(symbol)
-        for rule in intraday_rules
-        for symbol in rule.get("symbols", [])
-        if symbol
-    }
+    # 动态作用域按当前解析成员计数 (symbols ∪ watchlist_group ∪ holdings)
+    resolved_by_rule: dict[str, set[str]] = {}
+    asset_snapshot = _asset_type_snapshot(repo)
+    for rule in rules:
+        rid = rule.get("id")
+        if rid and rule.get("scope") in {"symbols", "watchlist_group", "holdings"}:
+            resolved = _resolved_rule_symbols(rule, data_dir, repo, asset_snapshot)
+            resolved_by_rule[rid] = resolved
+            rule["resolved_symbol_count"] = len(resolved)
+    # 分时标的池按 asset_type 分池 (与运行时 intraday_signal_pool 一致)
+    pooled_by_asset: dict[str, set[str]] = {}
+    for rule in intraday_rules:
+        asset = str(rule.get("asset_type") or "stock")
+        pooled_by_asset.setdefault(asset, set()).update(
+            resolved_by_rule.get(rule.get("id"), ())
+        )
     runtime_warning = ""
     if intraday_rules and not support["available"]:
         runtime_warning = str(support["reason"])
-    elif len(pooled_symbols) > int(support["max_symbols"]):
-        runtime_warning = (
-            f"分时监听标的池已超限: {len(pooled_symbols)}/{support['max_symbols']}"
-        )
-    if runtime_warning:
         for rule in intraday_rules:
             rule["runtime_warning"] = runtime_warning
+    elif intraday_rules:
+        max_symbols = int(support["max_symbols"])
+        for asset, pooled in pooled_by_asset.items():
+            if len(pooled) <= max_symbols:
+                continue
+            warning = (
+                f"分时监听标的池（{asset}）已超限: {len(pooled)}/{max_symbols}"
+                "（本地分钟源可用时不受限；API 回落时优先保留指定标的规则，动态范围超出部分将截断）"
+            )
+            asset_rules = sorted(
+                [
+                    rule for rule in intraday_rules
+                    if str(rule.get("asset_type") or "stock") == asset
+                ],
+                key=lambda rule: (
+                    str(rule.get("created_at") or ""),
+                    str(rule.get("id") or ""),
+                ),
+            )
+            priority: list[str] = []
+            seen: set[str] = set()
+            static_symbols: set[str] = set()
+            dynamic_symbols: set[str] = set()
+            for rule in asset_rules:
+                scope = rule.get("scope", "symbols")
+                if scope == "symbols":
+                    for symbol in rule.get("symbols", []):
+                        if not symbol:
+                            continue
+                        sym = str(symbol)
+                        static_symbols.add(sym)
+                        if sym not in seen:
+                            seen.add(sym)
+                            priority.append(sym)
+                elif scope in {"watchlist_group", "holdings"}:
+                    dynamic_symbols.update(resolved_by_rule.get(rule.get("id"), ()))
+            for sym in sorted(dynamic_symbols - static_symbols):
+                if sym not in seen:
+                    seen.add(sym)
+                    priority.append(sym)
+            kept = set(priority[:max_symbols])
+            for rule in asset_rules:
+                resolved = set(resolved_by_rule.get(rule.get("id"), ()))
+                truncated = resolved - kept
+                rule["intraday_pool_status"] = "truncated" if truncated else "protected"
+                rule["intraday_pool_truncated_symbols"] = len(truncated)
+                if truncated:
+                    rule["runtime_warning"] = (
+                        warning
+                        + f"；本规则有 {len(truncated)} 只标的超出上限，API 回落时将被截断"
+                    )
+                else:
+                    rule["runtime_warning"] = warning
     sector_service = getattr(request.app.state, "sector_monitor_service", None)
     if sector_service is not None:
         for rule in rules:
@@ -341,20 +459,35 @@ def save_rule(req: RuleModel, request: Request):
         support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
         if not support["available"]:
             raise HTTPException(status_code=403, detail=str(support["reason"]))
-        symbols = set(str(symbol) for symbol in rule.get("symbols", []) if symbol)
-        for saved in monitor_rules.load_all(_data_dir(request)):
+        data_dir = _data_dir(request)
+        repo = request.app.state.repo
+        asset_snapshot = _asset_type_snapshot(repo)
+        pools: dict[str, set[str]] = {}
+        rule_asset = str(rule.get("asset_type") or "stock")
+        pools.setdefault(rule_asset, set()).update(
+            _resolved_rule_symbols(rule, data_dir, repo, asset_snapshot)
+        )
+        for saved in monitor_rules.load_all(data_dir):
             if (
                 saved.get("id") != rule.get("id")
                 and saved.get("enabled", True)
                 and uses_intraday_signals(saved)
             ):
-                symbols.update(str(symbol) for symbol in saved.get("symbols", []) if symbol)
+                saved_asset = str(saved.get("asset_type") or "stock")
+                pools.setdefault(saved_asset, set()).update(
+                    _resolved_rule_symbols(saved, data_dir, repo, asset_snapshot)
+                )
         max_symbols = int(support["max_symbols"])
-        if len(symbols) > max_symbols:
-            raise HTTPException(
-                status_code=400,
-                detail=f"当前分时数据能力最多监听 {max_symbols} 只标的,当前规则合计 {len(symbols)} 只",
-            )
+        for asset in sorted(pools):
+            symbols = pools[asset]
+            if len(symbols) > max_symbols:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"当前分时数据能力每个资产类型最多监听 {max_symbols} 只标的,"
+                        f"当前{asset}规则合计 {len(symbols)} 只"
+                    ),
+                )
     monitor_rules.save_one(_data_dir(request), rule)
     _sync_engine(request)
     return {"ok": True, "rule": rule}

@@ -12,7 +12,7 @@ import { QK } from '@/lib/queryKeys'
 import { fmtPrice, fmtPct, priceColorClass } from '@/lib/format'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { cn } from '@/lib/cn'
-import { abnormalWindowLabel, hitDirectionLabel, hitFamilyLabel, monitorBadgeText, monitorDisplayText, monitorTagLabel } from '@/lib/monitorLabels'
+import { abnormalWindowLabel, hitDirectionLabel, hitFamilyLabel, monitorBadgeText, monitorDisplayText, monitorScopeLabel, monitorTagLabel } from '@/lib/monitorLabels'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { LEGACY_STRATEGY_NOTIFY_EVENTS, STRATEGY_NOTIFY_EVENT_OPTIONS, strategyEventMeta, strategyName } from '@/lib/strategyMonitorEvents'
 import { boardTag } from '@/components/stock-table/primitives'
@@ -1026,19 +1026,30 @@ function RulesList({ rulesQuery, onEdit }: {
                       if (!meta) {
                         return <span className="text-xs text-warning truncate" title={r.name}>分组已删除</span>
                       }
+                      const resolvedCount = r.resolved_symbol_count ?? meta.count
                       return (
                         <Link
                           to={`/watchlist?group=${r.group_id}`}
                           className="inline-flex min-w-0 items-center gap-1.5 rounded px-0.5 transition-colors hover:bg-elevated/50 cursor-pointer"
-                          title={`「${meta.name}」分组 · 当前 ${meta.count} 只 · 点击查看分组`}
+                          title={`「${meta.name}」分组 · 当前 ${resolvedCount} 只 · 点击查看分组`}
                         >
                           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${resolveWatchlistGroupColor(meta.color).dot}`} />
                           <span className="truncate text-xs font-medium text-foreground hover:text-accent">{meta.name}</span>
-                          <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted">{meta.count}只</span>
+                          <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted">{resolvedCount}只</span>
                           <span className="shrink-0 text-[9px] text-muted/60">· 分组作用域</span>
                         </Link>
                       )
                     })()
+                  ) : r.scope === 'holdings' ? (
+                    <Link
+                      to="/lots"
+                      className="inline-flex min-w-0 items-center gap-1.5 rounded px-0.5 transition-colors hover:bg-elevated/50 cursor-pointer"
+                      title={`${monitorScopeLabel('holdings')} · 当前解析 ${r.resolved_symbol_count ?? 0} 只 · 点击查看持仓批次`}
+                    >
+                      <span className="truncate text-xs font-medium text-foreground hover:text-accent">{monitorScopeLabel('holdings')}</span>
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted">{r.resolved_symbol_count ?? 0}只</span>
+                      <span className="shrink-0 text-[9px] text-muted/60">· 持仓批次作用域</span>
+                    </Link>
                   ) : (
                     <h3 className={cn('text-xs font-medium truncate', r.enabled ? 'text-foreground' : 'text-muted')}>{displayName}</h3>
                   )}

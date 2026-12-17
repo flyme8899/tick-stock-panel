@@ -247,7 +247,7 @@ const ADVANCED_TABS: { id: AdvancedSettingsTab; label: string }[] = [
   { id: 'risk', label: '风控' },
   { id: 'range', label: '回测范围' },
 ]
-const toSignalId = (sig: string) => (sig.startsWith('signal_') || sig.startsWith('csg_')) ? sig : `signal_${sig}`
+const toSignalId = (sig: string) => (sig.startsWith('signal_') || sig.startsWith('csg_') || sig.startsWith('csgi_')) ? sig : `signal_${sig}`
 
 /** 环境数据缺口的一键补算入口: 补算区间后自动重跑回测 */
 function RegimeRecomputeButton({ from, to, pending, onClick }: {

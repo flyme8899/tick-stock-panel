@@ -19,6 +19,7 @@ const MONITOR_TAG_LABELS: Record<string, string> = {
   ladder: '封单',
   paper: '模拟盘',
   paper_fill: '模拟盘',
+  holdings: '持仓标的',
   buy_signal: '买入',
   sell_signal: '卖出',
   pool_entry: '进入',
@@ -115,4 +116,19 @@ export function monitorBadgeText(
   const shown = monitorDisplayText(text).trim()
   if (shown && !isInternalKey(shown)) return shown
   return monitorTagLabel(fallbackKey || shown, customNames)
+}
+
+/** 监控规则 scope → 中文标签 (不把原始英文键露给用户)。 */
+export const MONITOR_SCOPE_LABELS: Record<string, string> = {
+  symbols: '指定标的',
+  watchlist_group: '自选分组',
+  holdings: '持仓标的',
+  all: '全市场',
+  sector: '板块',
+}
+
+export function monitorScopeLabel(scope: string | null | undefined): string {
+  const raw = (scope ?? '').trim()
+  if (!raw) return '其他'
+  return MONITOR_SCOPE_LABELS[raw] ?? '其他'
 }

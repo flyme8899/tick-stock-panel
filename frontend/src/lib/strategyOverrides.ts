@@ -2,7 +2,7 @@ import type { StrategyDetail } from './api'
 
 /** 信号 id 归一 (与策略回测页一致): 裸名补 signal_ 前缀。 */
 export const toSignalId = (sig: string) =>
-  sig.startsWith('signal_') || sig.startsWith('csg_') ? sig : `signal_${sig}`
+  sig.startsWith('signal_') || sig.startsWith('csg_') || sig.startsWith('csgi_') ? sig : `signal_${sig}`
 
 /** 从策略详情构建默认 overrides (basic_filter / 信号 / 风控)。
  * 优化器与策略回测页共用, 保证优化的就是用户当前配置的策略。 */

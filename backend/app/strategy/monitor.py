@@ -247,7 +247,7 @@ class StrategyMonitorService:
 # 通用监控规则引擎 MonitorRuleEngine
 # ================================================================
 
-_SIGNAL_PREFIXES = ("signal_", "csg_")
+_SIGNAL_PREFIXES = ("signal_", "csg_", "csgi_")
 
 
 # ── 自选分组作用域: group_id → 成员集合解析 (进程内缓存) ────
@@ -257,6 +257,13 @@ _group_cache_lock = threading.Lock()
 _group_cache: dict[str, Any] = {}
 # 已告警过的「分组已删除」(rule_id, group_id), 防止每轮评估刷日志
 _warned_missing_groups: set[tuple[str, str]] = set()
+# 已告警过的「空自选分组」/「空持仓批次」, 防止每轮评估刷日志
+_warned_empty_groups: set[tuple[str, str]] = set()
+_warned_empty_holdings: set[str] = set()
+
+# ── 持仓批次作用域: lots 目录/文件 mtime_ns 指纹缓存 ─────────
+_lots_cache_lock = threading.Lock()
+_lots_cache: dict[str, tuple[tuple[tuple[str, int], ...], frozenset[str]]] = {}
 
 
 def _watchlist_groups_snapshot() -> dict[str, frozenset[str]]:
@@ -291,15 +298,106 @@ def _group_members_or_none(rule: dict) -> frozenset[str] | None:
         logger.warning("自选分组数据读取失败, 规则 %s 本轮跳过: %s", rule.get("id"), exc)
         return None
     members = groups.get(group_id)
+    key = (str(rule.get("id") or ""), group_id)
     if members is None:
-        key = (str(rule.get("id") or ""), group_id)
         if key not in _warned_missing_groups:
             _warned_missing_groups.add(key)
             logger.warning(
                 "监控规则 %s 绑定的自选分组 %s 已删除, 本轮跳过 (fail-closed, 恢复分组后自动生效)",
                 rule.get("id"), group_id,
             )
+    elif not members:
+        _warned_missing_groups.discard(key)
+        if key not in _warned_empty_groups:
+            _warned_empty_groups.add(key)
+            logger.warning(
+                "监控规则 %s 绑定的自选分组 %s 当前为空, 本轮跳过 (fail-closed, 添加自选后自动生效)",
+                rule.get("id"), group_id,
+            )
+    else:
+        _warned_missing_groups.discard(key)
+        _warned_empty_groups.discard(key)
     return members
+
+
+def _lots_dir(data_dir: Path) -> Path:
+    return data_dir / "user_data" / "lots"
+
+
+def _lots_fingerprint(data_dir: Path) -> tuple[tuple[str, int], ...]:
+    """lots 目录内 lot_*.json 的 (文件名, mtime_ns) 指纹 — 增删/编辑都会变化。"""
+    try:
+        return tuple(sorted(
+            (f.name, f.stat().st_mtime_ns)
+            for f in _lots_dir(data_dir).glob("lot_*.json")
+        ))
+    except OSError:
+        return ()
+
+
+def _holdings_symbols_snapshot(data_dir: Path | None = None) -> frozenset[str]:
+    """读取全部已登记批次（strategy/lots.py）的标的集合 (去重), 按 lots 文件 mtime 指纹缓存。
+
+    成员增删/修改批次文件后指纹变化, 下一轮评估自动重读 (≤6s 轮询内生效)。
+    """
+    from app.config import settings
+
+    base = Path(data_dir) if data_dir is not None else Path(settings.data_dir)
+    fp = _lots_fingerprint(base)
+    key = str(base)
+    with _lots_cache_lock:
+        cached = _lots_cache.get(key)
+        if cached is not None and cached[0] == fp:
+            return cached[1]
+    symbols: frozenset[str] = frozenset()
+    if _lots_dir(base).exists():
+        from app.strategy import lots as lots_domain
+
+        symbols = frozenset(
+            str(lot.get("symbol") or "").strip()
+            for lot in lots_domain.load_all(base)
+            if str(lot.get("symbol") or "").strip()
+        )
+    with _lots_cache_lock:
+        _lots_cache[key] = (fp, symbols)
+    return symbols
+
+
+def _holdings_members_or_none(rule: dict, data_dir: Path | None = None) -> frozenset[str] | None:
+    """解析持仓批次成员; 读取异常返回 None, 空批次返回空集并告警一次。"""
+    try:
+        members = _holdings_symbols_snapshot(data_dir)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("持仓批次数据读取失败, 规则 %s 本轮跳过: %s", rule.get("id"), exc)
+        return None
+    if not members:
+        rid = str(rule.get("id") or "")
+        if rid not in _warned_empty_holdings:
+            _warned_empty_holdings.add(rid)
+            logger.warning(
+                "监控规则 %s 的持仓批次为空, 本轮跳过 (fail-closed, 添加持仓批次后自动生效)",
+                rule.get("id"),
+            )
+    else:
+        _warned_empty_holdings.discard(str(rule.get("id") or ""))
+    return members
+
+
+def resolve_rule_symbols(rule: dict, data_dir: Path | None = None) -> set[str]:
+    """解析规则当前作用域的成员集合 (symbols/watchlist_group/holdings)。
+
+    非有限标的池 (all/sector) 返回空集; 供 API 列表/保存按真实成员并集计数。
+    """
+    scope = rule.get("scope", "symbols")
+    if scope == "symbols":
+        return {str(symbol) for symbol in rule.get("symbols", []) if symbol}
+    if scope == "watchlist_group":
+        members = _group_members_or_none(rule)
+        return set(members) if members else set()
+    if scope == "holdings":
+        members = _holdings_members_or_none(rule, data_dir)
+        return set(members) if members else set()
+    return set()
 
 
 def _is_signal_field(field: str) -> bool:
@@ -699,18 +797,52 @@ class MonitorRuleEngine:
             for r in list(self._rules.values())
         )
 
+    def intraday_signal_pool(self, asset_type: str) -> dict[str, Any]:
+        """返回启用的分时信号规则所需标的池 (含优先级)。
+
+        priority 中 scope=symbols 存量规则标的按 (created_at, id) 稳定排序排前
+        (同规则内保持用户顺序并去重), watchlist_group/holdings 动态成员排后;
+        API 回落超限时按此顺序截断, 优先保住更早创建的存量规则。
+        """
+        static: set[str] = set()
+        ordered_static: list[str] = []
+        dynamic: set[str] = set()
+        rules = sorted(
+            (
+                rule for rule in list(self._rules.values())
+                if rule.get("enabled", True)
+                and rule.get("asset_type", "stock") == asset_type
+                and uses_intraday_signals(rule)
+            ),
+            key=lambda rule: (
+                str(rule.get("created_at") or ""),
+                str(rule.get("id") or ""),
+            ),
+        )
+        for rule in rules:
+            scope = rule.get("scope", "symbols")
+            if scope == "symbols":
+                for symbol in rule.get("symbols", []):
+                    if not symbol:
+                        continue
+                    sym = str(symbol)
+                    if sym in static:
+                        continue
+                    static.add(sym)
+                    ordered_static.append(sym)
+            elif scope in {"watchlist_group", "holdings"}:
+                dynamic.update(resolve_rule_symbols(rule, self._data_dir))
+        priority = ordered_static + sorted(dynamic - static)
+        return {
+            "symbols": set(priority),
+            "priority": priority,
+            "static_symbols": static,
+            "dynamic_symbols": dynamic,
+        }
+
     def intraday_signal_symbols(self, asset_type: str) -> set[str]:
         """返回启用的分时信号规则所需标的并集。"""
-        symbols: set[str] = set()
-        for rule in list(self._rules.values()):
-            if (
-                rule.get("enabled", True)
-                and rule.get("asset_type", "stock") == asset_type
-                and rule.get("scope") == "symbols"
-                and uses_intraday_signals(rule)
-            ):
-                symbols.update(str(symbol) for symbol in rule.get("symbols", []) if symbol)
-        return symbols
+        return set(self.intraday_signal_pool(asset_type)["symbols"])
 
     # ── 评估 ───────────────────────────────────────────
     def has_asset_rules(self, asset_type: str) -> bool:
@@ -1141,6 +1273,12 @@ class MonitorRuleEngine:
             if members is None:
                 return events
             scope_symbols = set(members)
+        elif rule.get("scope") == "holdings":
+            # 持仓批次动态作用域: 与分组同语义, 空批次 fail-closed
+            members = _holdings_members_or_none(rule, self._data_dir)
+            if members is None:
+                return events
+            scope_symbols = set(members)
         else:
             scope_symbols = None
 
@@ -1232,7 +1370,7 @@ class MonitorRuleEngine:
     def _evaluate_rule(self, df: pl.DataFrame, rule: dict, now: float) -> list[dict]:
         """评估单条规则,返回触发的 events。"""
         # 1. 按 scope 过滤作用域
-        scoped = self._apply_scope(df, rule)
+        scoped = self._apply_scope(df, rule, self._data_dir)
         if scoped.is_empty():
             return []
 
@@ -1329,7 +1467,9 @@ class MonitorRuleEngine:
         return events
 
     @staticmethod
-    def _apply_scope(df: pl.DataFrame, rule: dict) -> pl.DataFrame:
+    def _apply_scope(
+        df: pl.DataFrame, rule: dict, data_dir: Path | None = None,
+    ) -> pl.DataFrame:
         """按 scope 过滤 DataFrame。"""
         scope = rule.get("scope", "symbols")
         if scope == "all":
@@ -1343,6 +1483,13 @@ class MonitorRuleEngine:
             # 动态绑定自选分组: 每轮评估按分组当前成员过滤 (带版本号缓存)。
             # 分组已删除/暂时为空 → fail-closed 返回空, 绝不退化为全市场。
             members = _group_members_or_none(rule)
+            if not members:
+                return df.head(0)
+            return df.filter(pl.col("symbol").is_in(list(members)))
+        if scope == "holdings":
+            # 持仓批次作用域: 每轮按 lots 当前批次成员过滤 (mtime 指纹缓存)。
+            # 空批次/读取失败 → fail-closed 返回空, 绝不退化为全市场。
+            members = _holdings_members_or_none(rule, data_dir)
             if not members:
                 return df.head(0)
             return df.filter(pl.col("symbol").is_in(list(members)))

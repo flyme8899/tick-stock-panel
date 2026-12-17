@@ -5,8 +5,11 @@ from datetime import datetime
 import polars as pl
 import pytest
 
+from app.config import settings
 from app.market_time import CN_TZ
+from app.services import watchlist
 from app.services.kline_sync import fetch_intraday_monitor_batch, intraday_monitor_support
+from app.strategy import lots as lots_domain
 from app.strategy import monitor_rules
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import MonitorRuleEngine
@@ -146,6 +149,45 @@ def test_intraday_rule_pool_is_derived_from_enabled_rules():
 def test_intraday_rule_rejects_non_symbol_scope():
     with pytest.raises(ValueError, match="仅支持指定标的"):
         monitor_rules.validate(_intraday_rule("all"))
+    with pytest.raises(ValueError, match="仅支持指定标的"):
+        monitor_rules.validate(_intraday_rule("sector"))
+
+
+def test_intraday_rule_allows_group_and_holdings_scopes_and_triggers(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    _, group = watchlist.create_group("分时核心池")
+    watchlist.add("600000.SH", group_id=group["id"])
+    lots_domain.save_one(tmp_path, {
+        "id": "lot_intraday", "symbol": "000001.SZ", "qty": 100,
+        "cost_price": 10.0, "target_pct": 10, "stop_pct": 5,
+    })
+
+    group_rule = {
+        **_intraday_rule("watchlist_group"),
+        "id": "intraday_group", "group_id": group["id"], "symbols": [],
+        "cooldown_seconds": 0,
+    }
+    holdings_rule = {
+        **_intraday_rule("holdings"),
+        "id": "intraday_holdings", "symbols": [], "cooldown_seconds": 0,
+    }
+    monitor_rules.validate(group_rule)
+    monitor_rules.validate(holdings_rule)
+
+    eng = MonitorRuleEngine()
+    eng.set_rules([group_rule, holdings_rule])
+    df = pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ", "300750.SZ"],
+        "close": [11.0, 12.0, 13.0],
+        "change_pct": [0.1, 0.2, 0.3],
+        "signal_intraday_avg_cross_up": [True, True, True],
+    })
+    events = eng.evaluate(df)
+    assert {(e["rule_id"], e["symbol"]) for e in events} == {
+        ("intraday_group", "600000.SH"),
+        ("intraday_holdings", "000001.SZ"),
+    }
+    assert eng.intraday_signal_symbols("stock") == {"600000.SH", "000001.SZ"}
 
 
 def test_intraday_support_uses_capability_limits(monkeypatch):
