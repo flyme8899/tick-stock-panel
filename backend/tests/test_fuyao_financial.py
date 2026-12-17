@@ -263,6 +263,14 @@ def test_metrics_measured_yoy_index_ids_still_map(monkeypatch):
     assert row["net_income_yoy"] == pytest.approx(7.75)
 
 
+def test_operating_cash_to_revenue_mapping_untouched():
+    """固化已核实正确的万元口径映射: 不得把 L932 改成别的语义。"""
+    assert (
+        FuyaoProvider._METRICS_FIELD_MAP["operating_cash_flow_net_divide_income"]
+        == "operating_cash_to_revenue"
+    )
+
+
 @pytest.mark.parametrize(
     "indicators",
     [

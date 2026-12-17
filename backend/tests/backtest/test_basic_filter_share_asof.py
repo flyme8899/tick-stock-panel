@@ -332,6 +332,34 @@ def test_total_share_events_missing_announce_column_returns_none(monkeypatch, ca
     assert len(warnings) == 1
 
 
+def test_all_null_announce_history_falls_back_to_instruments_without_raising() -> None:
+    """整张股本表所有行 announce_date 都为空: 全表回退 instruments, 不抛异常。"""
+    dates = [date(2024, 4, 15), date(2024, 6, 28)]
+    instruments = pl.DataFrame({
+        "symbol": ["AAA.SZ"],
+        "name": ["AAA"],
+        "total_shares": [999.0],
+    })
+    history = pl.DataFrame({
+        "symbol": ["AAA.SZ", "AAA.SZ"],
+        "period_end": [date(2023, 12, 31), date(2024, 3, 31)],
+        "announce_date": [None, None],
+        "total_shares": [100.0, 400.0],
+    })
+    _names, fields, _limits = _instrument_axis_values(
+        ["AAA.SZ"],
+        {"total_shares"},
+        instruments,
+        time_count=len(dates),
+        trading_dates=dates,
+        share_history=history,
+    )
+    np.testing.assert_array_equal(
+        fields["total_shares"][:, 0],
+        np.array([999, 999], dtype=np.float32),
+    )
+
+
 def test_missing_announce_column_falls_back_to_instruments_and_warns_once(
     tmp_path: Path, monkeypatch, caplog,
 ) -> None:

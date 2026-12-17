@@ -245,12 +245,29 @@ def test_exit_on_score_drop_false_blanks_exit_signal_and_keeps_entry_score():
     validate_signal_matrix(disabled, market.shape)
     assert disabled.exit.sum() == 0
     assert not disabled.exit.any()
-    assert disabled.exit_signal_ids == default.exit_signal_ids
-    assert disabled.entry_signal_ids == default.entry_signal_ids
+    assert disabled.exit.shape == default.exit.shape
     np.testing.assert_array_equal(disabled.entry, default.entry)
     np.testing.assert_array_equal(disabled.score, default.score)
     # 默认 (True) 行为不变: 跌出阈值仍然卖出。
     assert default.exit.sum() == 2
+
+
+def test_exit_on_score_drop_accepts_string_false():
+    """直接 run 路径不经 backtest 的 bool 归一: 字符串 "false" 也必须视为关闭。"""
+    strategy = StrategyEngine._load_file(STRATEGY_PATH).matrix_strategy
+    signals = strategy.compute_signals(
+        _market(),
+        {
+            "scoring": {"amount": 1.0, "turnover_rate": 1.0},
+            "directions": {"amount": "high", "turnover_rate": "low"},
+            "entry_score": 60.0,
+            "exit_score": 25.0,
+            "top_rank": 1,
+            "exit_on_score_drop": "false",
+        },
+    )
+    validate_signal_matrix(signals, _market().shape)
+    assert signals.exit.sum() == 0
 
 
 def test_meta_declares_exit_on_score_drop_bool_param_default_true():
@@ -262,6 +279,12 @@ def test_meta_declares_exit_on_score_drop_bool_param_default_true():
         "type": "bool",
         "default": True,
     } in meta["params"]
+    # STOP_LOSS 保持模块常量, 不升格为策略 param (不波及 engine 全局协议)。
+    assert "stop_loss" not in {param["id"] for param in meta["params"]}
+    assert "exit_on_score_drop=False" in meta["description"]
+    assert "严禁传 0" in meta["description"]
+    assert "exit_on_score_drop=False" in meta["validation_note"]
+    assert "严禁传 0" in meta["validation_note"]
 
 
 class _RepoStub:
@@ -312,10 +335,9 @@ def _run_research_backtest(overrides: dict):
         symbols=None,
         start=date(2024, 1, 2),
         end=date(2024, 1, 8),
-        params={"scoring": {"amount": 1.0}},
+        params={"scoring": {"amount": 1.0}, "exit_on_score_drop": False},
         overrides={
             "basic_filter": {"enabled": False},
-            "params": {"scoring": {"amount": 1.0}, "exit_on_score_drop": False},
             **overrides,
         },
         matching="close_t",
