@@ -229,6 +229,88 @@ def test_metrics_indicator_failure_keeps_row(monkeypatch):
     assert "roe" not in df.columns
 
 
+def _metrics_with_indicators(monkeypatch, indicators: list[dict]) -> dict:
+    fake = _FakeFinClient(
+        statements={"income": [_INCOME_ROW]},
+        indicators={"2026-2": [{"ability": "growth", "indicators": indicators}]},
+        valuations=[{"thscode": "600519.SH", "pb_mrq": 6.455055}],
+        prices=[{"thscode": "600519.SH", "last_price": 1297.4}],
+    )
+    provider = _provider_with(monkeypatch, fake)
+    return provider.get_financials("metrics", ["600519.SH"], latest_only=True).to_dicts()[0]
+
+
+def test_metrics_documented_yoy_alias_maps_only_operating_income(monkeypatch):
+    """文档 operating_income_yoy_growth_ratio → revenue_yoy;
+    net_profit_yoy_growth_ratio 文档口径为净利润(非归母), 仅原键透传, 不映射 net_income_yoy。
+    """
+    row = _metrics_with_indicators(monkeypatch, [
+        {"index_id": "operating_income_yoy_growth_ratio", "value": "12.5000"},
+        {"index_id": "net_profit_yoy_growth_ratio", "value": "18.2500"},
+    ])
+    assert row["revenue_yoy"] == pytest.approx(12.5)
+    assert "operating_income_yoy_growth_ratio" not in row
+    assert "net_income_yoy" not in row
+    assert row["net_profit_yoy_growth_ratio"] == pytest.approx(18.25)
+
+
+def test_documented_net_profit_yoy_is_not_an_alias():
+    """文档净利润同比不等于仓内归母净利润同比, 不得保留别名映射。"""
+    assert "net_profit_yoy_growth_ratio" not in FuyaoProvider._METRICS_FIELD_MAP
+    assert "net_profit_yoy_growth_ratio" not in FuyaoProvider._METRICS_DOC_ALIASES
+    assert (
+        FuyaoProvider._METRICS_FIELD_MAP["operating_income_yoy_growth_ratio"]
+        == "revenue_yoy"
+    )
+    assert "operating_income_yoy_growth_ratio" in FuyaoProvider._METRICS_DOC_ALIASES
+
+
+def test_metrics_measured_yoy_index_ids_still_map(monkeypatch):
+    """既有实测 calculate_* 前缀映射保持不变。"""
+    row = _metrics_with_indicators(monkeypatch, [
+        {"index_id": "calculate_operating_income_yoy_growth_ratio", "value": "9.5"},
+        {"index_id": "calculate_parent_holder_net_profit_yoy_growth_ratio", "value": "7.75"},
+    ])
+    assert row["revenue_yoy"] == pytest.approx(9.5)
+    assert row["net_income_yoy"] == pytest.approx(7.75)
+
+
+def test_operating_cash_to_revenue_mapping_untouched():
+    """固化已核实正确的万元口径映射: 不得把 L932 改成别的语义。"""
+    assert (
+        FuyaoProvider._METRICS_FIELD_MAP["operating_cash_flow_net_divide_income"]
+        == "operating_cash_to_revenue"
+    )
+
+
+@pytest.mark.parametrize(
+    "indicators",
+    [
+        [
+            {"index_id": "calculate_operating_income_yoy_growth_ratio", "value": "9.5"},
+            {"index_id": "operating_income_yoy_growth_ratio", "value": "12.5"},
+            {"index_id": "calculate_parent_holder_net_profit_yoy_growth_ratio", "value": "7.75"},
+            {"index_id": "net_profit_yoy_growth_ratio", "value": "18.25"},
+        ],
+        [
+            {"index_id": "operating_income_yoy_growth_ratio", "value": "12.5"},
+            {"index_id": "calculate_operating_income_yoy_growth_ratio", "value": "9.5"},
+            {"index_id": "net_profit_yoy_growth_ratio", "value": "18.25"},
+            {"index_id": "calculate_parent_holder_net_profit_yoy_growth_ratio", "value": "7.75"},
+        ],
+    ],
+)
+def test_metrics_yoy_conflict_resolution_is_deterministic(monkeypatch, indicators):
+    """同一响应两键并存时: 实测 calculate_* 优先, 与指标排列顺序无关。
+
+    net_profit_yoy_growth_ratio 不再映射 net_income_yoy, 与 calculate_* 各自保留。
+    """
+    row = _metrics_with_indicators(monkeypatch, indicators)
+    assert row["revenue_yoy"] == pytest.approx(9.5)
+    assert row["net_income_yoy"] == pytest.approx(7.75)
+    assert row["net_profit_yoy_growth_ratio"] == pytest.approx(18.25)
+
+
 def test_metrics_skips_symbol_without_income(monkeypatch):
     fake = _FakeFinClient(statements={"income": []})
     provider = _provider_with(monkeypatch, fake)

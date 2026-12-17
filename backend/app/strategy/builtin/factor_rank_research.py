@@ -15,7 +15,11 @@ META = {
     "id": "factor_rank_research",
     **validation_fields("factor_rank_research"),
     "name": "因子排名研究",
-    "description": "受控多因子截面评分、阈值与排名选股策略",
+    "description": (
+        "受控多因子截面评分、阈值与排名选股策略。右尾收益结构下止损/掉池卖出可能"
+        "显著削弱收益; 如需关闭请显式设置 exit_on_score_drop=False 与 "
+        "overrides={'stop_loss': None, 'max_hold_days': None} (严禁传 0: 0 会触发立即出场)"
+    ),
     "tags": ["因子", "研究", "截面排名"],
     "asset_types": ["stock", "etf"],
     "timeframes": ["1d"],
@@ -38,6 +42,12 @@ META = {
             "min": 0.0,
             "max": 100.0,
             "step": 5.0,
+        },
+        {
+            "id": "exit_on_score_drop",
+            "label": "跌出阈值即卖出",
+            "type": "bool",
+            "default": True,
         },
         {
             "id": "top_rank",
@@ -111,6 +121,7 @@ class FactorRankResearchMatrixStrategy:
         entry_score = _bounded_float(params.get("entry_score", 70.0), "entry_score")
         exit_score = _bounded_float(params.get("exit_score", 40.0), "exit_score")
         top_rank = int(params.get("top_rank", 20))
+        exit_on_score_drop = _bool_param(params.get("exit_on_score_drop"), default=True)
         if not 1 <= top_rank <= 100:
             raise ValueError("top_rank must be between 1 and 100")
         if exit_score > entry_score:
@@ -128,7 +139,12 @@ class FactorRankResearchMatrixStrategy:
         )
         entry = universe & (score >= np.float32(entry_score))
         entry = _limit_top_rank(entry, score, top_rank)
-        exit_ = universe & (score <= np.float32(exit_score))
+        # 右尾收益结构下「跌出阈值即卖出」会砍掉右尾: 显式关闭时置全 False,
+        # 信号矩阵形状与 exit_signal_ids 保持不变; 默认 True 行为不变。
+        if exit_on_score_drop:
+            exit_ = universe & (score <= np.float32(exit_score))
+        else:
+            exit_ = np.zeros(market.shape, dtype=bool)
         return make_signal_matrix(
             market.shape,
             entry=entry.astype(np.uint8),
@@ -189,6 +205,18 @@ def _bounded_float(value: object, name: str) -> float:
     if not np.isfinite(number) or not 0.0 <= number <= 100.0:
         raise ValueError(f"{name} must be between 0 and 100")
     return number
+
+
+def _bool_param(value: object, *, default: bool) -> bool:
+    """bool 参数归一: 逐行对齐 backtest/strategy.py 的 ``_normalize_params``。
+
+    bool → 自身; str → ``value.lower() == "true"``; 其它 (含 None/0/1) → 参数默认值。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() == "true"
+    return bool(default)
 
 
 def _limit_top_rank(

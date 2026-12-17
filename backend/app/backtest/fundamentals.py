@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 
 # 财务因子名 -> (metrics 表列名, 是否需要除以收盘价)
 # pb_latest 单列声明为 bps 倒数口径: 因子值 = close / bps。
+# 口径备注: pb_latest / pe_latest (price_ratio=True) 的分子是前复权 close, 与
+# raw_close 不是同一口径 —— 前复权价会随未来分红送转而重算, 历史估值会被之后
+# 的复权影响。口径切换必须单独立项并出新旧差异报告, 不在这里顺手改。
 FUNDAMENTAL_FACTORS: dict[str, dict[str, Any]] = {
     "pb_latest": {"column": "bps", "price_ratio": True},
     "roe_latest": {"column": "roe", "price_ratio": False},
@@ -173,6 +176,7 @@ def attach_fundamental_factors(
         spec = FUNDAMENTAL_FACTORS[name]
         source = pl.col(source_name)
         if spec["price_ratio"]:
+            # 分子是前复权 close (非 raw_close): 历史估值可能受未来复权影响。
             value = (
                 pl.when(source > 0)
                 .then(pl.col("close") / source)
@@ -248,6 +252,8 @@ def build_fundamental_matrices(
             continue
         source = raw_columns[source_name]
         if spec["price_ratio"]:
+            # 与 attach_fundamental_factors 同口径: 分子为前复权 market.close,
+            # 非 raw_close; 口径切换须单独立项并出差异报告。
             with np.errstate(divide="ignore", invalid="ignore"):
                 matrix = (market.close / source).astype(np.float32)
             matrix[~(source > 0)] = np.nan
