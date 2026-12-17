@@ -521,6 +521,24 @@ def test_minute_context_live_day_filters_forming_bar(monkeypatch):
     assert ctx.history["datetime"].dt.strftime("%H:%M").to_list() == ["09:30"]
 
 
+def test_minute_context_missing_datetime_column_raises_readable_value_error(monkeypatch):
+    """分钟分区缺 datetime 列 → 可读 ValueError, 不泄漏 KeyError→500。"""
+    live_day = date(2026, 8, 25)
+    bad = _bars("600001.SH", [(10.0, 10.2, 10.3)] * 3).drop("datetime")
+    svc = _svc({live_day: bad})
+    monkeypatch.setattr(screener_module, "cn_today", lambda: live_day)
+    monkeypatch.setattr(
+        screener_module, "cn_now",
+        lambda: datetime(2026, 8, 25, 9, 30, 59, tzinfo=CN_TZ),
+    )
+    with pytest.raises(ValueError) as excinfo:
+        svc.build_strategy_context(
+            None, live_day, [], timeframe="1m",
+            current=pl.DataFrame({"symbol": ["600001.SH"]}),
+        )
+    assert "datetime" in str(excinfo.value)
+
+
 def test_minute_context_empty_store_raises_with_guidance():
     svc = _svc({})
     try:

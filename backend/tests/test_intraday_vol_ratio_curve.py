@@ -7,7 +7,9 @@
 校准来源 (生产 data/kline_minute 实测, 2026-12-04 + 2026-12-08 两天全市场):
   5578/5579 只, 11,157 个 symbol-day; 分钟 bar 结束标注 (09:30 竞价 bar 后
   09:31..15:00), elapsed=e 时已完成 bar 行号=e+1; 取各 symbol-day 累计成交量
-  占全天比例的中位数为锚点。elapsed>=240 时因子严格 1.0 (与盘后日线回测一致);
+  占全天比例的中位数为锚点。elapsed>=240 时因子严格 1.0 (折算后的 vol_ratio 与
+  盘后日线回测一致到约 1e-12 相对误差: rolling_mean 与 sum/5 浮点累加顺序差异,
+  非逐位相等);
   elapsed<5 (含 0) 置空 vol_ratio_5d 且不触发 signal_volume_surge, 避免开盘
   单笔撮合/集合竞价噪音造成断崖与假放量告警。
 """
@@ -110,6 +112,9 @@ def test_expected_cum_vol_fraction_anchors_and_endpoints():
         (0.0, None),
         (0.5, None),
         (4.9, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (float("-inf"), None),
         (5.0, 1.0 / 0.067946),
         (30.0, 1.0 / 0.232223),
         (120.0, 1.0 / 0.607829),
@@ -141,6 +146,14 @@ def test_early_open_vol_ratio_is_null_and_never_triggers_surge(tmp_path, elapsed
     assert row["vol_ratio_5d"] is None
     # 信号列沿用既有 null 语义: 下游 truth/条件均按 fill_null(False) 处理, 不触发放量
     assert row["signal_volume_surge"] is not True
+
+
+def test_non_finite_elapsed_yields_null_vol_ratio_not_silent_1x(tmp_path):
+    """NaN/±inf 时间输入不得静默按 1.0 倍率处理, 量比应为 null。"""
+    for elapsed in (float("nan"), float("inf"), float("-inf")):
+        row = _incremental(tmp_path, elapsed=elapsed, volume=500.0)
+        assert row["vol_ratio_5d"] is None
+        assert row["signal_volume_surge"] is not True
 
 
 def test_vol_ratio_at_240_and_post_close_matches_full_day(tmp_path):

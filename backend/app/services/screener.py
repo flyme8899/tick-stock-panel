@@ -451,7 +451,17 @@ class ScreenerService:
         market=None,
         cache_key: str | None = None,
     ):
-        """按调用方要求装配标准策略数据上下文，不解释策略公式。"""
+        """按调用方要求装配标准策略数据上下文，不解释策略公式。
+
+        1m 分支口径:
+        - `daily_history` (仅策略声明 META["daily_history_bars"] 时装配) 严格只含
+          as_of 之前 (T-1 及更早) 的完成态日线 enriched 窗口, 与 minute_replay 的
+          daily_history 同口径。
+        - `current` 仍由 `_load_enriched_for_date(as_of)` 装配: 实盘日保留 as_of
+          当日实时快照行 (含实时涨跌幅/成交额/换手率等展示与基础过滤字段);
+          minute_replay 的 `current` 则是纯 T-1 完成态行 (panel 的 last_prior)。
+          两者此处差异是既有行为, 已显式标注, 不声称与 minute_replay 的 current 一致。
+        """
         from app.strategy.engine import StrategyDataContext
 
         if current is None:
@@ -466,8 +476,10 @@ class ScreenerService:
             if engine is not None:
                 daily_bars = engine.minute_daily_history_bars(strategy_ids)
                 if daily_bars > 0:
-                    # 与 minute_replay 对齐: T 日盘中只给 T-1 及更早的完成态日线,
-                    # 不含 as_of 当日形成中的 enriched bar (消除线上/回测日线窗口分叉)。
+                    # 仅 daily_history 与 minute_replay 对齐: 严格 T-1 及更早的完成态
+                    # 日线窗口, 不含 as_of 当日形成中的 enriched bar。
+                    # 注意 current 仍为 as_of 实时快照行 (含实时涨跌幅/成交额等展示
+                    # 字段), 与 minute_replay 的纯 T-1 current 不同 (差异已显式标注)。
                     daily_history = self._load_enriched_history(as_of - timedelta(days=1), daily_bars)
             return StrategyDataContext(
                 asset_type=self.asset_type,
@@ -507,6 +519,7 @@ class ScreenerService:
         - 空库 / 无任何分钟分区 → 原有引导错误;
         - 缺 as_of 当日分区 (本地最新 != as_of) → 记 WARNING 并抛明确 ValueError;
         - as_of 分区存在但标的池无命中行 → 记 WARNING 返回空表 (策略自然 0 命中);
+        - 非空分钟数据缺 datetime 列 → 抛可读 ValueError (不泄漏 KeyError→500);
         - 实盘日 (as_of=今天) 只给 datetime <= now 的已完成 bar, 形成中 bar 不泄漏。
         """
         if self.asset_type != "stock":
@@ -536,6 +549,11 @@ class ScreenerService:
                 as_of.isoformat(), len(symbols),
             )
             return df
+        if "datetime" not in df.columns:
+            raise ValueError(
+                f"{as_of.isoformat()} 分钟K数据缺少 datetime 列"
+                f"（现有列: {df.columns}），无法按已完成 bar 过滤"
+            )
         # 实盘日 (as_of=今天): 只给已完成的分钟 bar (结束标注 datetime <= now),
         # 与 intraday_features 的 cutoff 契约一致; 历史日/回测分区已全天完成不裁。
         if as_of == cn_today():

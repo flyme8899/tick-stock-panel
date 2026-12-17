@@ -13,13 +13,18 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta, timezone
 
 import polars as pl
 
 from app.indicators.pipeline import compute_indicators
 from app.services.quote_service import QuoteService
-from app.tickflow.repository import DataStore, KlineRepository
+from app.tickflow.repository import (
+    _PREV_ENRICHED_REQUIRED_COLUMNS,
+    DataStore,
+    KlineRepository,
+)
 
 SYMBOL = "600001.SH"
 TODAY = date(2026, 12, 10)  # 周四
@@ -28,7 +33,7 @@ QUOTE_TS = int(datetime(TODAY.year, TODAY.month, TODAY.day, 10, 30, tzinfo=CN_TZ
 
 PREV_REQUIRED = {
     "symbol", "date", "close", "ma5", "ma10", "ma20", "ma30", "ma60",
-    "macd_dif", "macd_dea", "kdj_k", "kdj_d", "boll_upper", "boll_lower",
+    "macd_dif", "macd_dea", "kdj_k", "kdj_d",
 }
 
 
@@ -248,21 +253,177 @@ def test_get_prev_enriched_warming_guard_skips_heavy_load(tmp_path):
     df, prev_date = repo.get_prev_enriched(d2)
     assert df.is_empty() and prev_date is None
     assert calls == []  # 预热中不把 150 日重算拉进轮询线程
+    assert ("stock", d2) not in repo._prev_enriched_cache
 
 
-def test_get_prev_enriched_negative_cache_avoids_repeated_loads(tmp_path, monkeypatch):
+def test_get_prev_enriched_empty_result_not_cached_and_recovers(tmp_path, monkeypatch):
+    """空结果不得写入 prev 缓存锁死全天: 分区就绪后下一次轮询应能恢复。"""
     repo = KlineRepository(DataStore(tmp_path))
     d1, d2 = date(2026, 12, 9), date(2026, 12, 10)
     repo._enriched_history_cache = _enriched_frame([(d1, 10.0)])
     calls = {"n": 0}
+    responses = [pl.DataFrame(), _enriched_frame([(d1, 10.0)])]
 
-    def _fail_load(asset_type, target_date):
+    def _load(asset_type, target_date):
         calls["n"] += 1
-        return pl.DataFrame()
+        return responses.pop(0)
 
-    monkeypatch.setattr(repo, "_load_enriched_for_date", _fail_load)
+    monkeypatch.setattr(repo, "_load_enriched_for_date", _load)
     p1, pd1 = repo.get_prev_enriched(d2)
+    assert p1.is_empty() and pd1 == d1
+    assert ("stock", d2) not in repo._prev_enriched_cache  # 空结果不缓存
+
+    # 分区就绪: 下一次轮询重试成功并缓存非空结果
     p2, pd2 = repo.get_prev_enriched(d2)
-    assert p1.is_empty() and p2.is_empty() and pd1 == pd2 == d1
-    assert calls["n"] == 1  # 失败结果当天缓存, 6 秒轮询不重复重算
+    assert not p2.is_empty() and pd2 == d1
+    assert calls["n"] == 2
     assert ("stock", d2) in repo._prev_enriched_cache
+    # 成功结果命中缓存, 不重复加载
+    p3, pd3 = repo.get_prev_enriched(d2)
+    assert p3 is p2 and pd3 == d1
+    assert calls["n"] == 2
+
+
+def test_prev_enriched_required_columns_exclude_unused_boll():
+    required = set(_PREV_ENRICHED_REQUIRED_COLUMNS)
+    assert "boll_upper" not in required
+    assert "boll_lower" not in required
+    assert {"symbol", "date", "close", "ma5", "ma20", "ma60",
+            "macd_dif", "macd_dea", "kdj_k", "kdj_d"} <= required
+
+
+def _write_narrow_enriched_partition(tmp_path, day: date, close: float = 10.0) -> None:
+    """写 14 列窄表分区 (无指标列), 模拟磁盘 enriched 落盘格式。"""
+    narrow = _enriched_frame([(day, close)]).select([
+        "symbol", "date", "open", "high", "low", "close", "volume", "amount",
+    ])
+    part = tmp_path / "kline_daily_enriched" / f"date={day.isoformat()}" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    narrow.write_parquet(part)
+
+
+def test_get_prev_enriched_skips_150d_recompute_without_history_cache(tmp_path, monkeypatch):
+    """降级态 (历史缓存缺失/不含 target_date) 不在轮询线程同步重算 150 日。"""
+    import app.indicators.pipeline as pipeline_module
+
+    d1, d2 = date(2026, 12, 9), date(2026, 12, 10)
+    _write_narrow_enriched_partition(tmp_path, d1)
+
+    for history in (None, _enriched_frame([(date(2026, 12, 1), 10.0)])):
+        repo = KlineRepository(DataStore(tmp_path))
+        repo._enriched_history_cache = history
+        calls: list = []
+        orig = pipeline_module.compute_indicators
+
+        def _spy(df, *args, _calls=calls, _orig=orig, **kwargs):
+            _calls.append(1)
+            return _orig(df, *args, **kwargs)
+
+        monkeypatch.setattr(pipeline_module, "compute_indicators", _spy)
+        df, prev_date = repo.get_prev_enriched(d2)
+        assert df.is_empty()
+        assert prev_date == d1
+        assert calls == []  # 未触发 150 日全市场重算
+        assert ("stock", d2) not in repo._prev_enriched_cache
+        monkeypatch.setattr(pipeline_module, "compute_indicators", orig)
+
+
+def test_get_prev_enriched_recompute_uses_needed_columns(tmp_path, monkeypatch):
+    """历史缓存覆盖 target_date 但缺指标列时, 重算只请求所需指标列。"""
+    import app.indicators.pipeline as pipeline_module
+
+    d1, d2 = date(2026, 12, 9), date(2026, 12, 10)
+    _write_narrow_enriched_partition(tmp_path, d1)
+    repo = KlineRepository(DataStore(tmp_path))
+    repo._enriched_history_cache = _enriched_frame([(d1, 10.0)]).select([
+        "symbol", "date", "open", "high", "low", "close", "volume", "amount",
+    ])
+    orig = pipeline_module.compute_indicators
+    seen_needed: list = []
+
+    def _spy(df, needed=None, *args, **kwargs):
+        seen_needed.append(needed)
+        return orig(df, *args, needed=needed, **kwargs)
+
+    monkeypatch.setattr(pipeline_module, "compute_indicators", _spy)
+    df, prev_date = repo.get_prev_enriched(d2)
+    assert prev_date == d1
+    assert not df.is_empty()
+    assert seen_needed == [set(_PREV_ENRICHED_REQUIRED_COLUMNS)]
+
+
+def test_refresh_enriched_impl_invalidates_prev_cache_on_exit(tmp_path, monkeypatch):
+    """刷新窗口内写入的 prev 基准缓存必须在 _refresh_enriched_impl 结束时失效。"""
+    repo = KlineRepository(DataStore(tmp_path))
+    d2, d3 = date(2026, 12, 9), date(2026, 12, 10)
+    stale = (_enriched_frame([(d2, 10.0)]), d2)
+
+    def _racing_latest():
+        # 模拟刷新进行中并发轮询把旧基准写进缓存 (开始时的失效已跑过)
+        repo._prev_enriched_cache[("stock", d3)] = stale
+        return d3  # 该日分区不存在 → target_parquet 缺失提前 return
+
+    monkeypatch.setattr(repo, "_latest_enriched_date_duckdb", _racing_latest)
+    repo._refresh_enriched_impl()
+    assert repo._prev_enriched_cache == {}
+
+
+def test_flush_live_enriched_falls_back_when_prev_baseline_mismatches_live_agg(
+    tmp_path, monkeypatch, caplog,
+):
+    """T-1 缺失退到 T-2 导致 prev_date 与 live_agg 基准不一致 → WARNING + 全量回退。"""
+    import app.services.quote_service as qs_module
+    import app.tickflow.repository as repo_module
+    from app.indicators import pipeline as pipeline_module
+
+    monkeypatch.setattr(qs_module, "cn_today", lambda: TODAY)
+    monkeypatch.setattr(repo_module, "cn_today", lambda: TODAY)
+    monkeypatch.setattr(
+        pipeline_module, "attach_deviation_columns_today",
+        lambda df, *args, **kwargs: df,
+    )
+
+    repo = _build_repo(tmp_path)
+    prev_day = _history_bars()["date"].max()
+    t_minus_2 = sorted(_trading_days_ending_before(TODAY), reverse=True)[1]
+    assert repo._live_agg_cache_date == prev_day
+    # 模拟 T-1 分区缺失: prev 只能退到 T-2, 与 live_agg 的 T-1 基准不一致
+    repo._enriched_history_cache = repo._enriched_history_cache.filter(
+        pl.col("date") < prev_day
+    )
+    repo._enriched_cache = None
+    repo._enriched_cache_date = None
+    prev_df, prev_date = repo.get_prev_enriched(TODAY)
+    assert prev_date == t_minus_2 and not prev_df.is_empty()
+
+    bars = _history_bars()
+    cols = ["symbol", "date", "open", "high", "low", "close", "volume", "amount"]
+    for part in bars.select(cols).partition_by("date"):
+        day = part["date"][0]
+        out = tmp_path / "kline_daily" / f"date={day.isoformat()}" / "part.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        part.write_parquet(out)
+
+    full_calls: list[int] = []
+    orig_compute_enriched = pipeline_module.compute_enriched
+
+    def _spy_compute_enriched(*args, **kwargs):
+        full_calls.append(1)
+        return orig_compute_enriched(*args, **kwargs)
+
+    def _fail_incremental(*args, **kwargs):
+        raise AssertionError("基准日不一致时不得走增量路径")
+
+    monkeypatch.setattr(pipeline_module, "compute_enriched", _spy_compute_enriched)
+    monkeypatch.setattr(pipeline_module, "compute_enriched_today", _fail_incremental)
+
+    qs = QuoteService()
+    qs._repo = repo
+    quote_extra = pl.DataFrame({"symbol": [SYMBOL], "prev_close": [10.0]})
+    with caplog.at_level(logging.WARNING, logger="app.services.quote_service"):
+        qs._flush_live_enriched(_today_ohlcv(11.0), quote_extra=quote_extra)
+
+    assert full_calls, "基准日不一致时必须回退全量计算"
+    assert any("不一致" in r.getMessage() for r in caplog.records)
+    latest, latest_date = repo.get_enriched_latest()
+    assert latest_date == TODAY and not latest.is_empty()

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import time
 import uuid
@@ -2142,7 +2143,9 @@ def compute_enriched_single(daily_for_symbol: pl.DataFrame) -> pl.DataFrame:
 # 2026-12-08 (5579 只), 共 11,157 个 symbol-day。分钟 bar 结束标注 (09:30 竞价 bar
 # + 09:31..11:30 / 13:01..15:00): elapsed_minutes=e 时已完成 bar 行号=e+1,
 # 取各 symbol-day 累计成交量 / 全天成交量 的中位数为锚点, 分段线性插值。
-# elapsed >= 240 严格 1.0 (= 全天量, 与盘后日线回测 100% 一致):
+# elapsed >= 240 严格 1.0 (= 全天量); 折算后的 vol_ratio_5d 与盘后日线回测
+# 一致到约 1e-12 相对误差 (日线 rolling_mean(5) 与本路径 sum/5 浮点累加顺序差异,
+# 不是逐位相等):
 #   - 旧线性 240/e 在 09:35(e=5) 高估 ~3.26 倍、09:45(e=15) ~2.30 倍、
 #     10:00(e=30) ~1.86 倍、10:30(e=60) ~1.44 倍、11:30/13:00(e=120) ~1.22 倍。
 _INTRADAY_CUM_VOL_ANCHORS: tuple[tuple[float, float], ...] = (
@@ -2182,12 +2185,16 @@ def expected_cum_vol_fraction(elapsed_minutes: float) -> float:
 def vol_ratio_time_factor(elapsed_minutes: float | None) -> float | None:
     """盘中量比折算因子: 部分量 → 全天量级。
 
-    None (盘后/时间不可用) 或 >=240 → 1.0 (volume 已是全天量, 与日线回测一致);
+    None (盘后/时间不可用) 或 >=240 → 1.0 (volume 已是全天量; 折算结果与日线回测
+    一致到约 1e-12 相对误差, rolling_mean 与 sum/5 浮点累加顺序差异, 非逐位相等);
+    NaN/±inf 等非有限值 → None (时间不可信, 不静默按 1.0 处理, 量比置空);
     <5 (含 0, 开盘极早期) → None (调用方置空 vol_ratio_5d, 不折算/不触发放量);
     其余 → 1.0 / expected_cum_vol_fraction(elapsed_minutes)。
     """
     if elapsed_minutes is None:
         return 1.0
+    if not math.isfinite(elapsed_minutes):
+        return None
     if elapsed_minutes >= 240.0:
         return 1.0
     if elapsed_minutes < _INTRADAY_VOL_RATIO_MIN_ELAPSED_MINUTES:
@@ -2219,7 +2226,9 @@ def compute_enriched_today(
         instruments:    维表 (涨跌停/换手率需要)
         elapsed_minutes: 当日已交易分钟数(用于标准量比的时间折算)。
             None 表示不折算(盘后或时间不可用, 此时 volume 已是全天量);
-            >=240 折算因子严格 1.0 (与日线回测一致);
+            NaN/±inf 非有限值 → 时间不可信, vol_ratio_5d 置空 (不按 1.0 折算);
+            >=240 折算因子严格 1.0 (与日线回测一致到约 1e-12 相对误差:
+            rolling_mean 与 sum/5 浮点累加顺序差异, 非逐位相等);
             0~<5 为开盘极早期保护 (vol_ratio_5d 置空, 不触发 signal_volume_surge);
             其余按 A 股 U 型日内累计成交量曲线 expected_cum_vol_fraction 折算。
 

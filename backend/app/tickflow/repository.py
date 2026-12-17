@@ -85,7 +85,6 @@ _PREV_ENRICHED_REQUIRED_COLUMNS = (
     "symbol", "date", "close",
     "ma5", "ma10", "ma20", "ma30", "ma60",
     "macd_dif", "macd_dea", "kdj_k", "kdj_d",
-    "boll_upper", "boll_lower",
 )
 
 
@@ -734,6 +733,10 @@ class KlineRepository:
             logger.info("enriched refresh done fallback (%.2fs)", time.perf_counter() - started)
         except Exception as e:  # noqa: BLE001
             logger.warning("enriched 缓存刷新失败: %s", e)
+        finally:
+            # 刷新窗口内并发轮询可能把旧基准写回 prev 缓存; 结束时再失效一次,
+            # 避免新分区/新 T-1 就绪后仍沿用刷新前解析的基准直到下次刷新。
+            self._invalidate_prev_enriched_cache()
 
     def _restore_missing_latest_rows(
         self,
@@ -1297,14 +1300,19 @@ class KlineRepository:
 
         顺序: 完整历史缓存 → 最新日缓存(日期匹配) → 磁盘分区(若含完整指标) →
         磁盘窄表按近 150 自然日即时重算指标。全部失败返回空表 (调用方走全量回退)。
+        降级重算仅当历史缓存已覆盖 target_date 时执行 (见下), 避免预热缺失/降级态
+        在 6 秒轮询线程反复触发 150 日全市场重算。
         """
         required = set(_PREV_ENRICHED_REQUIRED_COLUMNS)
+        history_has_target = False
         if asset_type == "stock":
             hist = self._enriched_history_cache
             if hist is not None and not hist.is_empty() and "date" in hist.columns:
                 sub = hist.filter(pl.col("date") == target_date)
-                if not sub.is_empty() and required <= set(sub.columns):
-                    return sub
+                if not sub.is_empty():
+                    history_has_target = True
+                    if required <= set(sub.columns):
+                        return sub
         cache, cache_date = {
             "stock": (self._enriched_cache, self._enriched_cache_date),
             "etf": (self._etf_enriched_cache, self._etf_enriched_cache_date),
@@ -1338,6 +1346,15 @@ class KlineRepository:
             if not df.is_empty():
                 return df.filter(pl.col("date") == target_date) if "date" in df.columns else df
         # 窄表 (14 列) 无指标: 读近 150 自然日窗口重算完整指标, 只取目标日
+        # 轮询线程保护: 历史缓存缺失或不含 target_date 的降级态 (预热失败/缓存被清)
+        # 直接跳过同步重算, 返回空表交给调用方既有全量回退; 否则 6 秒轮询每轮都会
+        # 重跑 150 日全市场 compute_indicators, 卡死轮询线程。
+        if asset_type == "stock" and not history_has_target:
+            logger.warning(
+                "prev enriched 跳过 150 日重算 (%s %s): 历史缓存未覆盖该日, 返回空表",
+                asset_type, target_date,
+            )
+            return pl.DataFrame()
         try:
             from app.indicators.pipeline import compute_indicators, enriched_recompute_columns
 
@@ -1352,7 +1369,10 @@ class KlineRepository:
             hist = guarded_collect(lf.select(cols), priority="background")
             if hist.is_empty():
                 return pl.DataFrame()
-            return compute_indicators(hist).filter(pl.col("date") == target_date)
+            # 只算 prev_enriched 真正需要的指标列 (及其依赖闭包), 控制重算成本。
+            return compute_indicators(
+                hist, needed=set(_PREV_ENRICHED_REQUIRED_COLUMNS),
+            ).filter(pl.col("date") == target_date)
         except Exception as e:  # noqa: BLE001
             logger.warning("prev enriched 指标重算失败 (%s %s): %s", asset_type, target_date, e)
             return pl.DataFrame()
@@ -1375,8 +1395,9 @@ class KlineRepository:
 
         盘中 `_flush_live_enriched` 的 T-1 基准: `_enriched_cache` 每轮 flush 后会变成
         今天, 不能再拿它当"昨天"; 本方法始终以 `< before_date` 的最近分区/历史为准,
-        并按 (asset_type, before_date) 缓存 —— 6 秒轮询命中内存, 不重读 Parquet;
-        before_date 跨日后 key 变化, 自动切换到新的 T-1。
+        并按 (asset_type, before_date) 缓存非空结果 —— 6 秒轮询命中内存, 不重读 Parquet;
+        before_date 跨日后 key 变化, 自动切换到新的 T-1。空结果不写缓存: 避免分区
+        尚未就绪/降级时按负缓存锁死全天, 后续分区就绪后下一次轮询可自动恢复。
         """
         key = (asset_type, before_date)
         with self._prev_enriched_lock:
@@ -1401,10 +1422,10 @@ class KlineRepository:
                 "prev enriched 不可用 (%s, before=%s, prev_date=%s): 本轮回落全量计算",
                 asset_type, before_date, prev_date,
             )
+            return df, prev_date
         result = (df, prev_date)
         with self._prev_enriched_lock:
-            # 丢弃同资产其它 before_date 的旧基准 (跨日切换), 并缓存本轮结果
-            # (含空结果, 避免每个 6 秒轮询重复重读/重算失败)
+            # 丢弃同资产其它 before_date 的旧基准 (跨日切换), 并缓存本轮非空结果
             for k in [k for k in self._prev_enriched_cache if k != key and k[0] == asset_type]:
                 self._prev_enriched_cache.pop(k, None)
             self._prev_enriched_cache[key] = result
