@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import polars as pl
 import pytest
@@ -92,6 +93,19 @@ def test_holdings_scope_resolves_lots_and_updates_after_mtime_change(monkeypatch
     lots_domain.delete_one(tmp_path, "lot_d")
     events = eng.evaluate(df)
     assert "300750.SZ" not in {e["symbol"] for e in events}
+
+
+def test_holdings_scope_reloads_when_lot_symbol_edited_in_place(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    lots_domain.save_one(tmp_path, _lot("lot_edit", "600000.SH"))
+    eng = MonitorRuleEngine()
+    eng.set_rules([_holdings_rule(rid="r_holdings_edit")])
+    df = _stock_df()
+    assert {e["symbol"] for e in eng.evaluate(df)} == {"600000.SH"}
+
+    time.sleep(0.02)  # 确保 mtime_ns 变化
+    lots_domain.save_one(tmp_path, _lot("lot_edit", "300750.SZ"))
+    assert {e["symbol"] for e in eng.evaluate(df)} == {"300750.SZ"}
 
 
 def test_empty_holdings_scope_fails_closed_and_warns_once(monkeypatch, tmp_path, caplog):

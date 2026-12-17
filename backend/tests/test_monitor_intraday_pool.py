@@ -197,6 +197,30 @@ def test_list_rules_runtime_warning_uses_resolved_union_and_exposes_count(monkey
     assert by_id["r_warn_holdings"]["resolved_symbol_count"] == 2
 
 
+def test_resolved_counts_filter_dynamic_symbols_by_asset_type(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(
+        "app.services.kline_sync.intraday_monitor_support",
+        lambda capset: {"available": True, "source": "minute_batch", "max_symbols": 1, "reason": "ok"},
+    )
+    repo = MagicMock()
+    repo.store.data_dir = tmp_path
+    repo.resolve_asset_type.side_effect = lambda s: "etf" if s.startswith("51") else "stock"
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    lots_domain.save_one(tmp_path, _lot("lot_mix_etf", "510300.SH"))
+    lots_domain.save_one(tmp_path, _lot("lot_mix_stk", "600000.SH"))
+
+    rule = _rule("r_mixed_holdings", scope="holdings")
+    # 若 ETF 持仓被计入 stock 规则标的池, 并集 2 > 1 会被 400 拒绝
+    resp = monitor_rules_api.save_rule(monitor_rules_api.RuleModel(**rule), req)
+    assert resp["ok"] is True
+
+    listed = monitor_rules_api.list_rules(req)
+    row = next(r for r in listed["rules"] if r["id"] == "r_mixed_holdings")
+    assert row["resolved_symbol_count"] == 1
+    assert "runtime_warning" not in row
+
+
 # ── 前置 B: API 路径超限不静默返回空, 优先保留 symbols 规则 ──
 
 def test_quote_service_api_overflow_keeps_symbols_scope_and_logs_once(
@@ -279,6 +303,61 @@ def test_quote_service_api_overflow_keeps_symbols_scope_and_logs_once(
     with caplog.at_level(logging.WARNING, logger="app.services.quote_service"):
         service._inject_intraday_signals(enriched, engine, asset_type="stock")
     assert [r for r in caplog.records if "超限" in r.getMessage()] == []
+
+
+def test_quote_service_filters_dynamic_pool_to_current_asset_universe(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    lots_domain.save_one(tmp_path, _lot("lot_q_etf", "510300.SH"))
+    lots_domain.save_one(tmp_path, _lot("lot_q_stk", "600000.SH"))
+    rule = _rule("r_mixed_quote", scope="holdings")
+    engine = MonitorRuleEngine()
+    engine.set_data_dir(tmp_path)
+    engine.set_rules([rule])
+
+    service = qs.QuoteService()
+    service._repo = SimpleNamespace(get_minute_batch=lambda syms, d: pl.DataFrame())
+    service._app_state = SimpleNamespace(
+        minute_refresh=SimpleNamespace(is_healthy=lambda: False),
+        capabilities=None,
+    )
+    captured: dict = {}
+    fetched: list[list[str]] = []
+    service._intraday_signal_evaluator = SimpleNamespace(
+        evaluate=lambda minute_df, **kw: (
+            captured.update(kw),
+            (
+                [{"symbol": "600000.SH", "signal_intraday_avg_cross_up": True}]
+                if "600000.SH" in kw["symbols"] else []
+            ),
+        )[1],
+        inject=IntradaySignalEvaluator.inject,
+    )
+    service._intraday_signal_bucket = {}
+    monkeypatch.setattr(
+        "app.services.kline_sync.intraday_monitor_support",
+        lambda capset: {"available": True, "source": "minute_batch", "max_symbols": 1, "reason": "ok"},
+    )
+
+    def fake_fetch(symbols, capset, *, now=None):
+        fetched.append(list(symbols))
+        return pl.DataFrame({
+            "symbol": list(symbols),
+            "datetime": [datetime(2026, 7, 17, 9, 31)] * len(symbols),
+        })
+
+    monkeypatch.setattr("app.services.kline_sync.fetch_intraday_monitor_batch", fake_fetch)
+    enriched = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "close": [10.0],
+        "change_pct": [0.01],
+        "prev_close": [9.9],
+    })
+    out = service._inject_intraday_signals(enriched, engine, asset_type="stock")
+    # ETF 持仓 510300.SH 不应挤占 stock 池 (限额 1) 导致 600000.SH 被截断
+    assert fetched == [["600000.SH"]]
+    assert captured["symbols"] == {"600000.SH"}
+    events = engine.evaluate(out)
+    assert [(e["rule_id"], e["symbol"]) for e in events] == [("r_mixed_quote", "600000.SH")]
 
 
 def test_fetch_intraday_monitor_batch_truncates_instead_of_returning_empty(monkeypatch, caplog):

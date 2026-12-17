@@ -284,8 +284,8 @@ class QuoteService:
         self._index_quotes_cache: pl.DataFrame | None = None
         self._intraday_signal_evaluator = IntradaySignalEvaluator()
         self._intraday_signal_bucket: dict[str, str] = {}
-        # 分时标的池超限告警去重键: (asset_type, total, limit)
-        self._intraday_overflow_warned: set[tuple[str, int, int]] = set()
+        # 分时标的池超限告警去重键: (asset_type, total, limit, kept)
+        self._intraday_overflow_warned: set[tuple[str, int, int, tuple[str, ...]]] = set()
         # 午休/收盘最终同步状态: 到边界后必须成功拉取一版行情, 再进入休盘态。
         self._final_sync_done: set[tuple[date, str]] = set()
         self._final_sync_failed: dict[tuple[date, str], str] = {}
@@ -1548,6 +1548,16 @@ class QuoteService:
             priority = sorted(symbols)
         else:
             return enriched
+        if symbols and "symbol" in enriched.columns:
+            # 动态作用域 (持仓批次/自选分组) 可能混有其他资产类型标的;
+            # 只保留当前资产类型快照里真实存在的标的, 避免跨资产挤占配额。
+            universe = {
+                str(symbol)
+                for symbol in enriched["symbol"].to_list()
+                if symbol is not None
+            }
+            symbols = symbols & universe
+            priority = [symbol for symbol in priority if symbol in universe]
         if not symbols:
             return enriched
 
@@ -1591,7 +1601,9 @@ class QuoteService:
                 # 给动态范围 (watchlist_group/holdings), 超出部分截断并告警。
                 kept = priority[:limit]
                 dropped = len(symbols) - len(kept)
-                self._warn_intraday_pool_overflow(asset_type, len(symbols), limit, dropped)
+                self._warn_intraday_pool_overflow(
+                    asset_type, len(symbols), limit, kept, dropped,
+                )
                 symbols = set(kept)
             minute_df = fetch_intraday_monitor_batch(sorted(symbols), capset, now=now)
         prev_close: dict[str, float] = {}
@@ -1629,14 +1641,19 @@ class QuoteService:
         return self._intraday_signal_evaluator.inject(enriched, signals)
 
     def _warn_intraday_pool_overflow(
-        self, asset_type: str, total: int, limit: int, dropped: int,
+        self,
+        asset_type: str,
+        total: int,
+        limit: int,
+        kept: list[str],
+        dropped: int,
     ) -> None:
-        """分时标的池超限告警 (同一 asset_type/总量/上限 仅记一次)。"""
+        """分时标的池超限告警 (同一 asset_type/总量/上限/保留集 仅记一次)。"""
         warned = getattr(self, "_intraday_overflow_warned", None)
         if warned is None:
             warned = set()
             self._intraday_overflow_warned = warned
-        key = (asset_type, total, limit)
+        key = (asset_type, total, limit, tuple(kept))
         if key in warned:
             return
         warned.add(key)

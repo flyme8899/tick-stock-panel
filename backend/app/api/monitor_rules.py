@@ -55,6 +55,34 @@ def _sync_engine(request: Request) -> None:
         engine.set_rules(rules)
 
 
+def _resolved_rule_symbols(rule: dict, data_dir: Path, repo) -> set[str]:
+    """解析规则当前成员并按资产类型过滤动态作用域 (自选分组/持仓批次)。
+
+    持仓批次文件不存资产类型, 可能混有 ETF 标的; 若直接计入 stock 规则的分时
+    标的池, 会挤占配额甚至把有效 stock 标的截断。symbols 作用域维持原样。
+    """
+    from app.strategy.monitor import resolve_rule_symbols
+
+    resolved = resolve_rule_symbols(rule, data_dir)
+    if rule.get("scope") not in {"watchlist_group", "holdings"}:
+        return resolved
+    asset_type = str(rule.get("asset_type") or "stock")
+    if asset_type not in ("stock", "etf") or repo is None:
+        return resolved
+    filtered: set[str] = set()
+    for symbol in resolved:
+        try:
+            kind = repo.resolve_asset_type(symbol)
+        except Exception:  # noqa: BLE001 — 无法判定时不要误删标的
+            filtered.add(symbol)
+            continue
+        if not isinstance(kind, str) or kind not in ("stock", "etf", "index"):
+            filtered.add(symbol)
+        elif kind == asset_type:
+            filtered.add(symbol)
+    return filtered
+
+
 # ── Pydantic 模型 ───────────────────────────────────────
 class ConditionModel(BaseModel):
     field: str
@@ -225,7 +253,6 @@ def list_rules(request: Request):
         for r in monitor_rules.load_all(data_dir)
     ]
     from app.services.kline_sync import intraday_monitor_support
-    from app.strategy.monitor import resolve_rule_symbols
 
     support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
     intraday_rules = [
@@ -236,7 +263,7 @@ def list_rules(request: Request):
     resolved_by_rule: dict[str, set[str]] = {}
     for rule in rules:
         if rule.get("scope") in {"symbols", "watchlist_group", "holdings"}:
-            resolved = resolve_rule_symbols(rule, data_dir)
+            resolved = _resolved_rule_symbols(rule, data_dir, repo)
             resolved_by_rule[rule["id"]] = resolved
             rule["resolved_symbol_count"] = len(resolved)
     pooled_symbols = {
@@ -250,7 +277,7 @@ def list_rules(request: Request):
     elif len(pooled_symbols) > int(support["max_symbols"]):
         runtime_warning = (
             f"分时监听标的池已超限: {len(pooled_symbols)}/{support['max_symbols']}"
-            "（优先保留指定标的规则，动态范围超出部分已截断）"
+            "（本地分钟源可用时不受限；API 回落时优先保留指定标的规则，动态范围超出部分将截断）"
         )
     if runtime_warning:
         for rule in intraday_rules:
@@ -353,20 +380,20 @@ def save_rule(req: RuleModel, request: Request):
             raise HTTPException(status_code=400, detail="所选指数未加入实时指数池, 请先在实时监控设置中启用")
     if rule.get("enabled", True) and uses_intraday_signals(rule):
         from app.services.kline_sync import intraday_monitor_support
-        from app.strategy.monitor import resolve_rule_symbols
 
         support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
         if not support["available"]:
             raise HTTPException(status_code=403, detail=str(support["reason"]))
         data_dir = _data_dir(request)
-        symbols = set(resolve_rule_symbols(rule, data_dir))
+        repo = request.app.state.repo
+        symbols = set(_resolved_rule_symbols(rule, data_dir, repo))
         for saved in monitor_rules.load_all(data_dir):
             if (
                 saved.get("id") != rule.get("id")
                 and saved.get("enabled", True)
                 and uses_intraday_signals(saved)
             ):
-                symbols.update(resolve_rule_symbols(saved, data_dir))
+                symbols.update(_resolved_rule_symbols(saved, data_dir, repo))
         max_symbols = int(support["max_symbols"])
         if len(symbols) > max_symbols:
             raise HTTPException(
