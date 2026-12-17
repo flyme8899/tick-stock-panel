@@ -229,6 +229,64 @@ def test_metrics_indicator_failure_keeps_row(monkeypatch):
     assert "roe" not in df.columns
 
 
+def _metrics_with_indicators(monkeypatch, indicators: list[dict]) -> dict:
+    fake = _FakeFinClient(
+        statements={"income": [_INCOME_ROW]},
+        indicators={"2026-2": [{"ability": "growth", "indicators": indicators}]},
+        valuations=[{"thscode": "600519.SH", "pb_mrq": 6.455055}],
+        prices=[{"thscode": "600519.SH", "last_price": 1297.4}],
+    )
+    provider = _provider_with(monkeypatch, fake)
+    return provider.get_financials("metrics", ["600519.SH"], latest_only=True).to_dicts()[0]
+
+
+def test_metrics_documented_yoy_aliases_map_to_canonical(monkeypatch):
+    """扶摇官方文档的无前缀 YoY index_id 别名 → revenue_yoy / net_income_yoy。"""
+    row = _metrics_with_indicators(monkeypatch, [
+        {"index_id": "operating_income_yoy_growth_ratio", "value": "12.5000"},
+        {"index_id": "net_profit_yoy_growth_ratio", "value": "18.2500"},
+    ])
+    assert row["revenue_yoy"] == pytest.approx(12.5)
+    assert row["net_income_yoy"] == pytest.approx(18.25)
+    # 别名键不原样残留为扩展列
+    assert "operating_income_yoy_growth_ratio" not in row
+    assert "net_profit_yoy_growth_ratio" not in row
+
+
+def test_metrics_measured_yoy_index_ids_still_map(monkeypatch):
+    """既有实测 calculate_* 前缀映射保持不变。"""
+    row = _metrics_with_indicators(monkeypatch, [
+        {"index_id": "calculate_operating_income_yoy_growth_ratio", "value": "9.5"},
+        {"index_id": "calculate_parent_holder_net_profit_yoy_growth_ratio", "value": "7.75"},
+    ])
+    assert row["revenue_yoy"] == pytest.approx(9.5)
+    assert row["net_income_yoy"] == pytest.approx(7.75)
+
+
+@pytest.mark.parametrize(
+    "indicators",
+    [
+        [
+            {"index_id": "calculate_operating_income_yoy_growth_ratio", "value": "9.5"},
+            {"index_id": "operating_income_yoy_growth_ratio", "value": "12.5"},
+            {"index_id": "calculate_parent_holder_net_profit_yoy_growth_ratio", "value": "7.75"},
+            {"index_id": "net_profit_yoy_growth_ratio", "value": "18.25"},
+        ],
+        [
+            {"index_id": "operating_income_yoy_growth_ratio", "value": "12.5"},
+            {"index_id": "calculate_operating_income_yoy_growth_ratio", "value": "9.5"},
+            {"index_id": "net_profit_yoy_growth_ratio", "value": "18.25"},
+            {"index_id": "calculate_parent_holder_net_profit_yoy_growth_ratio", "value": "7.75"},
+        ],
+    ],
+)
+def test_metrics_yoy_conflict_resolution_is_deterministic(monkeypatch, indicators):
+    """同一响应两键并存时: 实测 calculate_* 优先, 与指标排列顺序无关。"""
+    row = _metrics_with_indicators(monkeypatch, indicators)
+    assert row["revenue_yoy"] == pytest.approx(9.5)
+    assert row["net_income_yoy"] == pytest.approx(7.75)
+
+
 def test_metrics_skips_symbol_without_income(monkeypatch):
     fake = _FakeFinClient(statements={"income": []})
     provider = _provider_with(monkeypatch, fake)

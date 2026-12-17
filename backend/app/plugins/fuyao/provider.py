@@ -931,7 +931,17 @@ class FuyaoProvider:
         "calculate_parent_holder_net_profit_yoy_growth_ratio": "net_income_yoy",
         "operating_cash_flow_net_divide_income": "operating_cash_to_revenue",
         "inventory_turnover_ratio": "inventory_turnover",
+        # 官方文档里的无前缀 YoY 别名 (同一 canonical; 实测带 calculate_ 前缀的键优先,
+        # 见 _METRICS_DOC_ALIASES)。不改变上面既有映射。
+        "operating_income_yoy_growth_ratio": "revenue_yoy",
+        "net_profit_yoy_growth_ratio": "net_income_yoy",
     }
+    # 只作兜底的文档别名: 同一响应里若有非别名键 (实测 calculate_* 等) 已给出同一
+    # canonical 字段, 以非别名键为准, 与指标返回顺序无关。
+    _METRICS_DOC_ALIASES = frozenset({
+        "operating_income_yoy_growth_ratio",
+        "net_profit_yoy_growth_ratio",
+    })
 
     def get_financials(
         self,
@@ -1030,6 +1040,8 @@ class FuyaoProvider:
                 except FuyaoError as e:
                     logger.warning("扶摇指标 %s %s 失败: %s", sym, report, e)
                     abilities = []
+                # 同一响应内同一 index_id 多次出现时后值覆盖前值 (与旧行为一致)。
+                observed: dict[str, float] = {}
                 for ability in abilities:
                     for ind in ability.get("indicators") or []:
                         index_id = ind.get("index_id")
@@ -1037,7 +1049,17 @@ class FuyaoProvider:
                             continue
                         value = _to_float(ind.get("value"))
                         if value is not None:
-                            row[self._METRICS_FIELD_MAP.get(index_id, index_id)] = value
+                            observed[str(index_id)] = value
+                # 先写实测/主键, 再用文档别名补缺: 两键并存时结果确定且以实测为准,
+                # 与指标返回顺序无关。
+                for index_id, value in observed.items():
+                    if index_id in self._METRICS_DOC_ALIASES:
+                        continue
+                    row[self._METRICS_FIELD_MAP.get(index_id, index_id)] = value
+                for index_id, value in observed.items():
+                    if index_id not in self._METRICS_DOC_ALIASES:
+                        continue
+                    row.setdefault(self._METRICS_FIELD_MAP[index_id], value)
             rows_out.append(row)
         return pl.DataFrame(rows_out) if rows_out else pl.DataFrame()
 
