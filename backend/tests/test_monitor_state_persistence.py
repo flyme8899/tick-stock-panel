@@ -140,6 +140,20 @@ def test_missing_state_file_starts_empty_without_warning(tmp_path, caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+def test_invalid_utf8_state_warns_and_starts_empty(tmp_path, caplog):
+    from app.services import monitor_state
+
+    path = monitor_state.state_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe\x00not-utf8")
+
+    engine = MonitorRuleEngine()
+    with caplog.at_level(logging.WARNING, logger="app.services.monitor_state"):
+        assert engine.load_state(path) == 0
+    assert engine._last_fire == {}
+    assert any(r.levelno >= logging.WARNING for r in caplog.records)
+
+
 def test_set_rules_prunes_deleted_rule_keys(tmp_path):
     from app.services import monitor_state
 
@@ -411,8 +425,8 @@ def test_filtered_event_does_not_mark_state_dirty(tmp_path, monkeypatch):
 
     monkeypatch.setattr("app.strategy.monitor.annotate_strategy_push", lambda *a, **k: None)
     assert eng.evaluate(_price_df()) == []
-    # _last_fire 已在写入点记录，但事件被过滤未 emit → 不应置 dirty
-    assert ("r_strat", "600000.SH", "buy_signal") in eng._last_fire
+    # 事件被过滤未 emit → 不得记录冷却键，也不得置 dirty
+    assert ("r_strat", "600000.SH", "buy_signal") not in eng._last_fire
     assert eng._state_dirty is False
     assert eng.flush_state(tmp_path / "filtered_state.json") is False
     assert not (tmp_path / "filtered_state.json").exists()
@@ -431,7 +445,9 @@ class _EtfRepo:
             return pl.DataFrame(), None
         return (
             pl.DataFrame({
-                "symbol": ["510300.SH"], "close": [4.2], "change_pct": [0.012],
+                "symbol": ["510300.SH", "159915.SZ"],
+                "close": [4.2, 2.5],
+                "change_pct": [0.012, -0.01],
             }),
             self.etf_date,
         )
@@ -487,8 +503,44 @@ def test_quote_service_does_not_flush_when_append_many_fails(tmp_path):
 
     broadcast = _run_quote_service_monitors(tmp_path, engine, _boom)
     assert broadcast  # 告警已在内存中广播（不因落盘失败丢失）
-    assert engine._state_dirty is True
+    # 未成功落盘的告警不得记录冷却（下一轮可重试，fail-open on duplicates）
+    assert ("etf_px", "510300.SH", "price") not in engine._last_fire
+    assert engine._state_dirty is False
     assert not path.exists()
+
+
+def test_failed_append_alert_retries_next_round_without_suppression(tmp_path):
+    """上一轮落盘失败的告警，下一轮成功落盘时不得被未持久化的冷却键压掉。"""
+    from app.services import monitor_state
+
+    path = monitor_state.state_path(tmp_path)
+    engine = MonitorRuleEngine()
+    engine.load_state(path)
+    rule_a = _etf_rule()
+    rule_b = _etf_rule(
+        id="etf_px_b", name="ETF 价格提醒 B",
+        symbols=["159915.SZ"],
+        conditions=[{"field": "close", "op": ">=", "value": 2.0}],
+    )
+    engine.set_rules([rule_a])
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("disk full")
+
+    _run_quote_service_monitors(tmp_path, engine, _boom)
+    assert ("etf_px", "510300.SH", "price") not in engine._last_fire
+    assert not path.exists()
+
+    engine.set_rules([rule_a, rule_b])
+    appended: list[dict] = []
+    _run_quote_service_monitors(
+        tmp_path, engine, lambda _data_dir, evs: appended.extend(evs),
+    )
+    # A 未被未落盘的冷却键压掉，和 B 一起重试并成功落盘
+    assert sorted(ev["rule_id"] for ev in appended) == ["etf_px", "etf_px_b"]
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert "etf_px\x1f510300.SH\x1fprice" in payload["last_fire"]
+    assert "etf_px_b\x1f159915.SZ\x1fprice" in payload["last_fire"]
 
 
 def test_quote_service_flushes_after_append_many_succeeds(tmp_path):
@@ -515,3 +567,29 @@ def test_quote_service_flushes_after_append_many_succeeds(tmp_path):
     assert restarted.evaluate(pl.DataFrame({
         "symbol": ["510300.SH"], "close": [4.2], "change_pct": [0.012],
     }), asset_type="etf") == []
+
+
+def test_flush_save_failure_restores_dirty(tmp_path, monkeypatch):
+    from app.services import monitor_state
+
+    path = monitor_state.state_path(tmp_path)
+    engine = MonitorRuleEngine()
+    engine.load_state(path)
+    engine.set_rules([_price_rule()])
+    assert len(engine.evaluate(_price_df())) == 1
+    assert engine._state_dirty is True
+
+    original_save = monitor_state.save
+
+    def _boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(monitor_state, "save", _boom)
+    assert engine.flush_state() is False
+    assert engine._state_dirty is True
+    assert not path.exists()
+
+    monkeypatch.setattr(monitor_state, "save", original_save)
+    assert engine.flush_state() is True
+    assert engine._state_dirty is False
+    assert path.exists()

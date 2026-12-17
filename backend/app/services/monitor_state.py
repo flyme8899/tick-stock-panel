@@ -65,8 +65,8 @@ def load(path: Path) -> dict[tuple[str, str, str], float]:
             raw = target.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
-        except OSError:
-            logger.warning("监控状态文件不可读，按空状态启动: %s", target, exc_info=True)
+        except (OSError, UnicodeError):
+            logger.warning("监控状态文件不可读或编码损坏，按空状态启动: %s", target, exc_info=True)
             return {}
     try:
         payload = json.loads(raw)
@@ -135,7 +135,8 @@ def prune(
     moment = time.time() if now is None else float(now)
     today_iso = datetime.fromtimestamp(moment, tz=CN_TZ).date().isoformat()
     kept: dict[tuple[str, str, str], float] = {}
-    for key, raw_fired in last_fire.items():
+    # 先 snapshot: set_rules 在 API 线程调用时, 评估线程可能正往同一 dict 插入键。
+    for key, raw_fired in list(last_fire.items()):
         if not isinstance(key, tuple) or len(key) != 3:
             continue
         rule_id, symbol, _event_type = key

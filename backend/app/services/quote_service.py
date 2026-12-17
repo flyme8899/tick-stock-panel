@@ -1196,6 +1196,7 @@ class QuoteService:
 
     def _evaluate_monitors(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None) -> None:
         """行情更新后评估统一监控规则引擎,并刷新策略结果缓存。"""
+        engine = None
         try:
             # 仅在「交易日 + 连续竞价时段」评估监控 —— 避开集合竞价指示价、盘前/收盘后
             # 缓冲。轮询窗口(_is_trading_hours)更宽是为盘前预热/收盘捕捉, 但告警不应
@@ -1324,6 +1325,15 @@ class QuoteService:
                                     flush_state()
                                 except Exception as e:  # noqa: BLE001
                                     logger.warning("监控冷却状态落盘失败: %s", e)
+                        else:
+                            # 未成功落盘的告警不得留下冷却键: 回滚后下一轮可重试
+                            # (fail-open on duplicates, 绝不静默丢告警)。
+                            rollback_state = getattr(engine, "rollback_state", None)
+                            if callable(rollback_state):
+                                try:
+                                    rollback_state()
+                                except Exception as e:  # noqa: BLE001
+                                    logger.warning("监控冷却状态回滚失败: %s", e)
                         # 转为 SSE 推送格式 (兼容旧 alert schema)
                         for ev in rule_events:
                             alert = {
@@ -1412,6 +1422,12 @@ class QuoteService:
 
         except Exception as e:  # noqa: BLE001
             logger.warning("监控评估失败: %s", e)
+            rollback_state = getattr(engine, "rollback_state", None)
+            if callable(rollback_state):
+                try:
+                    rollback_state()
+                except Exception as rollback_exc:  # noqa: BLE001
+                    logger.warning("监控冷却状态回滚失败: %s", rollback_exc)
 
     def _format_extension_notifications(self, events: list[dict]) -> list[dict]:
         """Apply optional copy formatters after evaluation and before every output channel."""

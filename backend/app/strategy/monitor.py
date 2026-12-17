@@ -380,6 +380,9 @@ class MonitorRuleEngine:
         # _state_dirty 只在真正 emit 告警的点置位, 每轮聚合一并落盘。
         self._state_path: Path | None = None
         self._state_dirty: bool = False
+        # 本轮真实 emit 的冷却键: append_many 成功时确认落盘, 失败时回滚
+        # (仅按整表快照写盘会把未落盘告警的键也写进去, 导致重启后静默漏告警)。
+        self._state_pending: set[tuple[str, str, str]] = set()
 
     def set_strategy_engine(self, engine) -> None:
         """注入 StrategyEngine, type=strategy 规则据此跑选股。"""
@@ -401,8 +404,14 @@ class MonitorRuleEngine:
             return 0
         loaded = monitor_state.load(self._state_path)
         self._last_fire = dict(loaded)
+        self._state_pending.clear()
         self._state_dirty = False
         return len(loaded)
+
+    def _record_emit(self, key: tuple[str, str, str]) -> None:
+        """记录真正 emit 告警的冷却键，供确认落盘或失败回滚。"""
+        self._state_pending.add(key)
+        self._state_dirty = True
 
     def flush_state(self, path: Path | str | None = None) -> bool:
         """把 _last_fire 原子落盘；_state_dirty 为 False 时直接返回（零磁盘写）。"""
@@ -410,16 +419,26 @@ class MonitorRuleEngine:
             self._state_path = Path(path)
         if self._state_path is None or not self._state_dirty:
             return False
+        pending = set(self._state_pending)
         snapshot = dict(self._last_fire)
-        # 先清标记再写: 写盘期间新 emit 的告警会重新置 True, 不会被吞掉。
-        self._state_dirty = False
+        # 先确认 pending 再写: 写盘期间新 emit 的告警会留在 pending 并保持 dirty。
+        self._state_pending.difference_update(pending)
+        self._state_dirty = bool(self._state_pending)
         try:
             monitor_state.save(self._state_path, snapshot)
         except Exception:  # noqa: BLE001 — 落盘失败不阻断监控轮询
+            self._state_pending.update(pending)
             self._state_dirty = True
             logger.warning("监控冷却状态落盘失败: %s", self._state_path, exc_info=True)
             return False
         return True
+
+    def rollback_state(self) -> None:
+        """告警落盘失败时丢弃本轮未确认的冷却键，让告警下一轮可重试。"""
+        for key in list(self._state_pending):
+            self._last_fire.pop(key, None)
+        self._state_pending.clear()
+        self._state_dirty = False
 
     def _signal_label(self, field: str) -> str:
         """信号/字段 → 中文名: 内置查 _SIGNAL_CN; 自定义 csg_/csgi_ 查用户命名。
@@ -527,9 +546,25 @@ class MonitorRuleEngine:
             for rule_id, rule in new_rules.items()
             if rule_id in active_ids
         }
-        self._last_fire = monitor_state.prune(
-            self._last_fire, active_cooldowns, now=time.time(),
+        previous_fire = self._last_fire
+        snapshot_items = list(previous_fire.items())
+        snapshot_keys = {key for key, _ in snapshot_items}
+        pruned = monitor_state.prune(
+            dict(snapshot_items), active_cooldowns, now=time.time(),
         )
+        # 保留 prune 期间评估线程并发写入的新键 (整表替换不得丢新冷却)。
+        for key, value in list(previous_fire.items()):
+            if key not in snapshot_keys and key[0] in active_ids:
+                pruned[key] = value
+        removed_fire = bool(snapshot_keys - set(pruned))
+        self._last_fire = pruned
+        self._state_pending = {
+            key for key in self._state_pending if key in pruned
+        }
+        if removed_fire:
+            self._state_dirty = True
+        elif not self._state_pending:
+            self._state_dirty = False
         self._strategy_pools = {
             key: value for key, value in list(self._strategy_pools.items()) if key[0] in active_ids
         }
@@ -565,7 +600,11 @@ class MonitorRuleEngine:
 
     def remove_rule(self, rule_id: str) -> None:
         self._rules.pop(rule_id, None)
+        previous_fire_count = len(self._last_fire)
         self._last_fire = {k: v for k, v in list(self._last_fire.items()) if k[0] != rule_id}
+        self._state_pending = {k for k in self._state_pending if k[0] != rule_id}
+        if len(self._last_fire) != previous_fire_count:
+            self._state_dirty = True
         self._strategy_pools = {
             k: v for k, v in list(self._strategy_pools.items()) if k[0] != rule_id
         }
@@ -586,8 +625,12 @@ class MonitorRuleEngine:
         self._rules_version += 1
 
     def clear(self) -> None:
+        had_last_fire = bool(self._last_fire)
         self._rules.clear()
         self._last_fire.clear()
+        self._state_pending.clear()
+        if had_last_fire:
+            self._state_dirty = True
         self._strategy_pools.clear()
         self._strategy_signal_state.clear()
         self._strategy_signal_seen.clear()
@@ -838,7 +881,7 @@ class MonitorRuleEngine:
                 "logic": "and",
             }
             events.append(ev)
-            self._state_dirty = True
+            self._record_emit(key)
             if self._alert_handler:
                 try:
                     self._alert_handler(ev)
@@ -957,7 +1000,7 @@ class MonitorRuleEngine:
                 "leader": snapshot.get("leader"),
             }
             events.append(event)
-            self._state_dirty = True
+            self._record_emit(cooldown_key)
             if self._alert_handler:
                 try:
                     self._alert_handler(event)
@@ -1127,7 +1170,7 @@ class MonitorRuleEngine:
                 "abnormal_closeness": round(best[1], 4),
             }
             events.append(event)
-            self._state_dirty = True
+            self._record_emit(cooldown_key)
             if self._alert_handler:
                 try:
                     self._alert_handler(event)
@@ -1204,7 +1247,6 @@ class MonitorRuleEngine:
             last = self._last_fire.get(key)
             if last is not None and (now - last) < cooldown:
                 continue  # 冷却期内, 跳过
-            self._last_fire[key] = now
 
             # 批量事件: name 存放预构建的消息文本
             if is_batch:
@@ -1223,6 +1265,8 @@ class MonitorRuleEngine:
                 if annotated is None:
                     continue
                 message = annotated
+            # 冷却写入放在过滤之后: 未 emit 的事件不得记冷却, 更不得落盘。
+            self._last_fire[key] = now
 
             ev = {
                 "ts": int(now * 1000),
@@ -1244,7 +1288,7 @@ class MonitorRuleEngine:
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
             events.append(ev)
-            self._state_dirty = True
+            self._record_emit(key)
             if self._alert_handler:
                 try:
                     self._alert_handler(ev)
@@ -1690,8 +1734,9 @@ class MonitorRuleEngine:
             if last is not None and (now - last) < cooldown:
                 return []
             self._last_fire[key] = now
-            self._state_dirty = True
-            return [_event("", "", message)]
+            event = _event("", "", message)
+            self._record_emit(key)
+            return [event]
 
         events: list[dict] = []
         for row in hit_rows:
@@ -1707,7 +1752,7 @@ class MonitorRuleEngine:
                 sym, _name_of(row), message,
                 delta=delta, price=row.get("close"), pct=row.get("change_pct"),
             ))
-            self._state_dirty = True
+            self._record_emit(key)
         return events
 
     def _evaluate_ladder(self, scoped: pl.DataFrame, rule: dict, now: float) -> list[dict]:
@@ -1787,7 +1832,7 @@ class MonitorRuleEngine:
                 "sealed_value": sealed_value,   # 预警封单量/额 (飞书+记录展示)
                 "sealed_metric": metric,
             })
-            self._state_dirty = True
+            self._record_emit(key)
         return events
 
     def _default_message(self, rule: dict, ev_type: str = "", sym: str = "",
