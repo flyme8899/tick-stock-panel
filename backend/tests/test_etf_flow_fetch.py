@@ -150,7 +150,7 @@ def test_table_layout_parses_categories_and_etfs():
     assert len(etfs) == len(parsed["etfs"])
     assert parsed["unit"] == "亿"
     extracted = normalize_flow(parsed)
-    assert len(extracted["etfs"]) == 80
+    assert len(extracted["etfs"]) == len(parsed["etfs"]) == 107
     assert extracted["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
 
 
@@ -490,7 +490,7 @@ def test_cli_fetch_check_prints_rows_without_storing(fetch_env, monkeypatch, cap
     out = json.loads(capsys.readouterr().out)
     assert out["trade_date"] == "2026-10-13"
     assert out["categories"] == 8
-    assert out["etfs"] == 80
+    assert out["etfs"] == 107
     assert client.fetch_calls[0][0] == {"url": LONG}
     assert get_store()._conn.execute("SELECT COUNT(*) FROM news_items").fetchone()[0] == 0
     assert mp_fetch.usage(fetch_env)["total"]["ok"] == 1

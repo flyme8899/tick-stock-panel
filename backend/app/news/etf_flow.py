@@ -140,8 +140,15 @@ MAX_STORED_IMAGES = 12
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_BROAD = 20
 MAX_CATEGORY = 30
-MAX_ETF = 80
-_RAW_BUDGET = 18_000
+# 2026-12-16 实测单篇配图含 127 只 ETF（含 159928 等）。上限留出扩容余量，
+# 同时防止模型异常输出无限膨胀；超过时保留前 MAX_ETF 行并打 WARNING。
+MAX_ETF = 300
+# 原始 JSON 序列化字符预算。旧的 18,000 在 127 只时已接近上限；放宽上限后
+# 同步提到 64,000，仍保留兜底，超出预算按净申赎绝对值裁剪并告警。
+_RAW_BUDGET = 64_000
+# 单类行解析的安全上限：宽松到覆盖 300 只 ETF 及正常宽基/分类余量，
+# 同时防止模型异常输出超长数组时全量物化。
+_MAX_ROWS = MAX_BROAD + MAX_ETF
 # DeepSeek fetch 兜底至少要解析出这么多行（分类 + ETF）才入库。
 FETCH_MIN_ROWS = 10
 
@@ -1537,9 +1544,9 @@ def parse_json_object(text: str) -> dict:
 def normalize_flow(payload: dict) -> dict:
     payload = _canonicalize_payload(payload)
     overview = _overview(payload.get("overview"))
-    broad = _rows(payload.get("broad_index"), MAX_BROAD + MAX_ETF, with_code=True)
-    categories = _rows(payload.get("categories"), MAX_CATEGORY, with_code=False)
-    etfs = _rows(payload.get("etfs"), MAX_ETF, with_code=True)
+    broad = _rows(payload.get("broad_index"), with_code=True)
+    categories = _rows(payload.get("categories"), with_code=False)
+    etfs = _rows(payload.get("etfs"), with_code=True)
     kept_broad: list[dict] = []
     for row in broad:
         if _is_fund_code(str(row.get("code") or "")):
@@ -1550,9 +1557,13 @@ def normalize_flow(payload: dict) -> dict:
         "trade_date": _vision_date_token(payload.get("trade_date")),
         "unit": _unit(payload.get("unit")),
         "overview": overview,
-        "broad_index": kept_broad[:MAX_BROAD],
-        "categories": categories,
-        "etfs": _dedupe_rows(etfs)[:MAX_ETF],
+        "broad_index": _cap_rows(
+            kept_broad, MAX_BROAD, label="宽基", cap_name="MAX_BROAD", dedupe=False
+        ),
+        "categories": _cap_rows(
+            categories, MAX_CATEGORY, label="分类", cap_name="MAX_CATEGORY", dedupe=False
+        ),
+        "etfs": _cap_etfs(etfs),
     }
     if not _has_number(extracted):
         raise ValueError("视觉模型没有抽出申赎数字")
@@ -1589,9 +1600,19 @@ def agree_flow_signs(left: dict, right: dict) -> dict:
         "trade_date": _agreed_vision_date(left.get("trade_date"), right.get("trade_date")),
         "unit": left.get("unit") or right.get("unit") or "",
         "overview": overview,
-        "broad_index": _agree_rows(left.get("broad_index") or [], right.get("broad_index") or []),
-        "categories": _agree_rows(left.get("categories") or [], right.get("categories") or []),
-        "etfs": _agree_rows(left.get("etfs") or [], right.get("etfs") or []),
+        "broad_index": _cap_rows(
+            _agree_rows(left.get("broad_index") or [], right.get("broad_index") or []),
+            MAX_BROAD,
+            label="宽基",
+            cap_name="MAX_BROAD",
+        ),
+        "categories": _cap_rows(
+            _agree_rows(left.get("categories") or [], right.get("categories") or []),
+            MAX_CATEGORY,
+            label="分类",
+            cap_name="MAX_CATEGORY",
+        ),
+        "etfs": _cap_etfs(_agree_rows(left.get("etfs") or [], right.get("etfs") or [])),
     }
     if not _has_number(extracted):
         raise ValueError("两次结果正负号不一致")
@@ -1602,8 +1623,6 @@ def merge_flows(parts: list[dict]) -> dict:
     """把每张表的抽取结果按代码拼起来。同一只基金只留先看到的一行。"""
     if not parts:
         raise ValueError("视觉模型没有抽出申赎数字")
-    if len(parts) == 1:
-        return parts[0]
     overview = {"net_1d": None, "net_5d": None, "net_20d": None}
     trade_date = ""
     unit = ""
@@ -1623,9 +1642,9 @@ def merge_flows(parts: list[dict]) -> dict:
         "trade_date": trade_date,
         "unit": unit,
         "overview": overview,
-        "broad_index": _dedupe_rows(buckets["broad_index"])[:MAX_BROAD],
-        "categories": _dedupe_rows(buckets["categories"])[:MAX_CATEGORY],
-        "etfs": _dedupe_rows(buckets["etfs"])[:MAX_ETF],
+        "broad_index": _cap_rows(buckets["broad_index"], MAX_BROAD, label="宽基", cap_name="MAX_BROAD"),
+        "categories": _cap_rows(buckets["categories"], MAX_CATEGORY, label="分类", cap_name="MAX_CATEGORY"),
+        "etfs": _cap_etfs(buckets["etfs"]),
     }
     if not _has_number(extracted):
         raise ValueError("视觉模型没有抽出申赎数字")
@@ -2790,7 +2809,7 @@ def _vision_batch_one(
                 raise ExtractBudgetExceededError("单次抽取超出总时长预算")
             if length_stop:
                 logger.warning(
-                    "ETF申赎视觉输出被长度截断且没有正文，提高到 %s 再试一次",
+                    "ETF申赎视觉输出被长度截断，提高到 %s 再试一次",
                     bumped,
                 )
                 second, _again, _stop = _read_vision(
@@ -2846,6 +2865,10 @@ def _read_vision(
     except EmptyVisionError:
         return None, True, _stopped_for_length(payload)
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        # finish_reason=length 且正文只写了一半时也按长度截断处理，
+        # 由上层提高 max_tokens 重试，而不是带着半截 JSON 去换备用模型。
+        if _stopped_for_length(payload):
+            return None, True, True
         raise ExtractFailedError("视觉模型没有抽出申赎数字") from exc
 
 
@@ -3580,13 +3603,18 @@ def _overview(value) -> dict:
     }
 
 
-def _rows(value, limit: int, *, with_code: bool) -> list[dict]:
+def _rows(value, limit: int | None = None, *, with_code: bool) -> list[dict]:
     rows: list[dict] = []
     if not isinstance(value, list):
         return rows
+    cap = _MAX_ROWS if limit is None else min(max(limit, 0), _MAX_ROWS)
+    if cap == 0:
+        return rows
     for item in value:
-        if len(rows) >= limit or not isinstance(item, dict):
+        if not isinstance(item, dict):
             continue
+        if len(rows) >= cap:
+            break
         name = str(item.get("name") or "").strip()[:40]
         if not name:
             continue
@@ -3602,6 +3630,38 @@ def _rows(value, limit: int, *, with_code: bool) -> list[dict]:
             continue
         rows.append(row)
     return rows
+
+
+def _cap_rows(
+    rows: list[dict], limit: int, *, label: str, cap_name: str, dedupe: bool = True
+) -> list[dict]:
+    """去重后按上限截断；真的截断时留下可排查的 WARNING，返回结构不变。"""
+    deduped = _dedupe_rows(rows) if dedupe else list(rows)
+    if len(deduped) <= limit:
+        return deduped
+    logger.warning(
+        "ETF申赎%s抽取到 %d 行，超过上限 %s=%d，截断保留前 %d 行",
+        label,
+        len(deduped),
+        cap_name,
+        limit,
+        limit,
+    )
+    return deduped[:limit]
+
+
+def _cap_etfs(rows: list[dict]) -> list[dict]:
+    deduped = _dedupe_rows(rows)
+    if len(deduped) <= MAX_ETF:
+        return deduped
+    logger.warning(
+        "ETF申赎去重后抽取到 %d 只 ETF（去重前 %d 行），超过上限 MAX_ETF=%d，截断保留前 %d 只",
+        len(deduped),
+        len(rows),
+        MAX_ETF,
+        MAX_ETF,
+    )
+    return deduped[:MAX_ETF]
 
 
 def _direction(value) -> int:
@@ -3800,13 +3860,29 @@ def _has_number(extracted: dict) -> bool:
     return False
 
 
-def _shrink(extracted: dict) -> dict:
+def _json_len(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def _shrink(extracted: dict, *, measure=None) -> dict:
     etfs = extracted.get("etfs")
     if not isinstance(etfs, list):
         return extracted
-    while etfs and len(json.dumps(extracted, ensure_ascii=False)) > _RAW_BUDGET:
+    total = len(etfs)
+
+    def current_len() -> int:
+        return measure() if measure is not None else _json_len(extracted)
+
+    while etfs and current_len() > _RAW_BUDGET:
         etfs.sort(key=_abs_flow)
         etfs.pop(0)
+    if len(etfs) < total:
+        logger.warning(
+            "ETF申赎原始 JSON 超过预算 %d 字符，ETF 从 %d 只缩到 %d 只",
+            _RAW_BUDGET,
+            total,
+            len(etfs),
+        )
     extracted["etfs"] = etfs
     return extracted
 
@@ -3843,9 +3919,46 @@ def _fmt(value, unit: str) -> str:
     return f"{text}{unit}"
 
 
+def _trim_nested_strings(value, max_len: int):
+    if isinstance(value, str):
+        return value[:max_len]
+    if isinstance(value, list):
+        return [_trim_nested_strings(item, max_len) for item in value]
+    if isinstance(value, dict):
+        return {key: _trim_nested_strings(item, max_len) for key, item in value.items()}
+    return value
+
+
+def _clip_nested_lists(value, max_items: int):
+    if isinstance(value, list):
+        return [_clip_nested_lists(item, max_items) for item in value[:max_items]]
+    if isinstance(value, dict):
+        return {key: _clip_nested_lists(item, max_items) for key, item in value.items()}
+    return value
+
+
 def _fit_raw(raw: dict) -> dict:
     clone = json.loads(json.dumps(raw, ensure_ascii=False))
     extracted = clone.get("extracted")
     if isinstance(extracted, dict):
-        clone["extracted"] = _shrink(extracted)
+        # 按待入库整条 clone 的序列化长度校验预算，含图片 URL 与包装字段，
+        # 而不是只看 extracted；否则整条 raw 仍可能超过 store 的切片上限。
+        clone["extracted"] = _shrink(extracted, measure=lambda: _json_len(clone))
+    if _json_len(clone) <= _RAW_BUDGET:
+        return clone
+    logger.warning(
+        "ETF申赎原始 JSON 清空 etfs 后仍超过预算 %d 字符（当前 %d），"
+        "继续裁剪其他字段以保持合法 JSON",
+        _RAW_BUDGET,
+        _json_len(clone),
+    )
+    # 极限情况：包装字段自身过长。按字符串/列表逐级收紧，结构保持合法 JSON。
+    for max_str, max_items in ((512, 12), (128, 8), (64, 4), (32, 2), (16, 1), (8, 0)):
+        clone = _clip_nested_lists(_trim_nested_strings(clone, max_str), max_items)
+        if _json_len(clone) <= _RAW_BUDGET:
+            return clone
+    for max_str in (4, 2, 1):
+        clone = _trim_nested_strings(clone, max_str)
+        if _json_len(clone) <= _RAW_BUDGET:
+            return clone
     return clone
