@@ -10,7 +10,7 @@ import { boardTag } from '@/components/stock-table/primitives'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { SignalPicker } from '@/components/screener/SignalPicker'
 import { MONITOR_INTRADAY_SIGNAL_OPTIONS, SIGNAL_OPTIONS, cnSignal, isIntradaySignalField } from '@/lib/signals'
-import { scopeSupportsIntradaySignals } from '@/lib/monitorScope'
+import { nextScopeForAssetSwitch, scopeSupportsIntradaySignals } from '@/lib/monitorScope'
 import { usePreferences, useQuoteStatus } from '@/lib/useSharedQueries'
 
 interface Props {
@@ -145,7 +145,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
     queryFn: api.watchlistGroups,
     enabled: watchMenuOpen || isGroupScope,
   })
-  // 持仓批次作用域 (scope=holdings): 只读预览当前活跃批次解析出的标的
+  // 持仓批次作用域 (scope=holdings): 只读预览全部已登记批次解析出的标的
   const lotsQ = useQuery({
     queryKey: QK.lots,
     queryFn: api.lotsList,
@@ -714,10 +714,9 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                     strategy_id: null,
                     symbols: [],
                     type: t === 'index' && d.type !== 'signal' && d.type !== 'price' ? 'signal' : d.type,
-                    // 指数仅指定标的; ETF 不支持分组作用域 (自选分组为个股)
-                    scope: t === 'index' || (t !== 'stock' && d.scope === 'watchlist_group')
-                      ? 'symbols'
-                      : d.scope,
+                    // 指数仅指定标的 (holdings/watchlist_group 一并重置);
+                    // ETF 不支持分组作用域 (自选分组为个股)
+                    scope: nextScopeForAssetSwitch(t, d.scope) as MonitorRule['scope'],
                   }))
                   setStrategyQuery('')
                   setStrategyCategory('all')
@@ -1494,7 +1493,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                 </div>
               ) : (
                 <div className="rounded border border-dashed border-border px-2 py-1.5 text-[10px] text-muted">
-                  当前没有活跃持仓批次,<Link to="/lots" className="text-accent hover:text-accent/80">去持仓提醒页添加 →</Link>
+                  当前没有已登记持仓批次,<Link to="/lots" className="text-accent hover:text-accent/80">去持仓提醒页添加 →</Link>
                 </div>
               )}
               <div className="text-[10px] text-muted/70">

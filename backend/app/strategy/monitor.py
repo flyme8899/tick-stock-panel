@@ -298,8 +298,8 @@ def _group_members_or_none(rule: dict) -> frozenset[str] | None:
         logger.warning("自选分组数据读取失败, 规则 %s 本轮跳过: %s", rule.get("id"), exc)
         return None
     members = groups.get(group_id)
+    key = (str(rule.get("id") or ""), group_id)
     if members is None:
-        key = (str(rule.get("id") or ""), group_id)
         if key not in _warned_missing_groups:
             _warned_missing_groups.add(key)
             logger.warning(
@@ -307,13 +307,16 @@ def _group_members_or_none(rule: dict) -> frozenset[str] | None:
                 rule.get("id"), group_id,
             )
     elif not members:
-        key = (str(rule.get("id") or ""), group_id)
+        _warned_missing_groups.discard(key)
         if key not in _warned_empty_groups:
             _warned_empty_groups.add(key)
             logger.warning(
                 "监控规则 %s 绑定的自选分组 %s 当前为空, 本轮跳过 (fail-closed, 添加自选后自动生效)",
                 rule.get("id"), group_id,
             )
+    else:
+        _warned_missing_groups.discard(key)
+        _warned_empty_groups.discard(key)
     return members
 
 
@@ -333,7 +336,7 @@ def _lots_fingerprint(data_dir: Path) -> tuple[tuple[str, int], ...]:
 
 
 def _holdings_symbols_snapshot(data_dir: Path | None = None) -> frozenset[str]:
-    """读取活跃持仓批次的标的集合 (去重), 按 lots 文件 mtime 指纹缓存。
+    """读取全部已登记批次（strategy/lots.py）的标的集合 (去重), 按 lots 文件 mtime 指纹缓存。
 
     成员增删/修改批次文件后指纹变化, 下一轮评估自动重读 (≤6s 轮询内生效)。
     """
@@ -375,6 +378,8 @@ def _holdings_members_or_none(rule: dict, data_dir: Path | None = None) -> froze
                 "监控规则 %s 的持仓批次为空, 本轮跳过 (fail-closed, 添加持仓批次后自动生效)",
                 rule.get("id"),
             )
+    else:
+        _warned_empty_holdings.discard(str(rule.get("id") or ""))
     return members
 
 
@@ -795,24 +800,39 @@ class MonitorRuleEngine:
     def intraday_signal_pool(self, asset_type: str) -> dict[str, Any]:
         """返回启用的分时信号规则所需标的池 (含优先级)。
 
-        priority 中 scope=symbols 存量规则标的排前, watchlist_group/holdings
-        动态成员排后; API 回落超限时按此顺序截断, 动态范围绝不挤占 symbols 规则。
+        priority 中 scope=symbols 存量规则标的按 (created_at, id) 稳定排序排前
+        (同规则内保持用户顺序并去重), watchlist_group/holdings 动态成员排后;
+        API 回落超限时按此顺序截断, 优先保住更早创建的存量规则。
         """
         static: set[str] = set()
+        ordered_static: list[str] = []
         dynamic: set[str] = set()
-        for rule in list(self._rules.values()):
-            if (
-                not rule.get("enabled", True)
-                or rule.get("asset_type", "stock") != asset_type
-                or not uses_intraday_signals(rule)
-            ):
-                continue
+        rules = sorted(
+            (
+                rule for rule in list(self._rules.values())
+                if rule.get("enabled", True)
+                and rule.get("asset_type", "stock") == asset_type
+                and uses_intraday_signals(rule)
+            ),
+            key=lambda rule: (
+                str(rule.get("created_at") or ""),
+                str(rule.get("id") or ""),
+            ),
+        )
+        for rule in rules:
             scope = rule.get("scope", "symbols")
             if scope == "symbols":
-                static.update(str(symbol) for symbol in rule.get("symbols", []) if symbol)
+                for symbol in rule.get("symbols", []):
+                    if not symbol:
+                        continue
+                    sym = str(symbol)
+                    if sym in static:
+                        continue
+                    static.add(sym)
+                    ordered_static.append(sym)
             elif scope in {"watchlist_group", "holdings"}:
                 dynamic.update(resolve_rule_symbols(rule, self._data_dir))
-        priority = sorted(static) + sorted(dynamic - static)
+        priority = ordered_static + sorted(dynamic - static)
         return {
             "symbols": set(priority),
             "priority": priority,

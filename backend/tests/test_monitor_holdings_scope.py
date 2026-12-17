@@ -1,7 +1,7 @@
 """监控规则 scope=holdings — 持仓批次动态作用域。
 
 覆盖:
-  - holdings 成员解析自 strategy/lots.py 的活跃批次 (去重), 批次增删后 mtime
+  - holdings 成员解析自 strategy/lots.py 的全部已登记批次 (去重), 批次增删后 mtime
     指纹失效, 下一轮评估自动生效;
   - 空自选分组 / 空持仓批次 fail-closed 并打一次去重 WARNING;
   - normalize 清空 symbols/group_id; 分时信号允许 holdings 作用域 (拒绝 all/sector)。
@@ -146,3 +146,82 @@ def test_empty_group_scope_fails_closed_and_warns_once(monkeypatch, tmp_path, ca
         if r.levelno == logging.WARNING and rid in r.getMessage()
     ]
     assert len(warnings) == 1
+
+
+def test_empty_holdings_warning_resets_after_recovery(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    rid = "r_empty_holdings_recover"
+    eng = MonitorRuleEngine()
+    eng.set_rules([_holdings_rule(rid=rid)])
+    df = _stock_df()
+    with caplog.at_level(logging.WARNING, logger="app.strategy.monitor"):
+        assert eng.evaluate(df) == []
+        assert eng.evaluate(df) == []
+        assert len([
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and rid in r.getMessage()
+        ]) == 1
+        lots_domain.save_one(tmp_path, _lot("lot_recover", "600000.SH"))
+        assert {e["symbol"] for e in eng.evaluate(df)} == {"600000.SH"}
+        lots_domain.delete_one(tmp_path, "lot_recover")
+        assert eng.evaluate(df) == []
+        assert eng.evaluate(df) == []
+    warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and rid in r.getMessage()
+    ]
+    assert len(warnings) == 2
+
+
+def test_empty_group_warning_resets_after_recovery(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    _, group = watchlist.create_group("空分组恢复")
+    gid = group["id"]
+    rid = "r_empty_group_recover"
+    rule = {
+        "id": rid, "name": rid, "type": "signal", "asset_type": "stock",
+        "scope": "watchlist_group", "group_id": gid, "symbols": [],
+        "logic": "or",
+        "conditions": [{"field": "rsi_14", "op": "<", "value": 100}],
+        "cooldown_seconds": 0, "enabled": True,
+    }
+    eng = MonitorRuleEngine()
+    eng.set_rules([rule])
+    df = _stock_df()
+    with caplog.at_level(logging.WARNING, logger="app.strategy.monitor"):
+        assert eng.evaluate(df) == []
+        assert eng.evaluate(df) == []
+        assert len([
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and rid in r.getMessage()
+        ]) == 1
+        watchlist.add("600000.SH", group_id=gid)
+        assert {e["symbol"] for e in eng.evaluate(df)} == {"600000.SH"}
+        watchlist.remove_from_group("600000.SH", gid)
+        assert eng.evaluate(df) == []
+        assert eng.evaluate(df) == []
+    warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and rid in r.getMessage()
+    ]
+    assert len(warnings) == 2
+
+
+def test_recovered_nonempty_scope_clears_warned_keys(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    from app.strategy import monitor as monitor_mod
+
+    _, group = watchlist.create_group("已恢复分组")
+    gid = group["id"]
+    watchlist.add("600000.SH", group_id=gid)
+    lots_domain.save_one(tmp_path, _lot("lot_cleared", "600000.SH"))
+    key = ("r_cleared", gid)
+    monitor_mod._warned_missing_groups.add(key)
+    monitor_mod._warned_empty_groups.add(key)
+    monitor_mod._warned_empty_holdings.add("r_cleared")
+
+    assert monitor_mod._group_members_or_none({"id": "r_cleared", "group_id": gid}) == {"600000.SH"}
+    assert monitor_mod._holdings_members_or_none({"id": "r_cleared"}, tmp_path) == {"600000.SH"}
+    assert key not in monitor_mod._warned_missing_groups
+    assert key not in monitor_mod._warned_empty_groups
+    assert "r_cleared" not in monitor_mod._warned_empty_holdings

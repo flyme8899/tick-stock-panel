@@ -55,7 +55,27 @@ def _sync_engine(request: Request) -> None:
         engine.set_rules(rules)
 
 
-def _resolved_rule_symbols(rule: dict, data_dir: Path, repo) -> set[str]:
+_SNAPSHOT_UNSET = object()
+
+
+def _asset_type_snapshot(repo) -> tuple[set[str], set[str]] | None:
+    """一次请求内取一次 ETF/指数维表快照 (避免逐标的重复扫描)。"""
+    if repo is None:
+        return None
+    try:
+        etf_symbols = set(repo.get_etf_symbol_set())
+        index_symbols = set(repo.get_index_symbol_set())
+    except Exception:  # noqa: BLE001 — 维表异常时保留标的, 不误删
+        return None
+    return etf_symbols, index_symbols
+
+
+def _resolved_rule_symbols(
+    rule: dict,
+    data_dir: Path,
+    repo,
+    asset_snapshot: object = _SNAPSHOT_UNSET,
+) -> set[str]:
     """解析规则当前成员并按资产类型过滤动态作用域 (自选分组/持仓批次)。
 
     持仓批次文件不存资产类型, 可能混有 ETF 标的; 若直接计入 stock 规则的分时
@@ -67,18 +87,22 @@ def _resolved_rule_symbols(rule: dict, data_dir: Path, repo) -> set[str]:
     if rule.get("scope") not in {"watchlist_group", "holdings"}:
         return resolved
     asset_type = str(rule.get("asset_type") or "stock")
-    if asset_type not in ("stock", "etf") or repo is None:
+    if asset_type not in ("stock", "etf"):
         return resolved
+    if asset_snapshot is _SNAPSHOT_UNSET:
+        asset_snapshot = _asset_type_snapshot(repo)
+    if asset_snapshot is None:
+        return resolved
+    etf_symbols, index_symbols = asset_snapshot
     filtered: set[str] = set()
     for symbol in resolved:
-        try:
-            kind = repo.resolve_asset_type(symbol)
-        except Exception:  # noqa: BLE001 — 无法判定时不要误删标的
-            filtered.add(symbol)
-            continue
-        if not isinstance(kind, str) or kind not in ("stock", "etf", "index"):
-            filtered.add(symbol)
-        elif kind == asset_type:
+        if symbol in etf_symbols:
+            kind = "etf"
+        elif symbol in index_symbols:
+            kind = "index"
+        else:
+            kind = "stock"
+        if kind == asset_type:
             filtered.add(symbol)
     return filtered
 
@@ -261,27 +285,78 @@ def list_rules(request: Request):
     ]
     # 动态作用域按当前解析成员计数 (symbols ∪ watchlist_group ∪ holdings)
     resolved_by_rule: dict[str, set[str]] = {}
+    asset_snapshot = _asset_type_snapshot(repo)
     for rule in rules:
-        if rule.get("scope") in {"symbols", "watchlist_group", "holdings"}:
-            resolved = _resolved_rule_symbols(rule, data_dir, repo)
-            resolved_by_rule[rule["id"]] = resolved
+        rid = rule.get("id")
+        if rid and rule.get("scope") in {"symbols", "watchlist_group", "holdings"}:
+            resolved = _resolved_rule_symbols(rule, data_dir, repo, asset_snapshot)
+            resolved_by_rule[rid] = resolved
             rule["resolved_symbol_count"] = len(resolved)
-    pooled_symbols = {
-        symbol
-        for rule in intraday_rules
-        for symbol in resolved_by_rule.get(rule["id"], ())
-    }
+    # 分时标的池按 asset_type 分池 (与运行时 intraday_signal_pool 一致)
+    pooled_by_asset: dict[str, set[str]] = {}
+    for rule in intraday_rules:
+        asset = str(rule.get("asset_type") or "stock")
+        pooled_by_asset.setdefault(asset, set()).update(
+            resolved_by_rule.get(rule.get("id"), ())
+        )
     runtime_warning = ""
     if intraday_rules and not support["available"]:
         runtime_warning = str(support["reason"])
-    elif len(pooled_symbols) > int(support["max_symbols"]):
-        runtime_warning = (
-            f"分时监听标的池已超限: {len(pooled_symbols)}/{support['max_symbols']}"
-            "（本地分钟源可用时不受限；API 回落时优先保留指定标的规则，动态范围超出部分将截断）"
-        )
-    if runtime_warning:
         for rule in intraday_rules:
             rule["runtime_warning"] = runtime_warning
+    elif intraday_rules:
+        max_symbols = int(support["max_symbols"])
+        for asset, pooled in pooled_by_asset.items():
+            if len(pooled) <= max_symbols:
+                continue
+            warning = (
+                f"分时监听标的池（{asset}）已超限: {len(pooled)}/{max_symbols}"
+                "（本地分钟源可用时不受限；API 回落时优先保留指定标的规则，动态范围超出部分将截断）"
+            )
+            asset_rules = sorted(
+                [
+                    rule for rule in intraday_rules
+                    if str(rule.get("asset_type") or "stock") == asset
+                ],
+                key=lambda rule: (
+                    str(rule.get("created_at") or ""),
+                    str(rule.get("id") or ""),
+                ),
+            )
+            priority: list[str] = []
+            seen: set[str] = set()
+            static_symbols: set[str] = set()
+            dynamic_symbols: set[str] = set()
+            for rule in asset_rules:
+                scope = rule.get("scope", "symbols")
+                if scope == "symbols":
+                    for symbol in rule.get("symbols", []):
+                        if not symbol:
+                            continue
+                        sym = str(symbol)
+                        static_symbols.add(sym)
+                        if sym not in seen:
+                            seen.add(sym)
+                            priority.append(sym)
+                elif scope in {"watchlist_group", "holdings"}:
+                    dynamic_symbols.update(resolved_by_rule.get(rule.get("id"), ()))
+            for sym in sorted(dynamic_symbols - static_symbols):
+                if sym not in seen:
+                    seen.add(sym)
+                    priority.append(sym)
+            kept = set(priority[:max_symbols])
+            for rule in asset_rules:
+                resolved = set(resolved_by_rule.get(rule.get("id"), ()))
+                truncated = resolved - kept
+                rule["intraday_pool_status"] = "truncated" if truncated else "protected"
+                rule["intraday_pool_truncated_symbols"] = len(truncated)
+                if truncated:
+                    rule["runtime_warning"] = (
+                        warning
+                        + f"；本规则有 {len(truncated)} 只标的超出上限，API 回落时将被截断"
+                    )
+                else:
+                    rule["runtime_warning"] = warning
     sector_service = getattr(request.app.state, "sector_monitor_service", None)
     if sector_service is not None:
         for rule in rules:
@@ -386,20 +461,33 @@ def save_rule(req: RuleModel, request: Request):
             raise HTTPException(status_code=403, detail=str(support["reason"]))
         data_dir = _data_dir(request)
         repo = request.app.state.repo
-        symbols = set(_resolved_rule_symbols(rule, data_dir, repo))
+        asset_snapshot = _asset_type_snapshot(repo)
+        pools: dict[str, set[str]] = {}
+        rule_asset = str(rule.get("asset_type") or "stock")
+        pools.setdefault(rule_asset, set()).update(
+            _resolved_rule_symbols(rule, data_dir, repo, asset_snapshot)
+        )
         for saved in monitor_rules.load_all(data_dir):
             if (
                 saved.get("id") != rule.get("id")
                 and saved.get("enabled", True)
                 and uses_intraday_signals(saved)
             ):
-                symbols.update(_resolved_rule_symbols(saved, data_dir, repo))
+                saved_asset = str(saved.get("asset_type") or "stock")
+                pools.setdefault(saved_asset, set()).update(
+                    _resolved_rule_symbols(saved, data_dir, repo, asset_snapshot)
+                )
         max_symbols = int(support["max_symbols"])
-        if len(symbols) > max_symbols:
-            raise HTTPException(
-                status_code=400,
-                detail=f"当前分时数据能力最多监听 {max_symbols} 只标的,当前规则合计 {len(symbols)} 只",
-            )
+        for asset in sorted(pools):
+            symbols = pools[asset]
+            if len(symbols) > max_symbols:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"当前分时数据能力每个资产类型最多监听 {max_symbols} 只标的,"
+                        f"当前{asset}规则合计 {len(symbols)} 只"
+                    ),
+                )
     monitor_rules.save_one(_data_dir(request), rule)
     _sync_engine(request)
     return {"ok": True, "rule": rule}

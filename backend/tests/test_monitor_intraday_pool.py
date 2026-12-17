@@ -37,6 +37,8 @@ def _fake_request(tmp_path):
     repo = MagicMock()
     repo.store.data_dir = tmp_path
     repo.resolve_asset_type.return_value = "stock"
+    repo.get_etf_symbol_set.return_value = set()
+    repo.get_index_symbol_set.return_value = set()
     state = SimpleNamespace(repo=repo)
     return SimpleNamespace(app=SimpleNamespace(state=state))
 
@@ -205,7 +207,9 @@ def test_resolved_counts_filter_dynamic_symbols_by_asset_type(monkeypatch, tmp_p
     )
     repo = MagicMock()
     repo.store.data_dir = tmp_path
-    repo.resolve_asset_type.side_effect = lambda s: "etf" if s.startswith("51") else "stock"
+    repo.resolve_asset_type.return_value = "stock"
+    repo.get_etf_symbol_set.return_value = {"510300.SH"}
+    repo.get_index_symbol_set.return_value = set()
     req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
     lots_domain.save_one(tmp_path, _lot("lot_mix_etf", "510300.SH"))
     lots_domain.save_one(tmp_path, _lot("lot_mix_stk", "600000.SH"))
@@ -219,6 +223,152 @@ def test_resolved_counts_filter_dynamic_symbols_by_asset_type(monkeypatch, tmp_p
     row = next(r for r in listed["rules"] if r["id"] == "r_mixed_holdings")
     assert row["resolved_symbol_count"] == 1
     assert "runtime_warning" not in row
+
+
+def test_save_gate_and_list_warning_pool_by_asset_type(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(
+        "app.services.kline_sync.intraday_monitor_support",
+        lambda capset: {"available": True, "source": "minute_batch", "max_symbols": 2, "reason": "ok"},
+    )
+    req = _fake_request(tmp_path)
+    stock_rule = _rule("r_pool_stock", symbols=["600519.SH", "600000.SH"])
+    etf_rule = _rule("r_pool_etf", symbols=["510300.SH", "510500.SH"])
+    etf_rule["asset_type"] = "etf"
+    for rule in (stock_rule, etf_rule):
+        resp = monitor_rules_api.save_rule(monitor_rules_api.RuleModel(**rule), req)
+        assert resp["ok"] is True
+
+    listed = monitor_rules_api.list_rules(req)
+    by_id = {r["id"]: r for r in listed["rules"]}
+    for rid in ("r_pool_stock", "r_pool_etf"):
+        assert "runtime_warning" not in by_id[rid]
+
+    # 同一资产 3 只 > 上限 2 → 仍 400 拒绝
+    extra_stock = _rule("r_pool_stock_over", symbols=["000001.SZ"])
+    with pytest.raises(HTTPException) as exc_info:
+        monitor_rules_api.save_rule(monitor_rules_api.RuleModel(**extra_stock), req)
+    assert exc_info.value.status_code == 400
+    assert "2" in str(exc_info.value.detail)
+
+    # 直接落盘让 stock 池达到 3 只: 只给 stock 规则标超限, ETF 规则不受影响
+    over_stock = _rule("r_pool_stock_extra", symbols=["000001.SZ"])
+    monitor_rules.validate(over_stock)
+    monitor_rules.save_one(tmp_path, monitor_rules.normalize(over_stock))
+    listed = monitor_rules_api.list_rules(req)
+    by_id = {r["id"]: r for r in listed["rules"]}
+    assert "超限" in by_id["r_pool_stock"]["runtime_warning"]
+    assert "超限" in by_id["r_pool_stock_extra"]["runtime_warning"]
+    assert "runtime_warning" not in by_id["r_pool_etf"]
+
+
+def test_static_priority_orders_by_created_at_and_preserves_rule_symbol_order():
+    old_rule = _rule("z_old", symbols=["600519.SH", "600000.SH", "600519.SH"])
+    old_rule["created_at"] = "2026-01-01T00:00:00+00:00"
+    late_new = _rule("a_new", symbols=["000001.SZ"])
+    late_new["created_at"] = "2026-02-01T00:00:00+00:00"
+    late_tie_a = _rule("r_a", symbols=["300750.SZ"])
+    late_tie_a["created_at"] = "2026-02-01T00:00:00+00:00"
+    late_tie_b = _rule("r_b", symbols=["002594.SZ"])
+    late_tie_b["created_at"] = "2026-02-01T00:00:00+00:00"
+
+    eng = MonitorRuleEngine()
+    eng.set_rules([late_tie_b, late_new, old_rule, late_tie_a])
+    pool = eng.intraday_signal_pool("stock")
+    assert pool["priority"] == [
+        "600519.SH", "600000.SH", "000001.SZ", "300750.SZ", "002594.SZ",
+    ]
+
+
+def test_list_rules_marks_truncated_rules_by_static_creation_order(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(
+        "app.services.kline_sync.intraday_monitor_support",
+        lambda capset: {"available": True, "source": "minute_batch", "max_symbols": 1, "reason": "ok"},
+    )
+    early = _rule("r_early", symbols=["600519.SH"])
+    early["created_at"] = "2026-01-01T00:00:00+00:00"
+    late = _rule("r_late", symbols=["000001.SZ"])
+    late["created_at"] = "2026-02-01T00:00:00+00:00"
+    for rule in (early, late):
+        monitor_rules.validate(rule)
+        monitor_rules.save_one(tmp_path, monitor_rules.normalize(rule))
+
+    listed = monitor_rules_api.list_rules(_fake_request(tmp_path))
+    by_id = {r["id"]: r for r in listed["rules"]}
+    assert by_id["r_early"]["intraday_pool_status"] == "protected"
+    assert by_id["r_early"]["intraday_pool_truncated_symbols"] == 0
+    assert "本规则" not in by_id["r_early"]["runtime_warning"]
+    assert by_id["r_late"]["intraday_pool_status"] == "truncated"
+    assert by_id["r_late"]["intraday_pool_truncated_symbols"] == 1
+    assert "本规则" in by_id["r_late"]["runtime_warning"]
+    assert "截断" in by_id["r_late"]["runtime_warning"]
+
+
+def test_dynamic_scope_uses_single_dimension_snapshot(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(
+        "app.services.kline_sync.intraday_monitor_support",
+        lambda capset: {"available": True, "source": "minute_batch", "max_symbols": 100, "reason": "ok"},
+    )
+    for i, sym in enumerate(["600000.SH", "000001.SZ", "300750.SZ", "510300.SH", "510500.SH"]):
+        lots_domain.save_one(tmp_path, _lot(f"lot_snap_{i}", sym))
+    repo = MagicMock()
+    repo.store.data_dir = tmp_path
+    repo.resolve_asset_type.return_value = "stock"
+    repo.get_etf_symbol_set.return_value = {"510300.SH", "510500.SH"}
+    repo.get_index_symbol_set.return_value = set()
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    rule = _rule("r_snap_holdings", scope="holdings")
+    monitor_rules.validate(rule)
+    monitor_rules.save_one(tmp_path, monitor_rules.normalize(rule))
+
+    listed = monitor_rules_api.list_rules(req)
+    row = next(r for r in listed["rules"] if r["id"] == "r_snap_holdings")
+    assert row["resolved_symbol_count"] == 3
+    assert repo.get_etf_symbol_set.call_count == 1
+    assert repo.get_index_symbol_set.call_count == 1
+    assert repo.resolve_asset_type.call_count == 0
+
+
+def test_dynamic_scope_keeps_symbols_when_dimension_snapshot_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(
+        "app.services.kline_sync.intraday_monitor_support",
+        lambda capset: {"available": True, "source": "minute_batch", "max_symbols": 100, "reason": "ok"},
+    )
+    for i, sym in enumerate(["600000.SH", "000001.SZ", "300750.SZ", "510300.SH", "510500.SH"]):
+        lots_domain.save_one(tmp_path, _lot(f"lot_fail_{i}", sym))
+    repo = MagicMock()
+    repo.store.data_dir = tmp_path
+    repo.get_etf_symbol_set.side_effect = RuntimeError("ETF 维表不可用")
+    repo.get_index_symbol_set.return_value = set()
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    rule = _rule("r_snap_fail", scope="holdings")
+    monitor_rules.validate(rule)
+    monitor_rules.save_one(tmp_path, monitor_rules.normalize(rule))
+
+    listed = monitor_rules_api.list_rules(req)
+    row = next(r for r in listed["rules"] if r["id"] == "r_snap_fail")
+    assert row["resolved_symbol_count"] == 5
+    assert repo.get_etf_symbol_set.call_count == 1
+
+
+def test_list_rules_skips_rule_missing_id(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    req = _fake_request(tmp_path)
+    monkeypatch.setattr(
+        monitor_rules_api.monitor_rules,
+        "load_all",
+        lambda data_dir: [{
+            "name": "无 id 规则", "type": "signal", "asset_type": "stock",
+            "scope": "symbols", "symbols": ["600000.SH"], "enabled": True,
+            "logic": "and", "conditions": [{"field": "rsi_14", "op": "<", "value": 50}],
+        }],
+    )
+    listed = monitor_rules_api.list_rules(req)
+    assert len(listed["rules"]) == 1
+    assert "resolved_symbol_count" not in listed["rules"][0]
 
 
 # ── 前置 B: API 路径超限不静默返回空, 优先保留 symbols 规则 ──

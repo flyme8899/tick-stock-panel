@@ -320,7 +320,7 @@ def validate(rule: dict) -> None:
             raise ValueError("scope=watchlist_group 时必须选择自选分组")
         if rule.get("asset_type", "stock") != "stock":
             raise ValueError("自选分组作用域仅支持个股")
-    # holdings 作用域: 评估时实时解析 strategy/lots.py 的活跃批次成员
+    # holdings 作用域: 评估时实时解析 strategy/lots.py 的全部已登记批次成员
     # (批次增删自动生效), 无需额外绑定字段。
     if uses_intraday_signals(rule) and rule.get("scope") not in {
         "symbols", "watchlist_group", "holdings",

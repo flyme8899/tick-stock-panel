@@ -5,7 +5,7 @@ import {
   isIntradaySignalField,
 } from './signals'
 import { monitorScopeLabel, monitorTagLabel } from './monitorLabels'
-import { scopeSupportsIntradaySignals } from './monitorScope'
+import { nextScopeForAssetSwitch, scopeSupportsIntradaySignals } from './monitorScope'
 
 it('maps intraday custom signals to csgi_ and daily signals to csg_', () => {
   expect(customSignalFieldKey({ id: 'fast_cross', timeframe: 'intraday' })).toBe('csgi_fast_cross')
@@ -46,4 +46,15 @@ it('maps holdings scope to Chinese and allows intraday scopes', () => {
   for (const scope of ['all', 'sector', '', null]) {
     expect(scopeSupportsIntradaySignals(scope)).toBe(false)
   }
+})
+
+it('resets hidden scope selections when switching asset type', () => {
+  expect(nextScopeForAssetSwitch('index', 'holdings')).toBe('symbols')
+  expect(nextScopeForAssetSwitch('index', 'watchlist_group')).toBe('symbols')
+  expect(nextScopeForAssetSwitch('index', 'all')).toBe('symbols')
+  expect(nextScopeForAssetSwitch('index', 'sector')).toBe('symbols')
+  expect(nextScopeForAssetSwitch('etf', 'watchlist_group')).toBe('symbols')
+  expect(nextScopeForAssetSwitch('etf', 'holdings')).toBe('holdings')
+  expect(nextScopeForAssetSwitch('stock', 'holdings')).toBe('holdings')
+  expect(nextScopeForAssetSwitch('stock', 'symbols')).toBe('symbols')
 })
