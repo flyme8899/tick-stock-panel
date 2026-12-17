@@ -38,9 +38,10 @@ const CHART_WINDOWS: { key: SeriesWindow; label: string }[] = [
 ]
 
 // 字段定义:键 → (中文名, 格式化类型)
-// pct=百分点(存的是 12.3 表示 12.3%); amount=金额(元,转亿/万亿); perShare=每股; num=普通数值(保留2位)
-type FmtType = 'pct' | 'amount' | 'perShare' | 'num'
-type FieldDef = { label: string; fmt: FmtType; group?: string }
+// pct=百分点(存的是 12.3 表示 12.3%); ratio_pct=倍率(存的是 0.8 表示 80%);
+// amount=金额(元,转亿/万亿); perShare=每股; num=普通数值(保留2位)
+type FmtType = 'pct' | 'ratio_pct' | 'amount' | 'perShare' | 'num'
+type FieldDef = { label: string; fmt: FmtType; group?: string; hint?: string }
 
 const FIELD_DEFS: Record<TabKey, FieldDef[]> = {
   metrics: [
@@ -56,7 +57,12 @@ const FIELD_DEFS: Record<TabKey, FieldDef[]> = {
     { label: '资产负债率', fmt: 'pct', key: 'debt_to_asset_ratio' } as any,
     { label: '营业收入同比增长', fmt: 'pct', key: 'revenue_yoy' } as any,
     { label: '净利润同比增长', fmt: 'pct', key: 'net_income_yoy' } as any,
-    { label: '经营现金/营收', fmt: 'pct', key: 'operating_cash_to_revenue' } as any,
+    {
+      label: '经营现金/营收',
+      fmt: 'ratio_pct',
+      key: 'operating_cash_to_revenue',
+      hint: '经营现金/营收（上游指标，原始值为倍率：0.8 表示 80%，1.0 表示 100%）。生产实测该列中位约 1.00，与「经营现金流净额 ÷ 营业收入」（中位约 0.05）不符，具体口径待上游核实，请勿直接当作净现比使用。',
+    } as any,
     { label: '存货周转率', fmt: 'num', key: 'inventory_turnover' } as any,
   ],
   income: [
@@ -117,6 +123,9 @@ function formatValue(v: number | null | undefined, fmt: FmtType): string {
     case 'pct':
       // 存储的是百分点(12.3 表示 12.3%),直接保留2位 + %
       return `${v.toFixed(2)}%`
+    case 'ratio_pct':
+      // 存储的是倍率(0.8 表示 80%),乘 100 后保留2位 + %
+      return `${(v * 100).toFixed(2)}%`
     case 'amount':
       // 金额(元)→ 亿/万亿;保留负号
       return fmtBigNum(v)
@@ -300,6 +309,7 @@ export function StockFinancialDetail({ symbol, name }: Props) {
                     return (
                       <div
                         key={def.key}
+                        title={def.hint}
                         className="flex items-baseline justify-between gap-3 py-2 border-b border-border/40"
                       >
                         <span className="text-xs text-secondary shrink-0">{def.label}</span>
