@@ -24,7 +24,7 @@ vi.mock('./FinancialMetricsCharts', () => ({
   FinancialMetricsCharts: () => null,
 }))
 
-const OCF_LABEL = '经营现金流净额/营收'
+const OCF_LABEL = '经营现金/营收'
 
 let host: HTMLDivElement
 let root: Root
@@ -81,12 +81,14 @@ describe('StockFinancialDetail 核心指标单位', () => {
     }
   })
 
-  it('operating_cash_to_revenue 行文案准确表达经营现金流比率与倍率口径', () => {
+  it('operating_cash_to_revenue 行文案含倍率说明与口径警示, 不把净现比当定义', () => {
     renderMetrics({ operating_cash_to_revenue: 1.0037 })
     const row = rowOf(OCF_LABEL)
-    expect(row.title).toContain('经营现金流净额 ÷ 营业收入')
+    expect(row.title).toContain('倍率')
     expect(row.title).toContain('0.8 表示 80%')
-    expect(row.title).toContain('不是销售收现率')
+    expect(row.title).toContain('中位约 1.00')
+    expect(row.title).toContain('请勿直接当作净现比使用')
+    expect(row.title).not.toContain('不是销售收现率')
   })
 
   it('百分点字段保持原样, 不乘 100', () => {

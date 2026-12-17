@@ -58,10 +58,10 @@ const FIELD_DEFS: Record<TabKey, FieldDef[]> = {
     { label: '营业收入同比增长', fmt: 'pct', key: 'revenue_yoy' } as any,
     { label: '净利润同比增长', fmt: 'pct', key: 'net_income_yoy' } as any,
     {
-      label: '经营现金流净额/营收',
+      label: '经营现金/营收',
       fmt: 'ratio_pct',
       key: 'operating_cash_to_revenue',
-      hint: '经营现金流净额 ÷ 营业收入；原始值为倍率（0.8 表示 80%），不是销售收现率。',
+      hint: '经营现金/营收（上游指标，原始值为倍率：0.8 表示 80%，1.0 表示 100%）。生产实测该列中位约 1.00，与「经营现金流净额 ÷ 营业收入」（中位约 0.05）不符，具体口径待上游核实，请勿直接当作净现比使用。',
     } as any,
     { label: '存货周转率', fmt: 'num', key: 'inventory_turnover' } as any,
   ],
