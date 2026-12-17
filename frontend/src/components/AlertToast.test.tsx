@@ -96,6 +96,64 @@ it('toast shows Chinese signal tags and rewrites interval text', async () => {
   })
 })
 
+it('toast shows evidence-class and bar-state badges in Chinese without raw keys', async () => {
+  const evidenceAlerts: AlertEvent[] = [
+    {
+      ts: 3,
+      source: 'strategy',
+      type: 'buy_signal',
+      symbol: '600000.SH',
+      name: '浦发银行',
+      message: '策略「均线」买入信号 浦发银行',
+      signals: [],
+      severity: 'info',
+      bar_state: 'intraday_forming',
+      evidence_class: 'backtestable_signal',
+    },
+    {
+      ts: 4,
+      source: 'price',
+      type: 'price',
+      symbol: '600000.SH',
+      name: '浦发银行',
+      message: '收盘价>=10.0 · 现价 12.0 · +5.0%',
+      signals: [],
+      severity: 'info',
+      bar_state: 'intraday_forming',
+      evidence_class: 'alert_only',
+    },
+    {
+      ts: 5,
+      source: 'date',
+      type: 'date_reminder',
+      symbol: '',
+      name: null,
+      message: '日期提醒 · 今日到期',
+      signals: [],
+      severity: 'info',
+      bar_state: 'n/a',
+      evidence_class: 'alert_only',
+    },
+  ]
+  const host = mount(<AlertToastContainer />)
+  await act(async () => {
+    pushAlertToasts(evidenceAlerts)
+  })
+  const text = host.textContent ?? ''
+  expect(text).toContain('可回测信号')
+  expect(text).toContain('盘中告警')
+  expect(text).toContain('规则提醒')
+  // 两条 intraday_forming 渲染徽章, date 的 n/a 不渲染
+  expect(text.match(/盘中形成中/g)?.length).toBe(2)
+  for (const raw of ['alert_only', 'backtestable_signal', 'intraday_forming', 'bar_closed', 'eod_confirmed']) {
+    expect(text).not.toContain(raw)
+  }
+  const closers = host.querySelectorAll('button[aria-label="关闭通知"]')
+  await act(async () => {
+    closers.forEach(button => (button as HTMLButtonElement).click())
+  })
+})
+
 it('monitor widget rows never show raw signal keys', async () => {
   const host = mount(<MonitorWidget onStockClick={() => {}} />, true)
   const text = host.textContent ?? ''

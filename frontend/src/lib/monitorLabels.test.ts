@@ -1,6 +1,8 @@
 import { expect, it } from 'vitest'
 import {
   abnormalWindowLabel,
+  alertBarStateLabel,
+  alertEvidenceClassLabel,
   hitDirectionLabel,
   hitFamilyLabel,
   monitorBadgeText,
@@ -52,6 +54,28 @@ it('maps buy-sell hit families to chips and refuses to label composite', () => {
   expect(hitFamilyLabel('')).toBeNull()
   expect(hitFamilyLabel(null)).toBeNull()
   expect(hitFamilyLabel(undefined)).toBeNull()
+})
+
+it('maps alert evidence class and bar state to Chinese without leaking raw keys', () => {
+  expect(alertEvidenceClassLabel('alert_only')).toBe('盘中告警')
+  expect(alertEvidenceClassLabel('alert_only', 'date')).toBe('规则提醒')
+  expect(alertEvidenceClassLabel('backtestable_signal')).toBe('可回测信号')
+  expect(alertEvidenceClassLabel('unknown_key')).toBe('其他')
+  expect(alertEvidenceClassLabel('')).toBe('')
+  expect(alertEvidenceClassLabel(null)).toBe('')
+  expect(alertEvidenceClassLabel(undefined)).toBe('')
+
+  expect(alertBarStateLabel('intraday_forming')).toBe('盘中形成中')
+  expect(alertBarStateLabel('bar_closed')).toBe('K线已闭合')
+  expect(alertBarStateLabel('eod_confirmed')).toBe('收盘确认')
+  expect(alertBarStateLabel('n/a')).toBe('')
+  expect(alertBarStateLabel('')).toBe('')
+  expect(alertBarStateLabel('unknown_state')).toBe('其他')
+
+  for (const raw of ['alert_only', 'backtestable_signal', 'intraday_forming', 'bar_closed', 'eod_confirmed']) {
+    expect(alertEvidenceClassLabel(raw)).not.toContain(raw)
+    expect(alertBarStateLabel(raw)).not.toContain(raw)
+  }
 })
 
 it('maps direction_label to research wording, never to trading verbs', () => {

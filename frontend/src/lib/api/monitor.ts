@@ -271,6 +271,11 @@ export interface AlertEvent {
   abnormal_value?: number
   abnormal_threshold?: number
   abnormal_closeness?: number
+  /** 告警 bar 状态: intraday_forming=盘中形成中; bar_closed=K线已闭合;
+   *  eod_confirmed=收盘确认; n/a=无行情 bar (日期提醒) */
+  bar_state?: 'intraday_forming' | 'bar_closed' | 'eod_confirmed' | 'n/a'
+  /** 证据分级: alert_only=盘中告警 (不可回测); backtestable_signal=可回测信号 */
+  evidence_class?: 'alert_only' | 'backtestable_signal'
   /** ext 富化字段 (行业/概念等), 键为 "{configId}__{fieldName}" */
   [key: string]: unknown
 }

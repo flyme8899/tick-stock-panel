@@ -12,7 +12,7 @@ import { QK } from '@/lib/queryKeys'
 import { fmtPrice, fmtPct, priceColorClass } from '@/lib/format'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { cn } from '@/lib/cn'
-import { abnormalWindowLabel, hitDirectionLabel, hitFamilyLabel, monitorBadgeText, monitorDisplayText, monitorScopeLabel, monitorTagLabel } from '@/lib/monitorLabels'
+import { abnormalWindowLabel, alertBarStateLabel, alertEvidenceClassLabel, hitDirectionLabel, hitFamilyLabel, monitorBadgeText, monitorDisplayText, monitorScopeLabel, monitorTagLabel } from '@/lib/monitorLabels'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { LEGACY_STRATEGY_NOTIFY_EVENTS, STRATEGY_NOTIFY_EVENT_OPTIONS, strategyEventMeta, strategyName } from '@/lib/strategyMonitorEvents'
 import { boardTag } from '@/components/stock-table/primitives'
@@ -52,6 +52,37 @@ const SOURCE_BADGE_STYLE: Record<string, string> = {
   volume_delta: 'bg-rose-500/10 text-rose-400 border-rose-500/20 dark:text-rose-300',
   date:     'bg-violet-500/10 text-violet-500 border-violet-500/20 dark:text-violet-300',
   buy_sell: 'bg-sky-500/10 text-sky-600 border-sky-500/20 dark:text-sky-300',
+}
+
+const EVIDENCE_BADGE_STYLE: Record<string, string> = {
+  alert_only: 'bg-sky-500/10 text-sky-600 border-sky-500/20 dark:text-sky-300',
+  backtestable_signal: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/20 dark:text-emerald-300',
+}
+const BAR_STATE_BADGE_STYLE: Record<string, string> = {
+  intraday_forming: 'bg-amber-500/10 text-amber-600 border-amber-500/20 dark:text-amber-300',
+  bar_closed: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/20 dark:text-emerald-300',
+  eod_confirmed: 'bg-accent/10 text-accent border-accent/20',
+}
+
+/** 告警证据分级徽章: 老历史记录缺字段或 bar_state=n/a 时不渲染。 */
+function AlertEvidenceBadges({ ev }: { ev: AlertEvent }) {
+  const evidenceLabel = alertEvidenceClassLabel(ev.evidence_class, ev.source)
+  const barLabel = alertBarStateLabel(ev.bar_state)
+  if (!evidenceLabel && !barLabel) return null
+  return (
+    <>
+      {evidenceLabel && (
+        <span className={cn('rounded border px-1.5 py-0.5 text-[9px] font-medium', EVIDENCE_BADGE_STYLE[ev.evidence_class ?? ''] ?? 'bg-elevated text-muted border-border')}>
+          {evidenceLabel}
+        </span>
+      )}
+      {barLabel && (
+        <span className={cn('rounded border px-1.5 py-0.5 text-[9px] font-medium', BAR_STATE_BADGE_STYLE[ev.bar_state ?? ''] ?? 'bg-elevated text-muted border-border')}>
+          {barLabel}
+        </span>
+      )}
+    </>
+  )
 }
 
 /**
@@ -643,6 +674,7 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
                           <span className={cn('rounded border px-1.5 py-0.5 text-[9px] font-medium', SOURCE_BADGE_STYLE.strategy)}>
                             {sname}
                           </span>
+                          <AlertEvidenceBadges ev={ev} />
                         </div>
                         {ev.symbol ? (
                           <div className="mt-1 flex min-w-0 items-center gap-1.5">
@@ -733,6 +765,7 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
                             return monitorBadgeText(shown, ev.type || ev.source, customNames)
                           })()}
                         </span>
+                        <AlertEvidenceBadges ev={ev} />
                       </div>
                       {/* 详情行: 实际命中信号为主 (有 signals 时); 无 truth 命中则回退条件摘要 */}
                       {ev.signals && ev.signals.length > 0 ? (

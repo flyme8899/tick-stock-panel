@@ -132,3 +132,35 @@ export function monitorScopeLabel(scope: string | null | undefined): string {
   if (!raw) return '其他'
   return MONITOR_SCOPE_LABELS[raw] ?? '其他'
 }
+
+/**
+ * 告警/可回测信号二分元数据 → 中文徽章。
+ * 老历史记录没有这两个字段: 空值返回 '' (不渲染徽章), 未知键安全回退「其他」。
+ */
+export const ALERT_EVIDENCE_CLASS_LABELS: Record<string, string> = {
+  alert_only: '盘中告警',
+  backtestable_signal: '可回测信号',
+}
+
+export const ALERT_BAR_STATE_LABELS: Record<string, string> = {
+  intraday_forming: '盘中形成中',
+  bar_closed: 'K线已闭合',
+  eod_confirmed: '收盘确认',
+  'n/a': '',
+}
+
+export function alertEvidenceClassLabel(
+  evidenceClass: string | null | undefined,
+  source?: string | null,
+): string {
+  const raw = (evidenceClass ?? '').trim()
+  if (!raw) return ''
+  if (raw === 'alert_only' && source === 'date') return '规则提醒'
+  return ALERT_EVIDENCE_CLASS_LABELS[raw] ?? '其他'
+}
+
+export function alertBarStateLabel(barState: string | null | undefined): string {
+  const raw = (barState ?? '').trim()
+  if (!raw) return ''
+  return ALERT_BAR_STATE_LABELS[raw] ?? '其他'
+}
