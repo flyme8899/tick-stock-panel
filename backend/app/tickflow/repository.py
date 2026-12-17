@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
@@ -70,6 +70,23 @@ def replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: flo
 def enriched_dirname(asset_type: str) -> str:
     """asset_type → enriched parquet 目录名。ETF 走独立目录, 其余(stock)用日K enriched。"""
     return "kline_etf_enriched" if asset_type == "etf" else "kline_daily_enriched"
+
+
+# enriched 数据目录 (按资产类型分开; index 不在 enriched_dirname 的 stock/etf 二分流内)
+_ENRICHED_TABLE_BY_ASSET = {
+    "stock": "kline_daily_enriched",
+    "etf": "kline_etf_enriched",
+    "index": "kline_index_enriched",
+}
+
+# compute_enriched_today 的 prev_enriched 必须带的列 (交叉信号/均线状态基准)。
+# 磁盘 enriched 分区只存 14 列窄表, 缺这些指标列时需从历史窗口重算。
+_PREV_ENRICHED_REQUIRED_COLUMNS = (
+    "symbol", "date", "close",
+    "ma5", "ma10", "ma20", "ma30", "ma60",
+    "macd_dif", "macd_dea", "kdj_k", "kdj_d",
+    "boll_upper", "boll_lower",
+)
 
 
 # 盘中递推状态的最长窗口 (交易日): MA60 部分和 tail(59)、60 日动量 tail(60)
@@ -389,6 +406,11 @@ class KlineRepository:
         self._etf_symbol_set_cache: set[str] | None = None
         self._index_enriched_cache: pl.DataFrame | None = None
         self._index_enriched_cache_date: date | None = None
+        # 盘中增量 prev_enriched 缓存: (asset_type, before_date) → (完整 enriched, 基准日)
+        # 每个交易日首轮加载一次 T-1, 后续 6 秒轮询直接命中内存; key 含 before_date
+        # 跨日自动切换基准。
+        self._prev_enriched_cache: dict[tuple[str, date], tuple[pl.DataFrame, date | None]] = {}
+        self._prev_enriched_lock = threading.Lock()
 
         # ---- enriched 后台预热 ----
         # 启动时 compute_indicators (107万行, 低配机 50s+) 移出 lifespan 关键路径,
@@ -467,6 +489,7 @@ class KlineRepository:
         # 指数 enriched 同样只失效不重建 (懒加载)
         self._index_enriched_cache = None
         self._index_enriched_cache_date = None
+        self._invalidate_prev_enriched_cache()
 
         if background:
             logger.info("cache refresh: enriched 推后台线程预热")
@@ -561,6 +584,7 @@ class KlineRepository:
         self._name_map_cache = None
         self._index_enriched_cache = None
         self._index_enriched_cache_date = None
+        self._invalidate_prev_enriched_cache()
 
     def _refresh_enriched(self) -> None:
         from app.services.heavy_job_limiter import shared_heavy_job_limiter
@@ -578,6 +602,8 @@ class KlineRepository:
         """
         try:
             started = time.perf_counter()
+            # 历史/最新缓存重建后, T-1 基准缓存重新解析 (避免沿用旧快照)
+            self._invalidate_prev_enriched_cache()
             refresh_generation = self.get_matrix_data_generation("stock")
             logger.info("enriched refresh start")
 
@@ -1049,6 +1075,7 @@ class KlineRepository:
     def _refresh_etf_enriched(self) -> None:
         """从 ETF enriched parquet 加载最新日到内存缓存。"""
         try:
+            self._invalidate_prev_enriched_cache("etf")
             enriched_dir = self.store.data_dir / "kline_etf_enriched"
             dates = sorted(
                 p.name[5:] for p in enriched_dir.glob("date=*")
@@ -1096,6 +1123,7 @@ class KlineRepository:
         指数无复权需求, 不读 raw_close/raw_high/raw_low。
         """
         try:
+            self._invalidate_prev_enriched_cache("index")
             enriched_dir = self.store.data_dir / "kline_index_enriched"
             dates = sorted(
                 p.name[5:] for p in enriched_dir.glob("date=*")
@@ -1180,12 +1208,17 @@ class KlineRepository:
             self._name_map_cache = None
             logger.info("ETF instruments 缓存已加载: %d 只", len(df_all))
 
-    def get_enriched_latest(self) -> tuple[pl.DataFrame, date | None]:
+    def get_enriched_latest(self, before_date: date | None = None) -> tuple[pl.DataFrame, date | None]:
         """返回缓存的 enriched 最新日 DataFrame + 日期。如无缓存则懒加载。
 
         后台预热期间 (_enriched_warming=True) 返回空表, 不触发同步重算 ——
         否则首次访问会把异步化想避免的 50s+ 计算拉回同步路径。
+
+        before_date 非 None: 返回严格早于该日期的最近已完成交易日完整 enriched
+        (等价 get_prev_enriched(before_date, "stock"), 不改变无参调用的旧语义)。
         """
+        if before_date is not None:
+            return self.get_prev_enriched(before_date, "stock")
         if self._enriched_cache is None:
             if self._enriched_warming:
                 return pl.DataFrame(), None
@@ -1194,13 +1227,21 @@ class KlineRepository:
             return pl.DataFrame(), self._enriched_cache_date
         return self._enriched_cache, self._enriched_cache_date
 
-    def get_enriched_latest_asset(self, asset_type: str, refresh: bool = True) -> tuple[pl.DataFrame, date | None]:
+    def get_enriched_latest_asset(
+        self,
+        asset_type: str,
+        refresh: bool = True,
+        before_date: date | None = None,
+    ) -> tuple[pl.DataFrame, date | None]:
         """按资产类型返回最新 enriched 缓存。stock 保持旧缓存语义。
 
         refresh=False: 缓存冷时不触发同步 _refresh_etf_enriched(300 天 scan+compute)。
         供行情轮询线程使用 —— 避免在热路径上做重活阻塞股票行情/告警;缓存由 ETF 实时
         flush 焐热, 未焐热(无 ETF 实时数据)时返回空表, 本轮跳过 ETF 评估即可。
+        before_date 非 None: 返回严格早于该日期的最近已完成交易日完整 enriched。
         """
+        if before_date is not None:
+            return self.get_prev_enriched(before_date, asset_type)
         if asset_type == "stock":
             return self.get_enriched_latest()
         if asset_type == "etf":
@@ -1216,6 +1257,158 @@ class KlineRepository:
                 return pl.DataFrame(), self._index_enriched_cache_date
             return self._index_enriched_cache, self._index_enriched_cache_date
         return pl.DataFrame(), None
+
+    def _latest_enriched_date_before(self, before_date: date, asset_type: str) -> date | None:
+        """最近一个严格早于 before_date 的 enriched 已存在日期 (内存/磁盘取最大)。"""
+        candidates: list[date] = []
+        table = _ENRICHED_TABLE_BY_ASSET.get(asset_type)
+        if table:
+            root = self.store.data_dir / table
+            try:
+                for part in root.glob("date=*"):
+                    if not part.is_dir():
+                        continue
+                    try:
+                        d = date.fromisoformat(part.name[5:])
+                    except ValueError:
+                        continue
+                    if d < before_date:
+                        candidates.append(d)
+            except OSError:
+                pass
+        if asset_type == "stock":
+            hist = self._enriched_history_cache
+            if hist is not None and not hist.is_empty() and "date" in hist.columns:
+                mx = hist.filter(pl.col("date") < before_date)["date"].max()
+                if isinstance(mx, date):
+                    candidates.append(mx)
+            if self._enriched_cache_date is not None and self._enriched_cache_date < before_date:
+                candidates.append(self._enriched_cache_date)
+        elif asset_type == "etf":
+            if self._etf_enriched_cache_date is not None and self._etf_enriched_cache_date < before_date:
+                candidates.append(self._etf_enriched_cache_date)
+        elif asset_type == "index":
+            if self._index_enriched_cache_date is not None and self._index_enriched_cache_date < before_date:
+                candidates.append(self._index_enriched_cache_date)
+        return max(candidates) if candidates else None
+
+    def _load_enriched_for_date(self, asset_type: str, target_date: date) -> pl.DataFrame:
+        """取指定交易日的完整 enriched (含指标), 供盘中 T-1 基准使用。
+
+        顺序: 完整历史缓存 → 最新日缓存(日期匹配) → 磁盘分区(若含完整指标) →
+        磁盘窄表按近 150 自然日即时重算指标。全部失败返回空表 (调用方走全量回退)。
+        """
+        required = set(_PREV_ENRICHED_REQUIRED_COLUMNS)
+        if asset_type == "stock":
+            hist = self._enriched_history_cache
+            if hist is not None and not hist.is_empty() and "date" in hist.columns:
+                sub = hist.filter(pl.col("date") == target_date)
+                if not sub.is_empty() and required <= set(sub.columns):
+                    return sub
+        cache, cache_date = {
+            "stock": (self._enriched_cache, self._enriched_cache_date),
+            "etf": (self._etf_enriched_cache, self._etf_enriched_cache_date),
+            "index": (self._index_enriched_cache, self._index_enriched_cache_date),
+        }.get(asset_type, (None, None))
+        if (
+            cache is not None
+            and not cache.is_empty()
+            and cache_date == target_date
+            and required <= set(cache.columns)
+        ):
+            return cache
+        table = _ENRICHED_TABLE_BY_ASSET.get(asset_type)
+        if table is None:
+            return pl.DataFrame()
+        root = self.store.data_dir / table
+        part = root / f"date={target_date.isoformat()}" / "part.parquet"
+        if not part.exists():
+            return pl.DataFrame()
+        try:
+            schema_names = set(pl.read_parquet_schema(part).names())
+        except Exception as e:  # noqa: BLE001
+            logger.warning("prev enriched 分区 schema 读取失败 %s: %s", part, e)
+            return pl.DataFrame()
+        if required <= schema_names:
+            try:
+                df = pl.read_parquet(part)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("prev enriched 分区读取失败 %s: %s", part, e)
+                return pl.DataFrame()
+            if not df.is_empty():
+                return df.filter(pl.col("date") == target_date) if "date" in df.columns else df
+        # 窄表 (14 列) 无指标: 读近 150 自然日窗口重算完整指标, 只取目标日
+        try:
+            from app.indicators.pipeline import compute_indicators, enriched_recompute_columns
+
+            start = target_date - timedelta(days=150)
+            glob_path = self._enriched_glob if asset_type == "stock" else str(root / "**" / "*.parquet")
+            lf = (
+                scan_enriched_parquet(glob_path)
+                .filter((pl.col("date") >= start) & (pl.col("date") <= target_date))
+                .sort(["symbol", "date"])
+            )
+            cols = enriched_recompute_columns(lf.collect_schema().names())
+            hist = guarded_collect(lf.select(cols), priority="background")
+            if hist.is_empty():
+                return pl.DataFrame()
+            return compute_indicators(hist).filter(pl.col("date") == target_date)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("prev enriched 指标重算失败 (%s %s): %s", asset_type, target_date, e)
+            return pl.DataFrame()
+
+    def _invalidate_prev_enriched_cache(self, asset_type: str | None = None) -> None:
+        """失效盘中 T-1 基准缓存 (全量或按资产类型), 仅在字典操作期间持锁。"""
+        with self._prev_enriched_lock:
+            if asset_type is None:
+                self._prev_enriched_cache.clear()
+                return
+            for key in [k for k in self._prev_enriched_cache if k[0] == asset_type]:
+                self._prev_enriched_cache.pop(key, None)
+
+    def get_prev_enriched(
+        self,
+        before_date: date,
+        asset_type: str = "stock",
+    ) -> tuple[pl.DataFrame, date | None]:
+        """返回严格早于 before_date 的最近已完成交易日完整 enriched (含指标)。
+
+        盘中 `_flush_live_enriched` 的 T-1 基准: `_enriched_cache` 每轮 flush 后会变成
+        今天, 不能再拿它当"昨天"; 本方法始终以 `< before_date` 的最近分区/历史为准,
+        并按 (asset_type, before_date) 缓存 —— 6 秒轮询命中内存, 不重读 Parquet;
+        before_date 跨日后 key 变化, 自动切换到新的 T-1。
+        """
+        key = (asset_type, before_date)
+        with self._prev_enriched_lock:
+            cached = self._prev_enriched_cache.get(key)
+        if cached is not None:
+            return cached
+        if (
+            self._enriched_warming
+            and self._enriched_history_cache is None
+            and self._enriched_cache is None
+        ):
+            # 对齐 get_enriched_latest 的后台预热守卫: 不把 150 日重算拉进轮询线程
+            return pl.DataFrame(), None
+        prev_date = self._latest_enriched_date_before(before_date, asset_type)
+        df = (
+            self._load_enriched_for_date(asset_type, prev_date)
+            if prev_date is not None
+            else pl.DataFrame()
+        )
+        if df.is_empty():
+            logger.warning(
+                "prev enriched 不可用 (%s, before=%s, prev_date=%s): 本轮回落全量计算",
+                asset_type, before_date, prev_date,
+            )
+        result = (df, prev_date)
+        with self._prev_enriched_lock:
+            # 丢弃同资产其它 before_date 的旧基准 (跨日切换), 并缓存本轮结果
+            # (含空结果, 避免每个 6 秒轮询重复重读/重算失败)
+            for k in [k for k in self._prev_enriched_cache if k != key and k[0] == asset_type]:
+                self._prev_enriched_cache.pop(k, None)
+            self._prev_enriched_cache[key] = result
+        return result
 
     def get_enriched_history(self, target_date: date, lookback_days: int) -> pl.DataFrame | None:
         """返回预计算的 enriched 历史数据 (仅 lookback 范围, 不含 warmup)。

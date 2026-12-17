@@ -107,10 +107,51 @@ def test_feature_frame_open_30m_and_day_extremes():
     assert frame["day_low_dist"][5] == pytest.approx(10.5 / 9.9 - 1)
 
 
+@pytest.mark.parametrize(
+    ("second", "expected"),
+    [
+        (0, ["09:30"]),          # 09:30:00 竞价 bar 已完成, 09:31 bar 尚在形成
+        (30, ["09:30"]),         # 09:30:30 09:31 bar 仍形成中
+        (59, ["09:30"]),         # 09:30:59 09:31 bar 仍形成中
+        (60, ["09:30", "09:31"]),  # 09:31:00 09:31 bar 闭合, 此刻才纳入
+    ],
+)
+def test_feature_frame_cutoff_completed_end_labelled_bars(second, expected):
+    """分钟 bar 为结束标注: datetime <= cutoff 即已完成。
+
+    09:30:00 是开盘集合竞价 bar (已完成); 09:31:00 覆盖 09:30-09:31 是首根
+    常规 1 分钟 bar。09:30:00/30/59 时 09:31 bar 仍形成中, 绝不提前泄漏。
+    """
+    df = _bars([10.0, 11.0, 12.0], start=datetime(2026, 9, 4, 9, 30))
+    cutoff = datetime(2026, 9, 4, 9, 30, 0) + timedelta(seconds=second)
+    frame = build_feature_frame(df, cutoff=cutoff)
+    assert frame["datetime"].dt.strftime("%H:%M").to_list() == expected
+
+
 def test_feature_frame_cutoff_drops_incomplete_bar():
     df = _bars([10.0, 10.1, 10.2])
-    frame = build_feature_frame(df, cutoff=datetime(2026, 9, 4, 9, 32))
+    # 09:31:59 时 09:32 bar 仍形成中 → 只保留 09:30/09:31 两根已完成 bar
+    frame = build_feature_frame(df, cutoff=datetime(2026, 9, 4, 9, 31, 59))
     assert frame.height == 2
+
+
+def test_evaluator_does_not_leak_forming_bar_before_close():
+    prices = [10.0, 11.0]
+    df = _bars(prices)
+    evaluator = IntradaySignalEvaluator()
+    kwargs = {
+        "symbols": {SYMBOL},
+        "prev_close": {SYMBOL: 10.0},
+        "asset_type": "stock",
+    }
+    # 09:30:59: 09:31 bar 仍形成中 (数据帧里即便已带到未来 bar 也不得泄漏)
+    assert evaluator.evaluate(
+        df, now=datetime(2026, 9, 4, 9, 30, 59), **kwargs,
+    ) == []
+    # 09:31:00: 09:31 bar 刚闭合 → 上穿 0 轴触发
+    fired = evaluator.evaluate(df, now=datetime(2026, 9, 4, 9, 31, 0), **kwargs)
+    assert len(fired) == 1
+    assert fired[0]["signal_intraday_zero_cross_up"] is True
 
 
 # ══ 校验与编译 ═══════════════════════════════════════════

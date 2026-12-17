@@ -1850,11 +1850,13 @@ class QuoteService:
 
             # ---- 尝试增量路径 ----
             live_agg = self._repo.get_live_agg() if asset_type == "stock" else pl.DataFrame()
-            prev_enriched, prev_date = (
-                self._repo.get_enriched_latest()
-                if asset_type == "stock"
-                else self._repo.get_enriched_latest_asset(asset_type)
-            )
+            # 严格取 T-1 完整 enriched: _enriched_cache 每轮 flush 后已是今天, 不能当"昨天"。
+            # 仅 stock 增量路径需要 (且 live_agg 为空时直接走全量回退), 不在预热/回退时
+            # 让 ETF/指数或空 live_agg 轮询触发 150 日重算。
+            prev_enriched: pl.DataFrame = pl.DataFrame()
+            prev_date = None
+            if asset_type == "stock" and not live_agg.is_empty():
+                prev_enriched, prev_date = self._repo.get_prev_enriched(today, "stock")
 
             use_incremental = (
                 asset_type == "stock"

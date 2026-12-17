@@ -3,6 +3,13 @@
 单一口径源: 监控评估(quote_service) / 分钟策略执行(引擎注入) / 分钟回测 / 回放验证
 共用本模块构造特征, 保证四条路径对同一段分钟数据产出完全一致的特征值。
 
+分钟 bar 时间戳契约 (与生产 data/kline_minute 实测及 CONTRIBUTING §3.3 一致):
+  - datetime 是 bar 的**结束时刻** (结束标注), 常规 1 分钟 bar 覆盖 (t-1min, t]:
+    09:31..11:30 与 13:01..15:00 (没有 13:00 bar, 午休后首根结束标注为 13:01);
+  - 另有 09:30 开盘集合竞价 bar (09:30:00 完成);
+  - 时刻 now 只有 `datetime <= now` 的 bar 已完成; `datetime > now` 的 bar
+    仍形成中 (例如 09:30:30 时的 09:31 bar), 绝不提前纳入特征帧/信号判断。
+
 设计:
   - 会话对齐: 滚动窗口只在本时段(09:30-11:30 / 13:00-15:00)内回看,
     不跨午休、不跨日; 日累计类特征(vwap/当日高低)按交易日分组。
@@ -65,7 +72,8 @@ def build_feature_frame(
                  OHLC 缺失时相关特征降级为 null)。可包含多个交易日, 特征按日分组。
       prev_close: 映射 symbol → 昨收(已复权口径需与分钟价一致); 缺失标的的
                  pct_vs_prev_close 为 null。
-      cutoff: 只使用严格早于 cutoff 的 bar(盘中传入当前分钟; 回放/回测传 None)。
+      cutoff: 只使用已完成 bar: 结束标注的 `datetime <= cutoff` (盘中传入当前时刻
+              now; 回放/回测传 None)。`datetime > cutoff` 的形成中 bar 不纳入。
 
     返回: symbol/datetime + INTRADAY_FEATURES 全部特征列(Float64, 可 null)。
     """
@@ -86,7 +94,8 @@ def build_feature_frame(
     if cutoff is not None:
         cut = _naive(cutoff)
         if cut is not None:
-            df = df.filter(pl.col("datetime") < cut)
+            # 结束标注: datetime 即 bar 闭合时刻; <= cutoff 才是已完成 bar
+            df = df.filter(pl.col("datetime") <= cut)
     df = df.drop_nulls("datetime").sort(["symbol", "datetime"])
     if df.is_empty():
         return empty

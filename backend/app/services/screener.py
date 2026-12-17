@@ -15,6 +15,7 @@ from pathlib import Path
 
 import polars as pl
 
+from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import scan_enriched_parquet
 from app.tickflow.repository import KlineRepository
 
@@ -465,7 +466,9 @@ class ScreenerService:
             if engine is not None:
                 daily_bars = engine.minute_daily_history_bars(strategy_ids)
                 if daily_bars > 0:
-                    daily_history = self._load_enriched_history(as_of, daily_bars)
+                    # 与 minute_replay 对齐: T 日盘中只给 T-1 及更早的完成态日线,
+                    # 不含 as_of 当日形成中的 enriched bar (消除线上/回测日线窗口分叉)。
+                    daily_history = self._load_enriched_history(as_of - timedelta(days=1), daily_bars)
             return StrategyDataContext(
                 asset_type=self.asset_type,
                 timeframe=timeframe,
@@ -495,11 +498,16 @@ class ScreenerService:
         )
 
     def _load_minute_history(self, as_of: date, current: pl.DataFrame | None) -> pl.DataFrame:
-        """分钟策略数据源: 优先 as_of 当日分钟分区, 缺失时回退全市场最近分区。
+        """分钟策略数据源: 只读 as_of 当日分钟分区, 缺失时显式报错(绝不回退其它日)。
 
         只按日期直读单个分区文件 (get_minute_by_dates), 与全量 glob 扫描解耦,
         内存只随当日分区大小 (~67万行) 走。标的池限定为 enriched 快照 universe;
-        分区与快照的日期差是允许的 (分钟分区可能比 enriched 更新, 行自带时间戳)。
+        「用昨日分钟分区冒充今日」会让盘中策略/前端看到错日信号, 与
+        minute_replay 的「缺分区显式跳过、不回退最近日」纪律相反, 因此:
+        - 空库 / 无任何分钟分区 → 原有引导错误;
+        - 缺 as_of 当日分区 (本地最新 != as_of) → 记 WARNING 并抛明确 ValueError;
+        - as_of 分区存在但标的池无命中行 → 记 WARNING 返回空表 (策略自然 0 命中);
+        - 实盘日 (as_of=今天) 只给 datetime <= now 的已完成 bar, 形成中 bar 不泄漏。
         """
         if self.asset_type != "stock":
             raise ValueError("分钟策略当前仅支持 A 股")
@@ -510,14 +518,45 @@ class ScreenerService:
             return pl.DataFrame()
         df = self.repo.get_minute_by_dates(symbols, [as_of])
         if df.is_empty():
-            fallback = self.repo.latest_minute_date_global()
-            if fallback is None:
-                raise ValueError(
-                    "无分钟K数据 — 请先在 数据→分钟K 完成同步, 或开启盘中增量刷新"
+            if not self._minute_partition_exists(as_of):
+                latest = self.repo.latest_minute_date_global()
+                if latest is None:
+                    raise ValueError(
+                        "无分钟K数据 — 请先在 数据→分钟K 完成同步, 或开启盘中增量刷新"
+                    )
+                msg = (
+                    f"缺少 {as_of.isoformat()} 当日分钟K数据（本地最新分钟分区为 "
+                    f"{latest.isoformat()}）；分钟策略不回退其它交易日，"
+                    "请先同步当日分钟K或改用已有交易日 as_of"
                 )
-            if fallback != as_of:
-                df = self.repo.get_minute_by_dates(symbols, [fallback])
+                logger.warning("%s", msg)
+                raise ValueError(msg)
+            logger.warning(
+                "分钟K分区 %s 存在但标的池无命中数据 (symbols=%d)",
+                as_of.isoformat(), len(symbols),
+            )
+            return df
+        # 实盘日 (as_of=今天): 只给已完成的分钟 bar (结束标注 datetime <= now),
+        # 与 intraday_features 的 cutoff 契约一致; 历史日/回测分区已全天完成不裁。
+        if as_of == cn_today():
+            now = cn_now()
+            if now.tzinfo is not None:
+                now = now.astimezone(CN_TZ).replace(tzinfo=None)
+            dt = pl.col("datetime")
+            if df.schema["datetime"].time_zone is not None:
+                dt = dt.dt.convert_time_zone("Asia/Shanghai").dt.replace_time_zone(None)
+            df = df.filter(dt <= now)
         return df
+
+    def _minute_partition_exists(self, as_of: date) -> bool:
+        """as_of 当日分钟分区是否存在 (目录名判断, 不扫描 parquet)。"""
+        lister = getattr(self.repo, "list_minute_dates", None)
+        if callable(lister):
+            try:
+                return bool(lister(as_of, as_of, "stock"))
+            except Exception:  # noqa: BLE001
+                pass
+        return self.repo.latest_minute_date_global() == as_of
 
     def latest_date(self) -> date | None:
         if self.asset_type != "stock":
