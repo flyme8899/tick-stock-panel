@@ -404,7 +404,7 @@ def _etf_row(record: dict) -> dict | None:
 
 
 def _dedupe(rows: list[dict]) -> list[dict]:
-    """同一张表常被识别两遍。按代码只留第一次出现的行，免得重复行占满 80 行上限。"""
+    """同一张表常被识别两遍。按代码只留第一次出现的行，免得重复行占满 ETF 上限。"""
     seen: set[str] = set()
     kept: list[dict] = []
     for row in rows:

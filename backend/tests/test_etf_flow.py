@@ -21,6 +21,7 @@ from app.news.config import (
     vision_model,
 )
 from app.news.etf_flow import (
+    MAX_ETF,
     MISSING_SOURCE,
     PAGE_FETCH_TIMEOUT,
     SOGOU_SEARCH_URL,
@@ -37,6 +38,7 @@ from app.news.etf_flow import (
     _unescape_url_fragment,
     _unique_long_link,
     _wechat_query_params,
+    agree_flow_signs,
     apply_trade_date,
     backfill_dates,
     backfill_etf_flow,
@@ -51,6 +53,7 @@ from app.news.etf_flow import (
     ingest_wechat_url,
     is_check_morning,
     main,
+    merge_flows,
     normalize_flow,
     parse_netease_article,
     parse_netease_media,
@@ -3046,3 +3049,136 @@ def test_post_vision_clamps_request_timeout_to_remaining_budget(monkeypatch):
     assert timeout.connect <= 10.0
     assert timeout.write <= 30.0
     assert timeout.pool <= 10.0
+
+
+def _etf_rows(count: int, *, start: int = 0) -> list[dict]:
+    rows = []
+    for n in range(start, start + count):
+        code = "159928" if n == 0 else f"159{n:03d}"
+        rows.append(
+            {
+                "name": f"测试ETF{n:03d}",
+                "code": code,
+                "net_1d": round((n + 1) * 0.13, 2),
+                "net_5d": round(-(n + 1) * 0.21, 2),
+                "net_20d": round((n + 1) * 0.34, 2),
+            }
+        )
+    return rows
+
+
+def _etf_payload(count: int, *, start: int = 0) -> dict:
+    return {
+        "trade_date": "2026-10-09",
+        "unit": "亿元",
+        "overview": {"net_1d": 12.5, "net_5d": 20.0, "net_20d": -3.0},
+        "broad_index": [
+            {"name": "沪深300", "code": "000300", "net_1d": 9.0, "net_5d": None, "net_20d": None}
+        ],
+        "categories": [
+            {"name": f"测试分类{i}", "net_1d": float(i + 1), "net_5d": None, "net_20d": None}
+            for i in range(8)
+        ],
+        "etfs": _etf_rows(count, start=start),
+    }
+
+
+def _vision_answer(payload: dict) -> dict:
+    return {
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"content": json.dumps(payload, ensure_ascii=False)},
+            }
+        ]
+    }
+
+
+def test_etf_flow_keeps_127_etfs_through_vision_and_ingest(news_db, monkeypatch):
+    payload = _etf_payload(127)
+    answer = _vision_answer(payload)
+
+    normalized = normalize_flow(payload)
+    assert len(normalized["etfs"]) == 127
+    assert "159928" in {row["code"] for row in normalized["etfs"]}
+    assert len(parse_vision_response(answer)["etfs"]) == 127
+
+    monkeypatch.setenv("NEWS_ETF_FLOW_ENABLED", "true")
+    client = Client(
+        media=_text("netease_media.html"),
+        article=_text("netease_article.html"),
+        vision=answer,
+    )
+    saved = _collect(client, news_db, SATURDAY, today_trading=False, yesterday_trading=True)
+    assert saved["inserted"] == 1
+
+    row = get_store()._conn.execute("SELECT raw_json FROM news_items").fetchone()
+    raw = json.loads(row["raw_json"])
+    stored = raw["extracted"]["etfs"]
+    assert len(stored) == 127
+    by_code = {item["code"]: item for item in stored}
+    assert by_code["159928"]["net_1d"] == 0.13
+    assert by_code["159928"]["net_5d"] == -0.21
+    assert by_code["159928"]["net_20d"] == 0.34
+
+    from app.fund_flow.etf_inflow import _extracted_flows
+
+    mapped = _extracted_flows(raw["extracted"])
+    assert mapped["159928"] == {"net_1d": 0.13, "net_5d": -0.21, "net_20d": 0.34}
+
+
+def test_etf_cap_truncates_above_max_etf_with_warning(news_db, caplog):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    count = MAX_ETF + 20
+    payload = _etf_payload(count)
+    extracted = normalize_flow(payload)
+    assert len(extracted["etfs"]) == MAX_ETF
+    assert extracted["etfs"][0]["code"] == "159928"
+    assert extracted["etfs"][-1]["code"] == _etf_rows(count)[MAX_ETF - 1]["code"]
+    assert f"抽取到 {count} 只 ETF" in caplog.text
+    assert f"MAX_ETF={MAX_ETF}" in caplog.text
+
+    caplog.clear()
+    left = _etf_payload(MAX_ETF)
+    right = _etf_payload(MAX_ETF, start=6)
+    agreed = agree_flow_signs(left, right)
+    assert len(agreed["etfs"]) == MAX_ETF
+    assert f"超过上限 MAX_ETF={MAX_ETF}" in caplog.text
+
+    caplog.clear()
+    merged = merge_flows([_etf_payload(count)])
+    assert len(merged["etfs"]) == MAX_ETF
+    assert f"抽取到 {count} 只 ETF" in caplog.text
+
+
+def test_partial_truncated_etf_json_retries_with_higher_budget(news_db):
+    partial = {
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {
+                    "content": '{"trade_date":"2026-10-09","unit":"亿元","overview":{"net_1d":1.0},"etfs":[{"name":"测试ETF000","code":"159928","net_1d":0.',
+                    "reasoning_content": "思考",
+                },
+            }
+        ]
+    }
+    full = _vision_answer(_etf_payload(127))
+
+    class Seq(_ImageDownload):
+        def __init__(self):
+            self.posts = []
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            self.posts.append(json)
+            return Resp("", url, payload=partial if len(self.posts) == 1 else full)
+
+    client = Seq()
+    extracted = _call_vision(client, ["https://nimg.ws.126.net/a.jpg"])
+    assert len(extracted["etfs"]) == 127
+    assert len(client.posts) == 2
+    assert [body["max_tokens"] for body in client.posts] == [
+        VISION_OCR_MAX_TOKENS,
+        VISION_LENGTH_MAX_TOKENS,
+    ]
+    assert client.posts[0]["model"] == client.posts[1]["model"]
