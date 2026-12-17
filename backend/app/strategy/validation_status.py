@@ -15,9 +15,7 @@ REVERSE_NOTE = "历史上该信号后 20 日显著跑输行业"
 RETIRED_NOTE = "已下线，不作为买点展示，也不推送"
 UNVERIFIED_NOTE = "未经验证"
 FACTOR_RANK_NOTE = (
-    "导出失败；右尾收益结构下止损/掉池卖出可能显著削弱收益, 如需关闭请显式设置 "
-    "exit_on_score_drop=False 与 overrides={'stop_loss': None, 'max_hold_days': None}"
-    " (严禁传 0: 0 会触发立即出场)"
+    "导出失败；右尾策略默认的止损与跌出阈值卖出可能削弱收益，研究回测中可显式关闭"
 )
 REFERENCE_NOTE = "历史未证实，仅供参考"
 BULLISH_ALIGNMENT_NOTE = f"{REFERENCE_NOTE}。历史上信号后 5 日偏弱"

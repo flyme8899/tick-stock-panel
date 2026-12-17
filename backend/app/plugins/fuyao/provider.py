@@ -931,16 +931,17 @@ class FuyaoProvider:
         "calculate_parent_holder_net_profit_yoy_growth_ratio": "net_income_yoy",
         "operating_cash_flow_net_divide_income": "operating_cash_to_revenue",
         "inventory_turnover_ratio": "inventory_turnover",
-        # 官方文档里的无前缀 YoY 别名 (同一 canonical; 实测带 calculate_ 前缀的键优先,
-        # 见 _METRICS_DOC_ALIASES)。不改变上面既有映射。
+        # 官方文档 operating_income_yoy_growth_ratio = 营业收入同比增长率, 与
+        # revenue_yoy 同义; 实测带 calculate_ 前缀的键优先(见 _METRICS_DOC_ALIASES)。
+        # 文档 net_profit_yoy_growth_ratio = 净利润同比增长率(未明写「归母」),
+        # 而仓内 net_income_yoy 口径为归母净利润同比(factors/registry.py:220),
+        # 二者不同义: 不做别名映射, 保持原键透传为扩展列, 避免与 net_income_yoy 混列。
         "operating_income_yoy_growth_ratio": "revenue_yoy",
-        "net_profit_yoy_growth_ratio": "net_income_yoy",
     }
     # 只作兜底的文档别名: 同一响应里若有非别名键 (实测 calculate_* 等) 已给出同一
     # canonical 字段, 以非别名键为准, 与指标返回顺序无关。
     _METRICS_DOC_ALIASES = frozenset({
         "operating_income_yoy_growth_ratio",
-        "net_profit_yoy_growth_ratio",
     })
 
     def get_financials(

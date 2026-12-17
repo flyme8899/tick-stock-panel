@@ -332,8 +332,18 @@ def test_total_share_events_missing_announce_column_returns_none(monkeypatch, ca
     assert len(warnings) == 1
 
 
-def test_all_null_announce_history_falls_back_to_instruments_without_raising() -> None:
-    """整张股本表所有行 announce_date 都为空: 全表回退 instruments, 不抛异常。"""
+def test_all_null_announce_history_falls_back_to_instruments_without_raising(
+    monkeypatch, caplog,
+) -> None:
+    """整张股本表所有行 announce_date 都为空: 全表回退 instruments, 不抛异常。
+
+    丢弃行告警与全部回退告警各自模块级去重一次, 且记录丢弃行数与涉及标的数。
+    """
+    from app.backtest import matrix as matrix_module
+
+    monkeypatch.setattr(matrix_module, "_warned_missing_announce_date", False)
+    monkeypatch.setattr(matrix_module, "_warned_dropped_null_announce", False)
+    monkeypatch.setattr(matrix_module, "_warned_empty_share_events", False)
     dates = [date(2024, 4, 15), date(2024, 6, 28)]
     instruments = pl.DataFrame({
         "symbol": ["AAA.SZ"],
@@ -346,18 +356,76 @@ def test_all_null_announce_history_falls_back_to_instruments_without_raising() -
         "announce_date": [None, None],
         "total_shares": [100.0, 400.0],
     })
-    _names, fields, _limits = _instrument_axis_values(
-        ["AAA.SZ"],
-        {"total_shares"},
-        instruments,
-        time_count=len(dates),
-        trading_dates=dates,
-        share_history=history,
-    )
+    with caplog.at_level(logging.WARNING, logger=matrix_module.__name__):
+        _names, fields, _limits = _instrument_axis_values(
+            ["AAA.SZ"],
+            {"total_shares"},
+            instruments,
+            time_count=len(dates),
+            trading_dates=dates,
+            share_history=history,
+        )
+        _names_again, fields_again, _limits_again = _instrument_axis_values(
+            ["AAA.SZ"],
+            {"total_shares"},
+            instruments,
+            time_count=len(dates),
+            trading_dates=dates,
+            share_history=history,
+        )
     np.testing.assert_array_equal(
         fields["total_shares"][:, 0],
         np.array([999, 999], dtype=np.float32),
     )
+    np.testing.assert_array_equal(
+        fields_again["total_shares"][:, 0],
+        np.array([999, 999], dtype=np.float32),
+    )
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+    drop_warnings = [message for message in messages if "丢弃缺 announce_date" in message]
+    fallback_warnings = [message for message in messages if "回退 instruments" in message]
+    assert len(drop_warnings) == 1
+    assert len(fallback_warnings) == 1
+    assert "2 行" in drop_warnings[0] and "1 个标的" in drop_warnings[0]
+    assert "2 行" in fallback_warnings[0] and "1 个标的" in fallback_warnings[0]
+
+
+def test_null_announce_rows_dropped_warns_once_with_counts(monkeypatch, caplog) -> None:
+    """行级 announce_date 为空被丢弃时只告警一次, 记录行数与涉及标的数。"""
+    from app.backtest import matrix as matrix_module
+
+    monkeypatch.setattr(matrix_module, "_warned_dropped_null_announce", False)
+    monkeypatch.setattr(matrix_module, "_warned_empty_share_events", False)
+    history = pl.DataFrame({
+        "symbol": ["AAA.SZ", "AAA.SZ", "BBB.SZ", "CCC.SZ"],
+        "period_end": [
+            date(2023, 12, 31), date(2024, 3, 31),
+            date(2024, 3, 31), date(2024, 3, 31),
+        ],
+        "announce_date": [date(2024, 4, 15), None, None, date(2024, 4, 15)],
+        "total_shares": [100.0, 900.0, 200.0, 300.0],
+    })
+    with caplog.at_level(logging.WARNING, logger=matrix_module.__name__):
+        first = _total_share_events(history, ["AAA.SZ", "BBB.SZ"])
+        second = _total_share_events(history, ["AAA.SZ", "BBB.SZ"])
+
+    assert first is not None and second is not None
+    assert first["symbol"].to_list() == ["AAA.SZ"]
+    assert first["total_shares"].to_list() == [100.0]
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+    drop_warnings = [message for message in messages if "丢弃缺 announce_date" in message]
+    assert len(drop_warnings) == 1
+    assert "2 行" in drop_warnings[0]
+    assert "2 个标的" in drop_warnings[0]
+    assert not any("回退 instruments" in message for message in messages)
 
 
 def test_missing_announce_column_falls_back_to_instruments_and_warns_once(
@@ -397,17 +465,11 @@ def test_missing_announce_column_falls_back_to_instruments_and_warns_once(
     })
 
     with caplog.at_level(logging.WARNING, logger=matrix_module.__name__):
-        first = load_market_data_matrix_from_parquet(
-            root, days[0], days[-1],
-            field_columns={"raw_close", "total_shares"},
-            instruments=instruments,
-        )
-        second = load_market_data_matrix_from_parquet(
-            root, days[0], days[-1],
-            field_columns={"raw_close", "total_shares"},
-            instruments=instruments,
-        )
+        first_history = matrix_module._load_matrix_share_history(root)
+        second_history = matrix_module._load_matrix_share_history(root)
 
+    assert first_history is None
+    assert second_history is None
     warnings = [
         record.getMessage()
         for record in caplog.records
@@ -416,12 +478,13 @@ def test_missing_announce_column_falls_back_to_instruments_and_warns_once(
     assert len(warnings) == 1
     assert "总股本" in warnings[0]
     # 缺公告日列 → 历史总股本不可用, 整段回退 instruments 当前股本 999。
-    np.testing.assert_array_equal(
-        first.field("total_shares")[:, 0],
-        np.array([999, 999], dtype=np.float32),
+    loaded = load_market_data_matrix_from_parquet(
+        root, days[0], days[-1],
+        field_columns={"raw_close", "total_shares"},
+        instruments=instruments,
     )
     np.testing.assert_array_equal(
-        second.field("total_shares")[:, 0],
+        loaded.field("total_shares")[:, 0],
         np.array([999, 999], dtype=np.float32),
     )
 

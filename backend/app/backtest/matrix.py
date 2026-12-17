@@ -75,6 +75,8 @@ _MATRIX_DISK_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 _warned_missing_announce_date = False
+_warned_dropped_null_announce = False
+_warned_empty_share_events = False
 
 
 def _warn_missing_announce_date_once() -> None:
@@ -86,6 +88,34 @@ def _warn_missing_announce_date_once() -> None:
     logger.warning(
         "财务股本表缺少 announce_date 列：历史总股本回退为 instruments 当前值, "
         "历史总市值/流通市值口径可能失真"
+    )
+
+
+def _warn_dropped_null_announce_once(dropped_rows: int, dropped_symbols: int) -> None:
+    """一次性告警: 因缺公告日丢弃行会拉长「最早已知值」的回填窗口。"""
+    global _warned_dropped_null_announce
+    if _warned_dropped_null_announce:
+        return
+    _warned_dropped_null_announce = True
+    logger.warning(
+        "财务股本表丢弃缺 announce_date 的行 %d 行 (涉及 %d 个标的)："
+        "早于首条有效记录的区间只能沿用最早已知总股本, 回填窗口被拉长",
+        dropped_rows,
+        dropped_symbols,
+    )
+
+
+def _warn_empty_share_events_once(dropped_rows: int, dropped_symbols: int) -> None:
+    """一次性告警: 过滤后没有有效总股本事件, 历史总股本整段回退当前维表股本。"""
+    global _warned_empty_share_events
+    if _warned_empty_share_events:
+        return
+    _warned_empty_share_events = True
+    logger.warning(
+        "财务股本表过滤缺 announce_date 行后无有效总股本事件 (丢弃 %d 行, 涉及 %d 个标的)："
+        "历史总股本整段回退 instruments 当前值, 历史总市值/流通市值口径可能失真",
+        dropped_rows,
+        dropped_symbols,
     )
 
 
@@ -2532,6 +2562,9 @@ def _total_share_events(history: pl.DataFrame, symbols: Sequence[str]) -> pl.Dat
     或者公告还没发布, 这条股本都不能进当天的回测。公告日为空的行直接丢弃,
     绝不回退到 period_end (否则年报 12-31 会在次年公告前泄露, CONTRIBUTING §3.4)。
     整列缺 announce_date 时历史不可用, 返回 None 由调用方回退 instruments 股本。
+
+    注意: 丢弃缺公告日的早期行会把首条有效记录后移, 从而拉长
+    「早于首条有效记录用最早已知值」的前向回填窗口。
     """
     if history.is_empty() or not {"symbol", "period_end", "total_shares"} <= set(history.columns):
         return None
@@ -2542,18 +2575,24 @@ def _total_share_events(history: pl.DataFrame, symbols: Sequence[str]) -> pl.Dat
     period = _share_date_expr("period_end", schema)
     announce = _share_date_expr("announce_date", schema)
     available = pl.max_horizontal(period, announce)
+    projected = history.select(
+        pl.col("symbol").cast(pl.Utf8).alias("symbol"),
+        available.alias("_available"),
+        period.alias("_period_end"),
+        pl.col("total_shares").cast(pl.Float64, strict=False).alias("total_shares"),
+        announce.alias("_announce_date"),
+    )
+    requested = projected.filter(
+        pl.col("symbol").is_not_null() & pl.col("symbol").is_in(list(symbols))
+    )
+    dropped = requested.filter(pl.col("_announce_date").is_null())
+    dropped_rows = dropped.height
+    dropped_symbols = dropped.get_column("symbol").n_unique()
+    if dropped_rows > 0:
+        _warn_dropped_null_announce_once(dropped_rows, dropped_symbols)
     events = (
-        history.select(
-            pl.col("symbol").cast(pl.Utf8),
-            available.alias("_available"),
-            period.alias("_period_end"),
-            pl.col("total_shares").cast(pl.Float64, strict=False),
-            announce.alias("_announce_date"),
-        )
-        .filter(
-            pl.col("symbol").is_in(list(symbols))
-            & pl.col("symbol").is_not_null()
-            & pl.col("_announce_date").is_not_null()
+        requested.filter(
+            pl.col("_announce_date").is_not_null()
             & pl.col("_available").is_not_null()
             & pl.col("total_shares").is_not_null()
             & (pl.col("total_shares") > 0)
@@ -2565,6 +2604,7 @@ def _total_share_events(history: pl.DataFrame, symbols: Sequence[str]) -> pl.Dat
         .sort(["symbol", "_ord"])
     )
     if events.is_empty():
+        _warn_empty_share_events_once(dropped_rows, dropped_symbols)
         return None
     return events
 
@@ -2593,6 +2633,9 @@ def _write_asof_total_shares(
     **最早一条已知总股本**, 而不是 instruments 里的最新股本, 避免把之后的
     增发或送转提前用到上市初期。财务表里完全没有记录的股票才用 fallback
     (instruments 当前总股本, 或缺失时为 NaN)。
+
+    注意: 缺公告日被丢弃的早期行会把首条有效记录后移, 拉长
+    「早于首条有效记录用最早已知值」的回填窗口, 最早已知值可能来自更晚的报告期。
     """
     events = _total_share_events(history, symbols)
     if events is None:

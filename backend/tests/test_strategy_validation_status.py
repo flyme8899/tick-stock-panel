@@ -85,6 +85,9 @@ def test_classification_covers_every_builtin_strategy():
         assert metas[sid]["validation_status"] == status
         assert metas[sid]["validation_note"] == note
     assert metas["factor_rank_research"]["validation_note"] == FACTOR_RANK_NOTE
+    assert FACTOR_RANK_NOTE.startswith("导出失败；")
+    assert "exit_on_score_drop" not in FACTOR_RANK_NOTE
+    assert "overrides" not in FACTOR_RANK_NOTE
     assert all(item["validation_note"] == REVERSE_NOTE for sid in REVERSE for item in [metas[sid]])
 
 

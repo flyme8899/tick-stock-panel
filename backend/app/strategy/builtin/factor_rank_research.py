@@ -75,8 +75,6 @@ MAX_HOLD_DAYS = 30
 
 _MAX_FACTORS = 4
 _VALID_DIRECTIONS = {"high", "low"}
-_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
-_BOOL_FALSE = frozenset({"", "0", "false", "no", "off"})
 
 
 class FactorRankResearchMatrixStrategy:
@@ -210,19 +208,15 @@ def _bounded_float(value: object, name: str) -> float:
 
 
 def _bool_param(value: object, *, default: bool) -> bool:
-    """bool 参数归一: 直接 run 路径不经过 backtest 的 bool 归一 (字符串 "false" 等)。"""
-    if value is None:
-        return default
+    """bool 参数归一: 逐行对齐 backtest/strategy.py 的 ``_normalize_params``。
+
+    bool → 自身; str → ``value.lower() == "true"``; 其它 (含 None/0/1) → 参数默认值。
+    """
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    text = str(value).strip().lower()
-    if text in _BOOL_TRUE:
-        return True
-    if text in _BOOL_FALSE:
-        return False
-    return default
+    if isinstance(value, str):
+        return value.lower() == "true"
+    return bool(default)
 
 
 def _limit_top_rank(

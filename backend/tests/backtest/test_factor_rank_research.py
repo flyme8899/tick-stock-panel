@@ -270,6 +270,58 @@ def test_exit_on_score_drop_accepts_string_false():
     assert signals.exit.sum() == 0
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (True, True),
+        (False, False),
+        ("true", True),
+        ("TRUE", True),
+        ("false", False),
+        (" false ", False),
+        ("", False),
+        ("1", False),
+        ("yes", False),
+        ("on", False),
+        ("0", False),
+        ("no", False),
+        ("off", False),
+        ("unknown", False),
+        (None, True),
+        (0, True),
+        (0.0, True),
+        (1, True),
+    ],
+)
+def test_bool_param_matches_backtest_normalize_params(raw, expected):
+    """直接 run 与 backtest 两条路径对 bool 参数的归一逐输入一致。"""
+    from app.strategy.builtin.factor_rank_research import _bool_param
+
+    strategy = StrategyEngine._load_file(STRATEGY_PATH)
+    normalized = StrategyBacktestService._normalize_params(
+        {"exit_on_score_drop": raw}, strategy
+    )
+    assert normalized["exit_on_score_drop"] is expected
+    assert _bool_param(raw, default=True) is expected
+
+    market = _market()
+    common = {
+        "scoring": {"amount": 1.0, "turnover_rate": 1.0},
+        "directions": {"amount": "high", "turnover_rate": "low"},
+        "entry_score": 60.0,
+        "exit_score": 25.0,
+        "top_rank": 1,
+    }
+    direct = strategy.matrix_strategy.compute_signals(
+        market, {**common, "exit_on_score_drop": raw}
+    )
+    via_backtest = strategy.matrix_strategy.compute_signals(
+        market, {**common, "exit_on_score_drop": normalized["exit_on_score_drop"]}
+    )
+    np.testing.assert_array_equal(direct.exit, via_backtest.exit)
+    assert bool(direct.exit.any()) is expected
+
+
 def test_meta_declares_exit_on_score_drop_bool_param_default_true():
     meta = StrategyEngine._load_file(STRATEGY_PATH).meta
 
@@ -283,8 +335,12 @@ def test_meta_declares_exit_on_score_drop_bool_param_default_true():
     assert "stop_loss" not in {param["id"] for param in meta["params"]}
     assert "exit_on_score_drop=False" in meta["description"]
     assert "严禁传 0" in meta["description"]
-    assert "exit_on_score_drop=False" in meta["validation_note"]
-    assert "严禁传 0" in meta["validation_note"]
+    assert "导出失败；" in meta["validation_note"]
+    assert "止损" in meta["validation_note"]
+    assert "跌出阈值" in meta["validation_note"]
+    assert "研究回测" in meta["validation_note"]
+    assert "exit_on_score_drop" not in meta["validation_note"]
+    assert "overrides" not in meta["validation_note"]
 
 
 class _RepoStub:
@@ -356,6 +412,7 @@ def test_backtest_stop_loss_none_disables_stop_loss_exit():
     assert result.error is None, f"回测失败: {result.error}"
     assert result.trades, "应产出交易"
     assert all(trade["exit_reason"] != "stop_loss" for trade in result.trades)
+    assert all(trade["exit_reason"] != "signal" for trade in result.trades)
 
 
 def test_backtest_stop_loss_zero_still_triggers_exit():
