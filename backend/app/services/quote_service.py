@@ -284,6 +284,8 @@ class QuoteService:
         self._index_quotes_cache: pl.DataFrame | None = None
         self._intraday_signal_evaluator = IntradaySignalEvaluator()
         self._intraday_signal_bucket: dict[str, str] = {}
+        # 分时标的池超限告警去重键: (asset_type, total, limit)
+        self._intraday_overflow_warned: set[tuple[str, int, int]] = set()
         # 午休/收盘最终同步状态: 到边界后必须成功拉取一版行情, 再进入休盘态。
         self._final_sync_done: set[tuple[date, str]] = set()
         self._final_sync_failed: dict[tuple[date, str], str] = {}
@@ -1535,10 +1537,17 @@ class QuoteService:
 
     def _inject_intraday_signals(self, enriched: pl.DataFrame, engine, asset_type: str) -> pl.DataFrame:
         """每分钟为分时信号规则批量获取一次数据并注入临时布尔列。"""
+        get_pool = getattr(engine, "intraday_signal_pool", None)
         get_symbols = getattr(engine, "intraday_signal_symbols", None)
-        if not callable(get_symbols):
+        if callable(get_pool):
+            pool = get_pool(asset_type) or {}
+            symbols = set(pool.get("symbols") or ())
+            priority = list(pool.get("priority") or sorted(symbols))
+        elif callable(get_symbols):
+            symbols = set(get_symbols(asset_type) or ())
+            priority = sorted(symbols)
+        else:
             return enriched
-        symbols = get_symbols(asset_type)
         if not symbols:
             return enriched
 
@@ -1552,7 +1561,11 @@ class QuoteService:
             fetch_intraday_monitor_batch,
             intraday_monitor_support,
         )
-        from app.services.price_basis import minute_prev_close, minute_reads_are_adjusted, repo_data_dir
+        from app.services.price_basis import (
+            minute_prev_close,
+            minute_reads_are_adjusted,
+            repo_data_dir,
+        )
 
         capset = getattr(self._app_state, "capabilities", None)
 
@@ -1570,8 +1583,16 @@ class QuoteService:
                     minute_df = pl.DataFrame()
         if minute_df.is_empty():
             support = intraday_monitor_support(capset)
-            if not support["available"] or len(symbols) > int(support["max_symbols"]):
+            if not support["available"]:
                 return self._intraday_signal_evaluator.inject(enriched, [])
+            limit = int(support["max_symbols"])
+            if len(symbols) > limit:
+                # 绝不静默丢弃整池: 存量 scope=symbols 规则标的优先, 剩余配额
+                # 给动态范围 (watchlist_group/holdings), 超出部分截断并告警。
+                kept = priority[:limit]
+                dropped = len(symbols) - len(kept)
+                self._warn_intraday_pool_overflow(asset_type, len(symbols), limit, dropped)
+                symbols = set(kept)
             minute_df = fetch_intraday_monitor_batch(sorted(symbols), capset, now=now)
         prev_close: dict[str, float] = {}
         available_cols = set(enriched.columns)
@@ -1606,6 +1627,24 @@ class QuoteService:
             signals=self._load_intraday_signal_defs(),
         )
         return self._intraday_signal_evaluator.inject(enriched, signals)
+
+    def _warn_intraday_pool_overflow(
+        self, asset_type: str, total: int, limit: int, dropped: int,
+    ) -> None:
+        """分时标的池超限告警 (同一 asset_type/总量/上限 仅记一次)。"""
+        warned = getattr(self, "_intraday_overflow_warned", None)
+        if warned is None:
+            warned = set()
+            self._intraday_overflow_warned = warned
+        key = (asset_type, total, limit)
+        if key in warned:
+            return
+        warned.add(key)
+        logger.warning(
+            "分时信号标的池超限: %s 共 %d 只 > 上限 %d, "
+            "已优先保留指定标的规则并截断 %d 只",
+            asset_type, total, limit, dropped,
+        )
 
     def _load_intraday_signal_defs(self) -> list[dict]:
         """加载自定义盘中信号定义(带指纹缓存); 失败时退化为仅内置 4 信号。"""

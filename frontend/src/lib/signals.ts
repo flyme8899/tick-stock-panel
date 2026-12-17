@@ -248,3 +248,41 @@ export function cnSignal(name: string, customNames?: Record<string, string>): st
   if (customNames && name in customNames) return customNames[name]
   return SIGNAL_LABELS[name] ?? FIELD_LABELS[name] ?? name
 }
+
+/** 自定义信号 → 信号列名: 盘中信号用 csgi_ 前缀, 日线保持 csg_。 */
+export function customSignalFieldKey(signal: { id: string; timeframe?: string | null }): string {
+  return signal.timeframe === 'intraday' ? `csgi_${signal.id}` : `csg_${signal.id}`
+}
+
+export interface CustomSignalPickerOption {
+  key: string
+  label: string
+  timeframe: 'daily' | 'intraday'
+}
+
+/** 自定义信号列表 → 选择器选项 (按 kind 过滤, 盘中信号键统一 csgi_)。 */
+export function buildCustomSignalOptions<T extends {
+  id: string
+  name: string
+  kind?: string
+  enabled?: boolean
+  timeframe?: string | null
+}>(
+  list: T[],
+  kind: 'entry' | 'exit',
+  filterCustomByKind: boolean,
+): CustomSignalPickerOption[] {
+  return list
+    .filter(s => s.enabled !== false && (!filterCustomByKind || s.kind === kind || s.kind === 'both'))
+    .map(s => ({
+      key: customSignalFieldKey(s),
+      label: s.name,
+      timeframe: s.timeframe === 'intraday' ? 'intraday' : 'daily',
+    }))
+}
+
+/** 是否为分时信号列 (内置 4 个或自定义盘中 csgi_)。 */
+export function isIntradaySignalField(field: string | null | undefined): boolean {
+  const raw = field ?? ''
+  return MONITOR_INTRADAY_SIGNAL_OPTIONS.includes(raw) || raw.startsWith('csgi_')
+}

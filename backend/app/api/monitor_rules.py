@@ -82,7 +82,7 @@ class RuleModel(BaseModel):
     enabled: bool = True
     type: str          # strategy | signal | price | market | sector | abnormal
     asset_type: str = "stock"   # stock | etf (etf: strategy 型走 ETF 历史加载器)
-    scope: str = "symbols"   # symbols | all | sector | watchlist_group
+    scope: str = "symbols"   # symbols | all | sector | watchlist_group | holdings
     symbols: list[str] = []
     # watchlist_group 作用域: 绑定的自选分组 id (成员动态解析, 增删自选自动生效)
     group_id: str | None = None
@@ -131,12 +131,12 @@ def get_options(request: Request):
     """返回可选字段、信号列、运算符、枚举,供前端表单使用。"""
     from app.indicators.pipeline import ENRICHED_COLUMNS
     from app.services.kline_sync import intraday_monitor_support
-    from app.strategy.custom_signals import ALLOWED_FIELDS, load_all as load_csg
+    from app.strategy import custom_signals as custom_signal_defs
 
     # 阈值字段 (带中文标签)
     threshold_fields = [
         {"key": f, "label": ENRICHED_COLUMNS.get(f, f)}
-        for f in sorted(ALLOWED_FIELDS)
+        for f in sorted(custom_signal_defs.ALLOWED_FIELDS)
     ]
     # 内置信号列 (布尔, 用于 op=truth)
     builtin_signals = [
@@ -148,14 +148,20 @@ def get_options(request: Request):
         {"key": key, "label": label}
         for key, label in INTRADAY_SIGNAL_LABELS.items()
     )
-    # 自定义信号列 (csg_)
+    # 自定义信号列 (日线 csg_ / 盘中 csgi_)
     custom_sigs = []
     try:
-        for cs in load_csg(_data_dir(request)):
+        for cs in custom_signal_defs.load_all(_data_dir(request)):
             if cs.get("enabled") is not False:
+                is_intraday = cs.get("timeframe") == custom_signal_defs.TIMEFRAME_INTRADAY
                 custom_sigs.append({
-                    "key": f"csg_{cs['id']}",
+                    "key": (
+                        custom_signal_defs.intraday_column_name(cs["id"])
+                        if is_intraday
+                        else custom_signal_defs.column_name(cs["id"])
+                    ),
                     "label": cs.get("name", cs["id"]),
+                    "timeframe": "intraday" if is_intraday else "daily",
                 })
     except Exception:
         pass
@@ -183,6 +189,7 @@ def get_options(request: Request):
         "scopes": [
             {"key": "symbols", "label": "指定标的"},
             {"key": "watchlist_group", "label": "自选分组"},
+            {"key": "holdings", "label": "持仓标的"},
             {"key": "all", "label": "全市场"},
             {"key": "sector", "label": "板块"},
         ],
@@ -212,22 +219,30 @@ def get_options(request: Request):
 @router.get("")
 def list_rules(request: Request):
     repo = request.app.state.repo
+    data_dir = _data_dir(request)
     rules = [
         _reconcile_index_asset_type(r, repo)
-        for r in monitor_rules.load_all(_data_dir(request))
+        for r in monitor_rules.load_all(data_dir)
     ]
     from app.services.kline_sync import intraday_monitor_support
+    from app.strategy.monitor import resolve_rule_symbols
 
     support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
     intraday_rules = [
         rule for rule in rules
         if rule.get("enabled", True) and uses_intraday_signals(rule)
     ]
+    # 动态作用域按当前解析成员计数 (symbols ∪ watchlist_group ∪ holdings)
+    resolved_by_rule: dict[str, set[str]] = {}
+    for rule in rules:
+        if rule.get("scope") in {"symbols", "watchlist_group", "holdings"}:
+            resolved = resolve_rule_symbols(rule, data_dir)
+            resolved_by_rule[rule["id"]] = resolved
+            rule["resolved_symbol_count"] = len(resolved)
     pooled_symbols = {
-        str(symbol)
+        symbol
         for rule in intraday_rules
-        for symbol in rule.get("symbols", [])
-        if symbol
+        for symbol in resolved_by_rule.get(rule["id"], ())
     }
     runtime_warning = ""
     if intraday_rules and not support["available"]:
@@ -235,6 +250,7 @@ def list_rules(request: Request):
     elif len(pooled_symbols) > int(support["max_symbols"]):
         runtime_warning = (
             f"分时监听标的池已超限: {len(pooled_symbols)}/{support['max_symbols']}"
+            "（优先保留指定标的规则，动态范围超出部分已截断）"
         )
     if runtime_warning:
         for rule in intraday_rules:
@@ -337,18 +353,20 @@ def save_rule(req: RuleModel, request: Request):
             raise HTTPException(status_code=400, detail="所选指数未加入实时指数池, 请先在实时监控设置中启用")
     if rule.get("enabled", True) and uses_intraday_signals(rule):
         from app.services.kline_sync import intraday_monitor_support
+        from app.strategy.monitor import resolve_rule_symbols
 
         support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
         if not support["available"]:
             raise HTTPException(status_code=403, detail=str(support["reason"]))
-        symbols = set(str(symbol) for symbol in rule.get("symbols", []) if symbol)
-        for saved in monitor_rules.load_all(_data_dir(request)):
+        data_dir = _data_dir(request)
+        symbols = set(resolve_rule_symbols(rule, data_dir))
+        for saved in monitor_rules.load_all(data_dir):
             if (
                 saved.get("id") != rule.get("id")
                 and saved.get("enabled", True)
                 and uses_intraday_signals(saved)
             ):
-                symbols.update(str(symbol) for symbol in saved.get("symbols", []) if symbol)
+                symbols.update(resolve_rule_symbols(saved, data_dir))
         max_symbols = int(support["max_symbols"])
         if len(symbols) > max_symbols:
             raise HTTPException(

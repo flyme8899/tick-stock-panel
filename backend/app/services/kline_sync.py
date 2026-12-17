@@ -1291,8 +1291,14 @@ def fetch_intraday_monitor_batch(
     if not symbols:
         return pl.DataFrame()
     support = intraday_monitor_support(capset)
-    if not support["available"] or len(symbols) > int(support["max_symbols"]):
+    if not support["available"]:
         return pl.DataFrame()
+    limit = int(support["max_symbols"])
+    if len(symbols) > limit:
+        # 绝不静默返回空导致全池失效: 调用方按优先级传入标的 (存量 symbols
+        # 规则在前、动态范围在后), 这里按配额截断并打去重 WARNING。
+        _warn_intraday_batch_overflow(support.get("source"), len(symbols), limit)
+        symbols = list(symbols)[:limit]
 
     now = now or cn_now()
     start_time = now.replace(hour=9, minute=25, second=0, microsecond=0)
@@ -1329,6 +1335,23 @@ def fetch_intraday_monitor_batch(
         logger.warning("intraday monitor fetch failed (%s, %d symbols): %s", source, len(symbols), e)
         return pl.DataFrame()
     return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
+
+
+_intraday_batch_overflow_warned: set[tuple[Any, int, int]] = set()
+_intraday_batch_overflow_lock = threading.Lock()
+
+
+def _warn_intraday_batch_overflow(source: Any, total: int, limit: int) -> None:
+    """分时监控批量标的超限告警 (同一 (source,total,limit) 仅记一次)。"""
+    key = (source, total, limit)
+    with _intraday_batch_overflow_lock:
+        if key in _intraday_batch_overflow_warned:
+            return
+        _intraday_batch_overflow_warned.add(key)
+    logger.warning(
+        "分时监控批量拉取标的超限: %d > %d (%s), 已按优先级截断",
+        total, limit, source,
+    )
 
 
 def fetch_intraday_full_market_burst(

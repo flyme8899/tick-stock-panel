@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 # ── 常量 ────────────────────────────────────────────────
 ID_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 RULE_TYPES = {"strategy", "signal", "price", "market", "ladder", "sector", "abnormal", "volume_delta", "date"}
-SCOPES = {"symbols", "all", "sector", "watchlist_group"}
+SCOPES = {"symbols", "all", "sector", "watchlist_group", "holdings"}
 LOGICS = {"and", "or"}
 DIRECTIONS = {"entry", "exit", "both"}
 STRATEGY_NOTIFY_EVENTS = {"buy_signal", "sell_signal", "pool_entry", "pool_exit"}
@@ -62,7 +62,7 @@ VD_BASIC_FILTER_DEFAULTS: dict = {
 }
 
 # 布尔信号列前缀 (op=truth 时 field 取这些)
-_SIGNAL_PREFIXES = ("signal_", "csg_")
+_SIGNAL_PREFIXES = ("signal_", "csg_", "csgi_")
 
 
 # ── 持久化 (镜像 custom_signals.py) ─────────────────────
@@ -115,7 +115,7 @@ def delete_one(data_dir: Path, rule_id: str) -> bool:
 
 # ── 校验 ────────────────────────────────────────────────
 def _is_signal_field(field: str) -> bool:
-    """判断 field 是否为布尔信号列 (signal_ / csg_ 前缀)。"""
+    """判断 field 是否为布尔信号列 (signal_ / csg_ / csgi_ 前缀)。"""
     return any(field.startswith(p) for p in _SIGNAL_PREFIXES)
 
 
@@ -295,7 +295,7 @@ def validate(rule: dict) -> None:
             if op == "truth":
                 # 布尔信号: field 必须是 signal_/csg_ 前缀
                 if not _is_signal_field(field):
-                    raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_ 前缀): {field!r}")
+                    raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_/csgi_ 前缀): {field!r}")
             elif op in OPS:
                 # 阈值比较: field 必须在白名单, 需要 value
                 if field not in ALLOWED_FIELDS:
@@ -320,8 +320,12 @@ def validate(rule: dict) -> None:
             raise ValueError("scope=watchlist_group 时必须选择自选分组")
         if rule.get("asset_type", "stock") != "stock":
             raise ValueError("自选分组作用域仅支持个股")
-    if uses_intraday_signals(rule) and rule.get("scope") != "symbols":
-        raise ValueError("分时穿越信号仅支持指定标的")
+    # holdings 作用域: 评估时实时解析 strategy/lots.py 的活跃批次成员
+    # (批次增删自动生效), 无需额外绑定字段。
+    if uses_intraday_signals(rule) and rule.get("scope") not in {
+        "symbols", "watchlist_group", "holdings",
+    }:
+        raise ValueError("分时穿越信号仅支持指定标的、自选分组或持仓批次")
     # sector 作用域的板块 JOIN 尚未实现: _apply_scope 目前会退化为「全市场」,
     # 一条本意针对某板块的规则会对全市场每只命中都触发(告警风暴)。在板块 JOIN
     # 落地前, 拒绝创建 sector 规则(fail-closed), 避免用户建出会刷屏的规则。
@@ -360,9 +364,13 @@ def normalize(rule: dict) -> dict:
     r.setdefault("scope", "all" if r.get("type") in {"sector", "abnormal", "volume_delta"} else "symbols")
     r.setdefault("symbols", [])
     r.setdefault("group_id", None)
-    # watchlist_group 作用域: 成员动态来自分组, symbols 不参与; 其他作用域清掉残留 group_id
+    # watchlist_group / holdings 作用域: 成员动态解析, symbols 不参与;
+    # 非分组作用域清掉残留 group_id。
     if r.get("scope") == "watchlist_group":
         r["symbols"] = []
+    elif r.get("scope") == "holdings":
+        r["symbols"] = []
+        r["group_id"] = None
     else:
         r["group_id"] = None
     r.setdefault("sector", None)

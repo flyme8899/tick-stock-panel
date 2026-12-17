@@ -97,7 +97,7 @@ export interface MonitorRule {
   enabled: boolean
   type: 'strategy' | 'signal' | 'price' | 'market' | 'ladder' | 'sector' | 'abnormal' | 'volume_delta' | 'date'
   asset_type?: 'stock' | 'etf' | 'index'
-  scope: 'symbols' | 'all' | 'sector' | 'watchlist_group'
+  scope: 'symbols' | 'all' | 'sector' | 'watchlist_group' | 'holdings'
   symbols: string[]
   /** scope=watchlist_group 时绑定的自选分组 id (成员动态解析, 增删自选自动生效) */
   group_id?: string | null
@@ -130,6 +130,8 @@ export interface MonitorRule {
   webhook_channels?: string[]  // 合法值: feishu | wecom | custom | email
   created_at?: string
   runtime_warning?: string
+  /** 动态作用域 (自选分组/持仓批次) 当前解析后的成员只数 (后端 list_rules 附带) */
+  resolved_symbol_count?: number
   // ladder 专属: 封单监控; volume_delta 复用 metric 表示阈值口径 (volume=手数, amount=金额)
   metric?: 'sealed_vol' | 'sealed_amount' | 'volume' | 'amount'
   threshold?: number                        // 封单 <= 此值时报警
@@ -170,7 +172,7 @@ export interface VDBasicFilter {
 export interface MonitorRuleOptions {
   threshold_fields: { key: string; label: string }[]
   builtin_signals: { key: string; label: string }[]
-  custom_signals: { key: string; label: string }[]
+  custom_signals: { key: string; label: string; timeframe?: 'daily' | 'intraday' }[]
   operators: string[]
   types: { key: string; label: string }[]
   scopes: { key: string; label: string }[]

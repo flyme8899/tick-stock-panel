@@ -114,6 +114,8 @@ export interface CustomSignal {
   kind: 'entry' | 'exit' | 'both'
   conditions: CustomSignalCondition[]
   enabled: boolean
+  /** daily=日线信号 (csg_); intraday=盘中分时信号 (csgi_) */
+  timeframe?: 'daily' | 'intraday'
 }
 
 export interface CustomSignalFieldGroup {

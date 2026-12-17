@@ -1,0 +1,134 @@
+"""监控规则 scope=holdings — 持仓批次动态作用域。
+
+覆盖:
+  - holdings 成员解析自 strategy/lots.py 的活跃批次 (去重), 批次增删后 mtime
+    指纹失效, 下一轮评估自动生效;
+  - 空自选分组 / 空持仓批次 fail-closed 并打一次去重 WARNING;
+  - normalize 清空 symbols/group_id; 分时信号允许 holdings 作用域 (拒绝 all/sector)。
+"""
+from __future__ import annotations
+
+import logging
+
+import polars as pl
+import pytest
+
+from app.config import settings
+from app.services import watchlist
+from app.strategy import lots as lots_domain
+from app.strategy import monitor_rules
+from app.strategy.monitor import MonitorRuleEngine
+
+
+def _lot(lot_id: str, symbol: str) -> dict:
+    return {
+        "id": lot_id,
+        "symbol": symbol,
+        "qty": 100,
+        "cost_price": 10.0,
+        "target_pct": 10,
+        "stop_pct": 5,
+    }
+
+
+def _holdings_rule(rid: str = "r_holdings", **overrides) -> dict:
+    rule = {
+        "id": rid, "name": rid, "type": "signal", "asset_type": "stock",
+        "scope": "holdings", "symbols": [], "logic": "or",
+        "conditions": [{"field": "rsi_14", "op": "<", "value": 100}],
+        "cooldown_seconds": 0, "enabled": True,
+    }
+    rule.update(overrides)
+    return rule
+
+
+def _stock_df() -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ", "300750.SZ"],
+        "name": ["浦发银行", "平安银行", "宁德时代"],
+        "close": [10.0, 12.0, 200.0],
+        "change_pct": [1.0, 2.0, 3.0],
+        "rsi_14": [40.0, 50.0, 60.0],
+    })
+
+
+def test_normalize_holdings_scope_clears_symbols_and_group():
+    r = monitor_rules.normalize({
+        **_holdings_rule(),
+        "symbols": ["600000.SH"],
+        "group_id": "g1",
+    })
+    assert r["scope"] == "holdings"
+    assert r["symbols"] == []
+    assert r["group_id"] is None
+
+
+def test_holdings_scope_validation_allows_intraday_and_rejects_all_sector():
+    intraday_conds = [{"field": "signal_intraday_avg_cross_up", "op": "truth"}]
+    monitor_rules.validate(_holdings_rule(conditions=intraday_conds))
+    for scope in ("all", "sector"):
+        with pytest.raises(ValueError, match="仅支持指定标的"):
+            monitor_rules.validate(_holdings_rule(scope=scope, conditions=intraday_conds))
+
+
+def test_holdings_scope_resolves_lots_and_updates_after_mtime_change(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    lots_domain.save_one(tmp_path, _lot("lot_a", "600000.SH"))
+    lots_domain.save_one(tmp_path, _lot("lot_b", "600000.SH"))  # 同标的重复批次去重
+    lots_domain.save_one(tmp_path, _lot("lot_c", "000001.SZ"))
+
+    eng = MonitorRuleEngine()
+    eng.set_rules([_holdings_rule()])
+    df = _stock_df()
+    events = eng.evaluate(df)
+    assert {e["symbol"] for e in events} == {"600000.SH", "000001.SZ"}
+
+    # 新增批次 → mtime 指纹变化, 下一轮自动纳入
+    lots_domain.save_one(tmp_path, _lot("lot_d", "300750.SZ"))
+    events = eng.evaluate(df)
+    assert {e["symbol"] for e in events} == {"600000.SH", "000001.SZ", "300750.SZ"}
+
+    # 删除批次 → 下一轮自动退出
+    lots_domain.delete_one(tmp_path, "lot_d")
+    events = eng.evaluate(df)
+    assert "300750.SZ" not in {e["symbol"] for e in events}
+
+
+def test_empty_holdings_scope_fails_closed_and_warns_once(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    rid = "r_empty_holdings_once"
+    eng = MonitorRuleEngine()
+    eng.set_rules([_holdings_rule(rid=rid)])
+    df = _stock_df()
+    with caplog.at_level(logging.WARNING, logger="app.strategy.monitor"):
+        assert eng.evaluate(df) == []
+        assert eng.evaluate(df) == []
+    warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and rid in r.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+def test_empty_group_scope_fails_closed_and_warns_once(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    _, group = watchlist.create_group("空分组")
+    rid = "r_empty_group_once"
+    rule = {
+        "id": rid, "name": rid, "type": "signal", "asset_type": "stock",
+        "scope": "watchlist_group", "group_id": group["id"], "symbols": [],
+        "logic": "or",
+        "conditions": [{"field": "rsi_14", "op": "<", "value": 100}],
+        "cooldown_seconds": 0, "enabled": True,
+    }
+    eng = MonitorRuleEngine()
+    eng.set_rules([rule])
+    df = _stock_df()
+    with caplog.at_level(logging.WARNING, logger="app.strategy.monitor"):
+        assert eng.evaluate(df) == []
+        assert eng.evaluate(df) == []
+    warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and rid in r.getMessage()
+    ]
+    assert len(warnings) == 1

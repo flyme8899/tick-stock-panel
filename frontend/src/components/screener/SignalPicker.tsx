@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { PenLine } from 'lucide-react'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { SIGNAL_OPTIONS, cnSignal } from '@/lib/signals'
+import { SIGNAL_OPTIONS, buildCustomSignalOptions, cnSignal } from '@/lib/signals'
 
 /** 展示与过滤可选项 (全部可选, 有默认值) */
 interface SignalPickerOptions {
@@ -42,11 +42,11 @@ export function SignalPicker({ signals, onChange, kind, options }: Props) {
   const customSignalsQuery = useQuery({ queryKey: QK.customSignals, queryFn: api.customSignalsList })
 
   const customOptions = useMemo(() => {
-    const list = (customSignalsQuery.data?.signals ?? [])
-      .filter(s => s.enabled && (!filterCustomByKind || s.kind === kind || s.kind === 'both'))
-    const names: Record<string, string> = {}
-    for (const cs of list) names[`csg_${cs.id}`] = cs.name
-    return { list, names }
+    return buildCustomSignalOptions(
+      customSignalsQuery.data?.signals ?? [],
+      kind,
+      filterCustomByKind,
+    )
   }, [customSignalsQuery.data, kind, filterCustomByKind])
 
   const toggle = (sig: string) => {
@@ -85,17 +85,19 @@ export function SignalPicker({ signals, onChange, kind, options }: Props) {
           </button>
         )
       })}
-      {customOptions.list.map(cs => {
-        const id = `csg_${cs.id}`
+      {customOptions.map(option => {
+        const id = option.key
+        const disabled = disabledSignals.includes(id) && !signals.includes(id)
         return (
           <button
             key={id}
             type="button"
+            disabled={disabled}
             onClick={() => toggle(id)}
-            title="自定义信号"
-            className={`${btnCls} relative ${signals.includes(id) ? active : idle}`}
+            title={disabled ? disabledSignalHint : (option.timeframe === 'intraday' ? '自定义分时信号' : '自定义信号')}
+            className={`${btnCls} relative ${signals.includes(id) ? active : idle} disabled:cursor-not-allowed disabled:opacity-40`}
           >
-            {customOptions.names[id]}
+            {option.label}
             <span className="pointer-events-none absolute -top-1 -right-1 rounded-full border border-border bg-base p-px">
               <PenLine className="h-2 w-2 text-muted" />
             </span>

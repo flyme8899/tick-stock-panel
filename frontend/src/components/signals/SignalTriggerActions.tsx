@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Plus, Settings2, Zap } from 'lucide-react'
 import type { CustomSignal } from '@/lib/api'
+import { customSignalFieldKey } from '@/lib/signals'
 import { CustomSignalDialog } from './CustomSignalDialog'
 import { AddFactorSignalDialog } from '@/pages/backtest/AddFactorSignalDialog'
 
@@ -27,7 +28,7 @@ export function SignalTriggerActions({ kind, signals, onChange, buttonClassName,
     onChange(signals.includes(signalId) ? signals : [...signals, signalId])
   }
 
-  const handleSaved = (signal: CustomSignal) => enableSignal(`csg_${signal.id}`, signal.kind)
+  const handleSaved = (signal: CustomSignal) => enableSignal(customSignalFieldKey(signal), signal.kind)
   const handleFactorCreated = (signal: { id: string; kind: 'entry' | 'exit' | 'both' }) =>
     enableSignal(`csg_${signal.id}`, signal.kind)
 

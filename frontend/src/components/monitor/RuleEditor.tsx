@@ -9,7 +9,8 @@ import { QK } from '@/lib/queryKeys'
 import { boardTag } from '@/components/stock-table/primitives'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { SignalPicker } from '@/components/screener/SignalPicker'
-import { MONITOR_INTRADAY_SIGNAL_OPTIONS, SIGNAL_OPTIONS, cnSignal } from '@/lib/signals'
+import { MONITOR_INTRADAY_SIGNAL_OPTIONS, SIGNAL_OPTIONS, cnSignal, isIntradaySignalField } from '@/lib/signals'
+import { scopeSupportsIntradaySignals } from '@/lib/monitorScope'
 import { usePreferences, useQuoteStatus } from '@/lib/useSharedQueries'
 
 interface Props {
@@ -129,6 +130,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
   const [error, setError] = useState('')
   const [symbolQuery, setSymbolQuery] = useState('')
   const isGroupScope = draft.scope === 'watchlist_group'
+  const isHoldingsScope = draft.scope === 'holdings'
   // 「自选导入」下拉: 从自选/自选分组批量并入标的 (与自选页共用查询缓存)。
   // 分组作用域模式同样需要分组/成员数据 (选择分组 + 成员预览)。
   const [watchMenuOpen, setWatchMenuOpen] = useState(false)
@@ -143,6 +145,27 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
     queryFn: api.watchlistGroups,
     enabled: watchMenuOpen || isGroupScope,
   })
+  // 持仓批次作用域 (scope=holdings): 只读预览当前活跃批次解析出的标的
+  const lotsQ = useQuery({
+    queryKey: QK.lots,
+    queryFn: api.lotsList,
+    enabled: isHoldingsScope,
+  })
+  const holdingSymbols = useMemo(() => {
+    const set = new Set<string>()
+    for (const lot of lotsQ.data?.lots ?? []) {
+      const sym = String(lot.symbol ?? '').trim()
+      if (sym) set.add(sym)
+    }
+    return Array.from(set).sort()
+  }, [lotsQ.data])
+  const holdingNamesQ = useQuery({
+    queryKey: ['instrument-names', holdingSymbols.join(',')],
+    queryFn: () => api.instrumentNames(holdingSymbols),
+    enabled: isHoldingsScope && holdingSymbols.length > 0,
+    staleTime: 5 * 60_000,
+  })
+  const holdingNameBySymbol = holdingNamesQ.data?.names ?? {}
   // 分组选择下拉 (scope=watchlist_group)
   const [groupMenuOpen, setGroupMenuOpen] = useState(false)
   const groupMenuRef = useRef<HTMLDivElement>(null)
@@ -199,6 +222,8 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
           ? `${base} · 接近度≥${d.threshold_pct ?? 70}%${abnormalDays ? ` (${abnormalDays}日)` : ''}`
           : d.scope === 'watchlist_group' && selectedGroup
           ? `${base} · 分组「${selectedGroup.name}」`
+          : d.scope === 'holdings'
+          ? `${base} · 持仓批次`
           : d.scope === 'symbols' && d.symbols.length > 0
           ? `${base} · ${d.symbols[0]}${d.symbols.length > 1 ? ` 等${d.symbols.length}只` : ''}`
           : base
@@ -445,8 +470,15 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
   const thresholdFields = options.data?.threshold_fields ?? []
   const operators = options.data?.operators ?? ['>', '>=', '<', '<=', '==', '!=']
   const selectedSignals = draft.conditions.filter(c => c.op === 'truth').map(c => c.field)
-  const hasIntradaySignal = selectedSignals.some(signal => MONITOR_INTRADAY_SIGNAL_OPTIONS.includes(signal))
+  const hasIntradaySignal = selectedSignals.some(isIntradaySignalField)
   const intradaySupport = options.data?.intraday_signal_support
+  const customIntradayKeys = (options.data?.custom_signals ?? [])
+    .filter(option => option.timeframe === 'intraday')
+    .map(option => option.key)
+  const allIntradaySignalKeys = Array.from(new Set([
+    ...MONITOR_INTRADAY_SIGNAL_OPTIONS,
+    ...customIntradayKeys,
+  ]))
   const monitorBuiltinSignals = [
     ...SIGNAL_OPTIONS.map(key => ({ key, label: cnSignal(key) })),
     ...(options.data?.builtin_signals ?? []).filter(option => MONITOR_INTRADAY_SIGNAL_OPTIONS.includes(option.key)),
@@ -457,12 +489,22 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
   const pickerSignals = assetType === 'index'
     ? monitorBuiltinSignals.filter(o => !INDEX_HIDDEN_SIGNALS(o.key))
     : monitorBuiltinSignals
-  // 分时穿越信号: 数据按标的清单订阅且有上限, 自选分组是动态集合 (静默超限风险) → 禁用
+  // 分时信号作用域: 指定标的 / 自选分组 / 持仓批次 (all/sector 仍拒绝);
+  // 数据能力不可用或指数资产时置灰。
+  const scopeAllowsIntraday = scopeSupportsIntradaySignals(draft.scope)
+  const indexBlocksIntraday = assetType === 'index'
+  const intradayBlockedBySupport = intradaySupport?.available === false
   const intradayDisabledSignals =
-    intradaySupport?.available === false || isGroupScope ? MONITOR_INTRADAY_SIGNAL_OPTIONS : []
-  const intradayDisabledHint = isGroupScope
-    ? '分时穿越信号需逐股订阅, 暂不支持自选分组作用域'
-    : intradaySupport?.reason
+    intradayBlockedBySupport || indexBlocksIntraday || !scopeAllowsIntraday
+      ? allIntradaySignalKeys
+      : []
+  const intradayDisabledHint = intradayBlockedBySupport
+    ? intradaySupport?.reason
+    : indexBlocksIntraday
+    ? '指数无本地分钟K数据, 不支持分时信号'
+    : !scopeAllowsIntraday
+    ? '分时信号仅支持指定标的、自选分组或持仓批次作用域'
+    : undefined
   // 指数: 监控类型仅 signal/price (无涨跌停/策略/封单语义)
   // date: 由「持仓提醒」页 (批次派生) 生成, 监控中心不手工创建
   const visibleTypes = (options.data?.types ?? []).filter(
@@ -529,9 +571,11 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
     setDraft(d => {
       const nonTruthConds = d.conditions.filter(c => c.op !== 'truth')
       const truthConds: MonitorCondition[] = next.map(field => ({ field, op: 'truth' }))
+      const addsIntraday = next.some(isIntradaySignalField)
       return {
         ...d,
-        scope: next.some(signal => MONITOR_INTRADAY_SIGNAL_OPTIONS.includes(signal)) ? 'symbols' : d.scope,
+        // 自选分组 / 持仓批次已支持分时信号, 仅 all/sector 才强制切回 symbols
+        scope: addsIntraday && !scopeSupportsIntradaySignals(d.scope) ? 'symbols' : d.scope,
         conditions: [...nonTruthConds, ...truthConds],
       }
     })
@@ -547,6 +591,12 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {draft.runtime_warning && (
+          <div className="rounded-btn border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-warning">
+            {draft.runtime_warning}
+          </div>
+        )}
 
         {draft.symbols.length > 0 && (
           <div className="flex flex-wrap gap-1">
@@ -573,7 +623,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
             <div className={`mt-2 text-[10px] ${intradaySupport?.available === false ? 'text-danger' : 'text-muted'}`}>
               {intradaySupport?.available === false
                 ? intradaySupport.reason
-                : `按已完成的一分钟判断,当前最多监听 ${intradaySupport?.max_symbols ?? 0} 只标的。`}
+                : `按已完成的一分钟判断,支持指定标的/自选分组/持仓批次,当前最多监听 ${intradaySupport?.max_symbols ?? 0} 只标的。`}
             </div>
           )}
         </div>
@@ -639,6 +689,12 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
           <X className="h-4 w-4" />
         </button>
       </div>
+
+      {draft.runtime_warning && (
+        <div className="rounded-btn border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-warning">
+          {draft.runtime_warning}
+        </div>
+      )}
 
       {/* 资产类型: 股票 / ETF / 指数 (个股极简模式不显示; 板块/异动仅个股) */}
       {!simple && draft.type !== 'sector' && draft.type !== 'abnormal' && (
@@ -1214,7 +1270,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
         <span className="text-[11px] text-muted">作用范围</span>
         <div className="flex items-start gap-1.5">
           <select value={draft.scope} onChange={e => setDraft(d => ({ ...d, scope: e.target.value as MonitorRule['scope'] }))} className="h-7 w-32 shrink-0 rounded border border-border bg-base px-2 text-[11px] text-foreground">
-            {visibleScopes.map(s => <option key={s.key} value={s.key} disabled={hasIntradaySignal && s.key !== 'symbols'}>{s.label}</option>)}
+            {visibleScopes.map(s => <option key={s.key} value={s.key} disabled={hasIntradaySignal && !scopeSupportsIntradaySignals(s.key)}>{s.label}</option>)}
           </select>
           {draft.scope === 'symbols' && (
             <div className="min-w-0 flex-1 space-y-1.5">
@@ -1414,6 +1470,38 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
               )}
             </div>
           )}
+          {draft.scope === 'holdings' && (
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <div className="text-[11px] text-secondary">
+                持仓批次 · 解析标的 <span className="font-mono font-semibold tabular-nums text-foreground">{holdingSymbols.length}</span> 只
+              </div>
+              {lotsQ.isLoading ? (
+                <div className="rounded border border-dashed border-border px-2 py-1.5 text-[10px] text-muted">正在加载持仓批次...</div>
+              ) : holdingSymbols.length > 0 ? (
+                <div className="flex max-h-24 flex-wrap gap-1 overflow-y-auto rounded border border-border/60 bg-base/40 p-1.5">
+                  {holdingSymbols.map(sym => {
+                    const b = boardTag(sym)
+                    return (
+                      <span key={sym} className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-1.5 py-0.5 text-[10px] text-secondary">
+                        <span className="max-w-24 truncate text-foreground/90" title={holdingNameBySymbol[sym] ? `${holdingNameBySymbol[sym]} ${sym}` : sym}>
+                          {holdingNameBySymbol[sym] ?? sym}
+                        </span>
+                        {b && <span className={`inline-flex items-center justify-center rounded px-0.5 text-[9px] font-bold leading-tight border ${b.color}`}>{b.label}</span>}
+                        <span className="font-mono text-[9px] tabular-nums text-muted">{sym}</span>
+                      </span>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="rounded border border-dashed border-border px-2 py-1.5 text-[10px] text-muted">
+                  当前没有活跃持仓批次,<Link to="/lots" className="text-accent hover:text-accent/80">去持仓提醒页添加 →</Link>
+                </div>
+              )}
+              <div className="text-[10px] text-muted/70">
+                动态绑定「持仓提醒」批次: 批次增删自动同步监控范围, 无需修改本规则
+              </div>
+            </div>
+          )}
           {draft.scope === 'all' && <span className="text-[11px] text-muted">对全市场所有标的生效</span>}
           {draft.scope === 'sector' && <span className="text-[11px] text-muted/60">板块精确过滤(开发中,当前等同全市场)</span>}
         </div>
@@ -1455,7 +1543,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                 <div className={`mt-2 text-[10px] ${intradaySupport?.available === false ? 'text-danger' : 'text-muted'}`}>
                   {intradaySupport?.available === false
                     ? intradaySupport.reason
-                    : `分时穿越按已完成的一分钟判断,仅支持指定标的,当前最多监听 ${intradaySupport?.max_symbols ?? 0} 只。`}
+                    : `分时穿越按已完成的一分钟判断,仅支持指定标的/自选分组/持仓批次,当前最多监听 ${intradaySupport?.max_symbols ?? 0} 只；超出时优先保留指定标的规则。`}
                 </div>
               )}
             </div>

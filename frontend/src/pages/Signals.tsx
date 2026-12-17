@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Lock, Plus, Settings2, Trash2, Zap } from 'lucide-react'
 import { api, type CustomSignal } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { BUILTIN_SIGNAL_DEFINITIONS, type SignalKind } from '@/lib/signals'
+import { BUILTIN_SIGNAL_DEFINITIONS, customSignalFieldKey, type SignalKind } from '@/lib/signals'
 import { CustomSignalDialog } from '@/components/signals/CustomSignalDialog'
 import { Skeleton } from '@/components/data/Skeleton'
 import { PageHeader } from '@/components/PageHeader'
@@ -158,7 +158,7 @@ function SignalsBody({ highlight }: { highlight: string }) {
                       </span>
                       {!sig.enabled && <span className="rounded bg-muted/10 px-1.5 py-0.5 text-[10px] text-muted">已停用</span>}
                     </div>
-                    <p className="mt-1 truncate font-mono text-[11px] text-muted">csg_{sig.id}</p>
+                    <p className="mt-1 truncate font-mono text-[11px] text-muted">{customSignalFieldKey(sig)}</p>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <button onClick={() => toggleEnabled(sig)} title={sig.enabled ? '停用' : '启用'} className={`cursor-pointer rounded p-1 ${sig.enabled ? 'text-emerald-400 hover:bg-emerald-400/10' : 'text-muted hover:bg-elevated'}`}>
