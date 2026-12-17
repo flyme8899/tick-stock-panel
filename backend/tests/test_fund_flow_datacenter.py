@@ -382,12 +382,27 @@ def test_sync_stock_rank_fallback_keeps_existing_eastmoney(tmp_path, monkeypatch
     assert by_code["000001"]["symbol"] == "000001.SZ"
 
 
-def _market_day_rows(day: str, count: int = store.FULL_MARKET_MIN) -> list[dict]:
+def _market_day_rows(
+    day: str,
+    count: int = store.FULL_MARKET_MIN,
+    *,
+    skip_boards: set[str] | None = None,
+) -> list[dict]:
+    boards = [
+        ("600", "SH", "sh_main"),
+        ("000", "SZ", "sz_main"),
+        ("300", "SZ", "sz_gem"),
+        ("688", "SH", "star"),
+        ("920", "BJ", "bj"),
+    ]
+    skip = skip_boards or set()
+    boards = [item for item in boards if item[2] not in skip]
     rows = []
     for index in range(count):
-        code = f"{600000 + index:06d}"
+        prefix, suffix, _board = boards[index % len(boards)]
+        code = f"{prefix}{index // len(boards):03d}"
         rows.append({
-            "symbol": f"{code}.SH",
+            "symbol": f"{code}.{suffix}",
             "code": code,
             "name": f"样本{index}",
             "trade_date": day,
@@ -432,6 +447,57 @@ def test_sync_stock_prefers_datacenter_market_day(tmp_path, monkeypatch) -> None
     frame = store.read_partition(tmp_path, "stock", "2026-10-13")
     assert frame.height == store.FULL_MARKET_MIN
     assert set(frame["source"].to_list()) == {SOURCE}
+
+
+def test_sync_stock_market_day_missing_board_warns_and_falls_back(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    rows = _market_day_rows("2026-10-13", skip_boards={"sz_gem"})
+    assert len(rows) >= store.FULL_MARKET_MIN
+    monkeypatch.setattr(datacenter, "fetch_market_day", lambda day, **_kwargs: rows)
+    bills: list[str] = []
+
+    def bill(symbol: str):
+        bills.append(symbol)
+        return [{
+            "日期": "2026-10-13",
+            "主力净流入": 10.0,
+            "大单净流入": 1.0,
+            "超大单净流入": 2.0,
+        }]
+
+    def forbidden_ak(name: str, **_kwargs):
+        raise AssertionError(f"历史账单已覆盖，不应调用排名: {name}")
+
+    with caplog.at_level(logging.WARNING):
+        result = jobs.sync_stock(
+            tmp_path,
+            ["600519.SH"],
+            SourceClients(history_bill=bill, ak_call=forbidden_ak),
+            efinance=CircuitBreaker("efinance", clock=lambda: 0),
+            mx=CircuitBreaker("mx", clock=lambda: 0),
+            sleeper=lambda _seconds: None,
+            mx_key="",
+            trade_date="2026-10-13",
+        )
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ]
+    assert any(
+        "缺整段板块" in message
+        and "创业板" in message
+        and "sz_gem" in message
+        and str(store.FULL_MARKET_MIN) in message
+        for message in warnings
+    ), warnings
+    assert bills == ["600519.SH"]
+    frame = store.read_partition(tmp_path, "stock", "2026-10-13")
+    assert frame.height == 1
+    assert frame["source"][0] == "efinance"
+    assert result.wrote == 1
 
 
 def test_sync_stock_market_day_failure_warns_and_falls_back(

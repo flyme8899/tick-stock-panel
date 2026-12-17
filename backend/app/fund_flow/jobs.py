@@ -322,6 +322,12 @@ def sync_stock(
 ) -> RunResult:
     """全市场个股账单。首跑每个代码留最近 120 个日期，之后只补缺。
 
+    日调度盘后同步在给定 ``trade_date`` 时优先走东财数据中心全市场接口
+    （``datacenter.fetch_market_day``）：返回行数达到 ``FULL_MARKET_MIN`` 且
+    覆盖五大 A 股板块时直接落盘并提前返回；接口异常、行数不足或结果缺整段
+    板块时打 WARNING 并降级回落既有逐只历史账单 / 全市场排名链路。新部署首次
+    拉取历史需显式执行 ``python -m app.fund_flow.backfill --days 120``。
+
     ``trade_date`` 对应的分区不足全市场时，已有代码也会重拉。熔断只停下东财
     逐只请求，已经拿到的行照常落盘；还没请求的代码改走全市场排名，不整批交给妙想。
     """
@@ -331,15 +337,29 @@ def sync_stock(
     if trade_date:
         market_rows = _fetch_datacenter_market_day(trade_date)
         if market_rows is not None:
-            result.wrote = store.write_rows(data_dir, "stock", trade_date, market_rows)
-            store.update_kind_state(
-                data_dir,
-                "stock",
-                last_error=None,
-                pace_rps=pace.requests_per_sec,
-                mx_calls=0,
+            probe = store.frame_of("stock", market_rows)
+            expected, full = store.board_coverage(data_dir)
+            missing_boards = store.missing_boards(probe, expected=expected, full=full)
+            if not missing_boards:
+                result.wrote = store.write_rows(data_dir, "stock", trade_date, market_rows)
+                store.update_kind_state(
+                    data_dir,
+                    "stock",
+                    last_error=None,
+                    pace_rps=pace.requests_per_sec,
+                    mx_calls=0,
+                )
+                return result
+            boards = "、".join(
+                f"{_BOARD_LABEL.get(board, board)}({board})" for board in missing_boards
             )
-            return result
+            logger.warning(
+                "eastmoney_datacenter 全市场资金流 %s 返回 %d 行但缺整段板块（%s），"
+                "不提前落盘，已降级走原有 fallback 链路",
+                trade_date,
+                len(market_rows),
+                boards,
+            )
     key = config.mx_api_key() if mx_key is None else mx_key
     quota_left = mx_max_calls if mx_max_calls is not None else config.mx_max_calls()
     mx_calls = 0

@@ -543,12 +543,26 @@ def read_range(data_dir: Path, kind: str, *, start: str | None = None, end: str 
     frames = [read_partition(data_dir, kind, item) for item in dates]
     frame = pl.concat(frames, how="vertical_relaxed")
     if kind == "stock" and not frame.is_empty():
-        _warn_stock_range_anomalies(frame)
+        try:
+            _warn_stock_range_anomalies(frame)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("个股资金流读侧告警检测失败，已跳过: %s", exc)
     return frame
 
 
 _MIXED_SOURCE_LIMIT = 0.02
 """交易日非东财数据中心行占比超过这个比例就在读侧告警。"""
+_UNKNOWN_SOURCE_LABEL = "unknown"
+# 读侧告警模块级去重：同一类异常、同一批受影响日期只打一次 WARNING。
+_WARNED_STOCK_ANOMALIES: set[tuple[str, tuple[str, ...]]] = set()
+
+
+def _warn_stock_anomaly_once(kind: str, dates: list) -> bool:
+    key = (kind, tuple(sorted(str(day) for day in dates)))
+    if key in _WARNED_STOCK_ANOMALIES:
+        return False
+    _WARNED_STOCK_ANOMALIES.add(key)
+    return True
 
 
 def _warn_stock_range_anomalies(frame: pl.DataFrame) -> None:
@@ -581,14 +595,15 @@ def _warn_stock_range_anomalies(frame: pl.DataFrame) -> None:
     )
     if not empty_days.is_empty():
         dates = empty_days.get_column("trade_date").to_list()
-        logger.warning(
-            "个股资金流读侧检测到整日全空列: %d 个交易日中有 %d 个交易日 "
-            "large_net 或 super_net 整日为 null（受影响日期: %s 至 %s）",
-            total_days,
-            len(dates),
-            dates[0],
-            dates[-1],
-        )
+        if _warn_stock_anomaly_once("empty_columns", dates):
+            logger.warning(
+                "个股资金流读侧检测到整日全空列: %d 个交易日中有 %d 个交易日 "
+                "large_net 或 super_net 整日为 null（受影响日期: %s 至 %s）",
+                total_days,
+                len(dates),
+                dates[0],
+                dates[-1],
+            )
 
     mixed = grouped.with_columns(
         (
@@ -598,31 +613,31 @@ def _warn_stock_range_anomalies(frame: pl.DataFrame) -> None:
     ).filter(pl.col("non_datacenter_ratio") > _MIXED_SOURCE_LIMIT)
     if not mixed.is_empty():
         dates = mixed.get_column("trade_date").to_list()
-        affected_dates = pl.DataFrame({"trade_date": dates}, schema={"trade_date": pl.Utf8})
-        non_dc = (
-            frame.filter(pl.col("source").ne("eastmoney_datacenter").fill_null(True))
-            .join(affected_dates, on="trade_date", how="inner")
-        )
-        tops = (
-            non_dc.get_column("source")
-            .fill_null("(空)")
-            .value_counts()
-            .sort("count", descending=True)
-            .get_column("source")
-            .head(3)
-            .to_list()
-        )
-        logger.warning(
-            "个股资金流读侧检测到非东财混源: %d 个交易日中有 %d 个交易日 "
-            "非 eastmoney_datacenter 行占比超过 %.0f%%（受影响日期: %s 至 %s；"
-            "主要混入源: %s）",
-            total_days,
-            len(dates),
-            _MIXED_SOURCE_LIMIT * 100,
-            dates[0],
-            dates[-1],
-            "、".join(str(name) for name in tops) or "无",
-        )
+        if _warn_stock_anomaly_once("mixed_source", dates):
+            non_dc = frame.filter(
+                pl.col("trade_date").is_in(dates)
+                & pl.col("source").ne("eastmoney_datacenter").fill_null(True)
+            )
+            tops = (
+                non_dc.get_column("source")
+                .fill_null(_UNKNOWN_SOURCE_LABEL)
+                .value_counts()
+                .sort("count", descending=True)
+                .get_column("source")
+                .head(3)
+                .to_list()
+            )
+            logger.warning(
+                "个股资金流读侧检测到非东财混源: %d 个交易日中有 %d 个交易日 "
+                "非 eastmoney_datacenter 行占比超过 %.0f%%（受影响日期: %s 至 %s；"
+                "主要混入源: %s）",
+                total_days,
+                len(dates),
+                _MIXED_SOURCE_LIMIT * 100,
+                dates[0],
+                dates[-1],
+                "、".join(str(name) for name in tops) or "无",
+            )
 
 
 def audit_stock_source_purity(
@@ -648,7 +663,7 @@ def audit_stock_source_purity(
         if rows and "source" in frame.columns:
             counts = (
                 frame.get_column("source")
-                .fill_null("unknown")
+                .fill_null(_UNKNOWN_SOURCE_LABEL)
                 .value_counts()
                 .sort("count", descending=True)
             )

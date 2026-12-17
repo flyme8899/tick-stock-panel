@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date
 
 import polars as pl
 import pytest
@@ -9,11 +10,24 @@ import pytest
 from app.fund_flow import store
 
 
+def _clear_anomaly_warnings() -> None:
+    warned = getattr(store, "_WARNED_STOCK_ANOMALIES", None)
+    if warned is not None:
+        warned.clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_stock_anomaly_warnings():
+    _clear_anomaly_warnings()
+    yield
+    _clear_anomaly_warnings()
+
+
 def _stock_row(
     code: str,
     *,
     trade_date: str,
-    source: str = "eastmoney_datacenter",
+    source: str | None = "eastmoney_datacenter",
     main_net: float = 1.0,
     large_net: float | None = 1.0,
     super_net: float | None = 2.0,
@@ -234,6 +248,108 @@ def test_read_range_mixed_warning_lists_only_affected_dates_sources(
     assert "2026-10-13" in message
     assert "akshare_ths" in message
     assert "akshare_em_rank" not in message
+
+
+def test_read_range_handles_date_typed_trade_date_partition(
+    tmp_path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """9 列分区把 trade_date 存成 pl.Date 时，读侧告警不得抛 TypeError。"""
+    day = "2026-10-13"
+    rows = []
+    for index in range(100):
+        row = _stock_row(
+            f"{600000 + index:06d}",
+            trade_date=day,
+            source="akshare_ths" if index < 5 else "eastmoney_datacenter",
+        )
+        row["trade_date"] = date.fromisoformat(day)
+        row["main_net_5d"] = None
+        rows.append(row)
+    frame = pl.DataFrame(rows).with_columns(
+        pl.col("main_net_5d").cast(pl.Float64),
+    )
+    assert len(frame.columns) == 9
+    assert frame.schema["trade_date"] == pl.Date
+    path = store.partition_file(tmp_path, "stock", day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.write_parquet(path)
+
+    with caplog.at_level(logging.WARNING):
+        result = store.read_range(tmp_path, "stock")
+
+    assert result.height == 100
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("混源" in message and day in message for message in messages), messages
+
+
+def test_read_range_swallows_anomaly_warning_errors(
+    tmp_path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store.write_rows(tmp_path, "stock", "2026-10-13", _clean_rows("2026-10-13"))
+
+    def boom(_frame: pl.DataFrame) -> None:
+        raise TypeError("warn failed")
+
+    monkeypatch.setattr(store, "_warn_stock_range_anomalies", boom)
+    with caplog.at_level(logging.DEBUG):
+        result = store.read_range(tmp_path, "stock")
+
+    assert result.height == 10
+    assert any(
+        "读侧告警检测失败" in record.getMessage() and "warn failed" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_read_range_mixed_warning_labels_null_source_as_unknown(
+    tmp_path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    rows = _clean_rows("2026-10-13", count=100)
+    for index in range(5):
+        rows[index] = _stock_row(
+            f"{600000 + index:06d}",
+            trade_date="2026-10-13",
+            source=None,
+            large_net=None,
+            super_net=None,
+        )
+    store.write_rows(tmp_path, "stock", "2026-10-13", rows)
+
+    with caplog.at_level(logging.WARNING):
+        result = store.read_range(tmp_path, "stock")
+
+    assert result.height == 100
+    messages = [record.getMessage() for record in caplog.records if "混源" in record.getMessage()]
+    assert messages, [record.getMessage() for record in caplog.records]
+    assert "unknown" in messages[-1]
+    assert "(空)" not in messages[-1]
+
+
+def test_read_range_warns_once_per_dirty_date_set(
+    tmp_path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    store.write_rows(tmp_path, "stock", "2026-10-13", [
+        _stock_row("600000", trade_date="2026-10-13", large_net=None, super_net=None),
+    ])
+    with caplog.at_level(logging.WARNING):
+        first = store.read_range(tmp_path, "stock")
+        second = store.read_range(tmp_path, "stock")
+
+    hits = [record.getMessage() for record in caplog.records if "整日全空" in record.getMessage()]
+    assert first.height == second.height == 1
+    assert len(hits) == 1, hits
+
+    store.write_rows(tmp_path, "stock", "2026-10-14", [
+        _stock_row("600001", trade_date="2026-10-14", large_net=None, super_net=None),
+    ])
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        third = store.read_range(tmp_path, "stock")
+
+    hits = [record.getMessage() for record in caplog.records if "整日全空" in record.getMessage()]
+    assert third.height == 2
+    assert len(hits) == 1, hits
+    assert "2026-10-14" in hits[0]
 
 
 def test_audit_stock_source_purity_clean_partitions(tmp_path) -> None:
