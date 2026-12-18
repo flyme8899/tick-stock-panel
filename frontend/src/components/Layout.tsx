@@ -487,8 +487,6 @@ export function Layout() {
   const navigate = useNavigate()
   const version = versionData?.version
   const realtimeEnabled = prefs?.realtime_quotes_enabled ?? false
-  // 自选实时模式限制提示: 可手动关闭, 不持久化 (刷新后恢复显示)
-  const [dismissFreeHint, setDismissFreeHint] = useState(false)
   // 开启实时行情时若存在排队中的挖掘任务 → 确认弹窗 (实时落盘会让排队任务开跑即失败)
   const [miningQueuedWarning, setMiningQueuedWarning] = useState<number | null>(null)
   const miningWarnBackdrop = useDialogBackdrop(() => setMiningQueuedWarning(null))
@@ -515,11 +513,9 @@ export function Layout() {
   const isTrading = quoteStatus?.is_trading_hours ?? false
   // 管道/数据修正运行期间实时行情被临时暂停 — 此时禁止开启
   const isPaused = quoteStatus?.paused ?? false
-  // 实时模式以 quote_status 为准 (数据源无关): none=不可用 / watchlist=自选实时 / full_market=全市场
+  // 实时模式以 quote_status 为准 (数据源无关): none=不可用 / full_market=全市场
   const quoteMode = quoteStatus?.mode ?? 'none'
   const realtimeUnavailable = quoteMode === 'none'
-  const isWatchlistMode = quoteMode === 'watchlist'
-  const realtimeModeLabel = isWatchlistMode ? '自选股' : '全市场'
   // 当前实时行情数据源名称 (插件/自定义源显示源名, tickflow 不显示)
   const realtimeProvider = prefs?.realtime_data_provider
   const realtimeProviderName = realtimeProvider && realtimeProvider !== 'tickflow'
@@ -947,7 +943,7 @@ export function Layout() {
                 <div className="min-w-0">
                   <div className="text-xs font-medium leading-none text-foreground">实时行情</div>
                   <div className="mt-1 flex min-w-0 items-center gap-1 text-[10px] leading-none">
-                    <span className="truncate text-muted">{realtimeProviderName || realtimeModeLabel}</span>
+                    <span className="truncate text-muted">{realtimeProviderName || '全市场'}</span>
                     <span className="shrink-0 text-border" aria-hidden="true">·</span>
                     <span className={`shrink-0 ${realtimeStatusClass}`}>{realtimeStatusLabel}</span>
                   </div>
@@ -991,27 +987,13 @@ export function Layout() {
           {/* 状态提示 */}
           {realtimeEnabled
             && (!realtimeUnavailable || realtimeProviderName)
-            && (isPaused || (isWatchlistMode && !dismissFreeHint && !realtimeProviderName))
+            && isPaused
             && (
               <div className="mt-1.5 text-[10px] leading-snug space-y-0.5">
-                {isWatchlistMode && !dismissFreeHint && !realtimeProviderName && (
-                  <div className="flex items-start gap-1 text-amber-400/80">
-                    <span className="flex-1">自选实时模式监控前 5 只，全市场实时依赖数据源支持</span>
-                    <button
-                      onClick={() => setDismissFreeHint(true)}
-                      className="text-amber-400/50 hover:text-amber-400 shrink-0 transition-colors"
-                      title="关闭提示"
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  </div>
-                )}
-                {isPaused && (
-                  <div className="text-warning/80">数据同步运行中，实时行情已临时暂停</div>
-                )}
+                <div className="text-warning/80">数据同步运行中，实时行情已临时暂停</div>
               </div>
             )}
-          {!isWatchlistMode && (!realtimeUnavailable || !!realtimeProviderName) && (
+          {(!realtimeUnavailable || !!realtimeProviderName) && (
             <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
           )}
         </div>

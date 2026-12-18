@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from datetime import time as dt_time
 
 import polars as pl
 
@@ -48,6 +49,7 @@ _VOL_WINDOWS = {1: "vol_ratio_1m_today", 3: "vol_ratio_3m_today", 5: "vol_ratio_
 _REQUIRED_COLS = ("symbol", "datetime", "close", "volume", "amount")
 _DAY_KEY = ["symbol", "date"]
 _SESSION_KEY = ["symbol", "date", "session"]
+_OPEN_30M_END = dt_time(10, 0)
 
 
 def _naive(dt: datetime) -> datetime | None:
@@ -105,8 +107,6 @@ def build_feature_frame(
         # 会话归属: 13:00 及以后为午后续时段, 滚动窗口不与上午合并
         pl.when(pl.col("datetime").dt.hour() >= 13).then(1).otherwise(0).alias("session"),
     )
-    df = df.with_columns(pl.int_range(pl.len()).over(_SESSION_KEY).alias("session_idx"))
-
     cols = {"price": pl.col("close").cast(pl.Float64)}
 
     # ── 日累计特征(跨上午/下午累计) ──
@@ -162,28 +162,38 @@ def build_feature_frame(
         for name in _VOL_WINDOWS.values():
             cols[name] = pl.lit(None, dtype=pl.Float64)
 
-    # ── 开盘 30 分钟高低点: 上午时段第 30 根 bar 的累计高/低, 全日广播 ──
+    # ── 开盘 30 分钟高低点: 早盘 time <= 10:00 的区间高/低, 10:00 闭合 bar 起释放 ──
+    # 按时间点判定而非 bar 序号: 数据源可能含 09:30 集合竞价 bar (也可能不含),
+    # 旧实现固定取上午第 30 根 (idx 29), 有竞价 bar 时只覆盖到 09:59, 会漏掉 10:00 那根。
+    # 09:30..09:59 保持 null, time >= 10:00 (含午后) 使用截至 10:00 的极值。
+    time_of_day = pl.col("datetime").dt.time()
+    morning_30m = (pl.col("session") == 0) & (time_of_day <= _OPEN_30M_END)
+    after_open_30m = time_of_day >= _OPEN_30M_END
     if "high" in df.columns:
-        marker_h = (
-            pl.when((pl.col("session") == 0) & (pl.col("session_idx") == 29))
-            .then(pl.col("high").cast(pl.Float64).cum_max().over(_DAY_KEY))
+        open_30m_high = (
+            pl.when(morning_30m)
+            .then(pl.col("high").cast(pl.Float64))
             .otherwise(None)
-            .forward_fill()
+            .max()
             .over(_DAY_KEY)
         )
-        cols["open_30m_high_dist"] = pl.when(marker_h > 0).then(pl.col("close") / marker_h - 1.0)
+        cols["open_30m_high_dist"] = pl.when(
+            after_open_30m & (open_30m_high > 0)
+        ).then(pl.col("close") / open_30m_high - 1.0)
     else:
         cols["open_30m_high_dist"] = pl.lit(None, dtype=pl.Float64)
 
     if "low" in df.columns:
-        marker_l = (
-            pl.when((pl.col("session") == 0) & (pl.col("session_idx") == 29))
-            .then(pl.col("low").cast(pl.Float64).cum_min().over(_DAY_KEY))
+        open_30m_low = (
+            pl.when(morning_30m)
+            .then(pl.col("low").cast(pl.Float64))
             .otherwise(None)
-            .forward_fill()
+            .min()
             .over(_DAY_KEY)
         )
-        cols["open_30m_low_dist"] = pl.when(marker_l > 0).then(pl.col("close") / marker_l - 1.0)
+        cols["open_30m_low_dist"] = pl.when(
+            after_open_30m & (open_30m_low > 0)
+        ).then(pl.col("close") / open_30m_low - 1.0)
     else:
         cols["open_30m_low_dist"] = pl.lit(None, dtype=pl.Float64)
 

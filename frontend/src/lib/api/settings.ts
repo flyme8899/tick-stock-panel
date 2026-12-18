@@ -563,11 +563,10 @@ export const settingsApi = {
       enabled: boolean
       running: boolean
       paused?: boolean
-      mode?: 'none' | 'watchlist' | 'full_market'
+      mode?: 'none' | 'full_market'
       realtime_allowed?: boolean
       interval_s: number
       symbol_count: number
-      watchlist_symbol_count?: number
       index_symbol_count?: number
       etf_symbol_count?: number
       quote_age_ms: number | null

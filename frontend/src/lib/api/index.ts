@@ -31,7 +31,7 @@ export type { CapabilityLimits, CapabilitiesResponse, MinuteKlineRow, MinuteKlin
 export type { FinancialStatus, FinancialMetricRecord, FinancialIncomeRecord, FinancialBalanceSheetRecord, FinancialCashFlowRecord, FinancialSharesRecord, AiFinancialReport } from './financials'
 export type { LevelType, PriceLevel, LevelSeries, StockLevels, AiStockReport } from './stockAnalysis'
 export type { IndexInstrument, IndexQuote } from './market'
-export type { WatchlistEntry, WatchlistGroupColor, WatchlistGroup, WatchlistImportCandidate, WatchlistImportResult, Quote } from './watchlist'
+export type { WatchlistEntry, WatchlistGroupColor, WatchlistGroup, WatchlistImportCandidate, WatchlistImportResult } from './watchlist'
 export type { ScreenerStrategy, StrategyLoadError, ScreenerResult, ScreenerResultSummary, ScreenerCachedSummary, ScreenerRunAllSummary, ScreenerCachedResult, MarketSnapshotRow, OverviewDimensionRankItem, OverviewMarket } from './screener'
 export { REGIME_STATE_LABELS, REGIME_STATE_COLORS, MARKET_PHASE_LABELS, MARKET_PHASE_COLORS, MARKET_PHASE_ORDER } from './regime'
 export type { RpsRotationData, RegimeState, RegimeRow, RegimeHistory, RegimeStateItem, RegimeStates, RegimeCoverage, RegimeBreadthBucket, RegimeBreadthPoint, RegimeBreadth, MarketPhase, MainlineMemberStat, PhaseSegment, PhaseSegments, MainlineRow, MainlineLeader, MainlineFilter, MainlineResult, LimitLadderStock, LimitLadderSentiment, LimitLadderTier, LimitLadderResult, ResearchReport, ImaResearchReport, SectorRotationPoint, SectorCrossEvent, SectorRotationSector, SectorRotation, SectorRotationUniverseItem } from './regime'

@@ -48,15 +48,6 @@ export interface WatchlistImportResult {
   unmatched_count: number
 }
 
-export interface Quote {
-  symbol: string
-  price?: number
-  pct?: number
-  close?: number
-  change_pct?: number
-  [key: string]: any
-}
-
 export const watchlistApi = {
 
   watchlistList: () => request<{ symbols: WatchlistEntry[] }>('/api/watchlist'),
@@ -157,7 +148,6 @@ export const watchlistApi = {
     ),
   watchlistClear: () =>
     request<{ removed: number }>('/api/watchlist', { method: 'DELETE' }),
-  watchlistQuotes: () => request<{ quotes: Quote[] }>('/api/watchlist/quotes'),
   watchlistEnriched: (extColumns?: string) =>
     request<{
       rows: any[]
