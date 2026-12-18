@@ -132,7 +132,7 @@ def test_index_and_etf_batch_window_end_covers_today(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(daily_pipeline, "_refresh_chip", lambda *_a, **_k: {"date": None, "rows": 0})
     monkeypatch.setattr(daily_pipeline, "warn_if_enriched_too_thin", lambda *_a, **_k: 0)
     monkeypatch.setattr(daily_pipeline.instrument_sync, "sync_instruments", lambda *_a, **_k: 0)
-    monkeypatch.setattr(daily_pipeline, "_resolve_universe", lambda *_a, **_k: [])
+    monkeypatch.setattr(daily_pipeline, "_resolve_universe", lambda *_a, **_k: ["600000.SH"])
     monkeypatch.setattr(data_integrity, "scan_recent_integrity", lambda *_a, **_k: [])
     monkeypatch.setattr(shares_backfill, "warn_lagging_listed_shares", lambda *_a, **_k: [])
     monkeypatch.setattr(index_sync, "sync_index_instruments", lambda *_a, **_k: 0)

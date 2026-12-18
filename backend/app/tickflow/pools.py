@@ -70,6 +70,19 @@ def _read_pool_cache(cache: Path) -> list[str]:
         return []
 
 
+def _normalize_pool_symbols(symbols) -> list[str]:
+    """大写去重并保持顺序: 规模护栏按规范化后的唯一代码计数。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in symbols or []:
+        text = str(item).strip().upper() if item is not None else ""
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
 def get_pool(pool_id: PoolId, refresh: bool = False) -> list[str]:
     """返回标的池里的 symbol 列表。"""
     if pool_id == "watchlist":
@@ -77,13 +90,30 @@ def get_pool(pool_id: PoolId, refresh: bool = False) -> list[str]:
 
     cache = _pool_cache_path(pool_id)
     is_full_market = pool_id in _FULL_MARKET_POOLS
+    if not is_full_market:
+        # 小池/指数池保持既有契约: 缓存存在且不刷新直接读 (损坏照旧抛错);
+        # 刷新时用上游结果重写非空缓存。
+        if cache.exists() and not refresh:
+            df = pl.read_parquet(cache)
+            return df["symbol"].to_list()
+        symbols = _normalize_pool_symbols(_fetch_pool(pool_id))
+        if symbols:
+            from app.services.fs_utils import atomic_write_parquet
+
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_parquet(
+                pl.DataFrame({"symbol": symbols, "as_of": [cn_today()] * len(symbols)}),
+                cache,
+            )
+        return symbols
+
     cached: list[str] = []
     cache_valid = False
     if cache.exists():
-        cached = _read_pool_cache(cache)
-        if is_full_market and len(cached) < FULL_MARKET_POOL_MIN_SIZE:
+        cached = _normalize_pool_symbols(_read_pool_cache(cache))
+        if len(cached) < FULL_MARKET_POOL_MIN_SIZE:
             logger.warning(
-                "标的池 %s 本地缓存仅 %d 只, 低于全市场绝对下限 %d, 视为无效缓存: %s",
+                "标的池 %s 本地缓存规范化去重后仅 %d 只, 低于全市场绝对下限 %d, 视为无效缓存: %s",
                 pool_id, len(cached), FULL_MARKET_POOL_MIN_SIZE, cache,
             )
             cached = []
@@ -92,11 +122,11 @@ def get_pool(pool_id: PoolId, refresh: bool = False) -> list[str]:
     if cache_valid and not refresh:
         return cached
 
-    symbols = _fetch_pool(pool_id)
+    symbols = _normalize_pool_symbols(_fetch_pool(pool_id))
     if is_full_market:
         if len(symbols) < FULL_MARKET_POOL_MIN_SIZE:
             logger.warning(
-                "标的池 %s 上游仅返回 %d 只, 低于全市场绝对下限 %d, 疑似异常塌缩; "
+                "标的池 %s 上游规范化去重后仅返回 %d 只, 低于全市场绝对下限 %d, 疑似异常塌缩; "
                 "拒绝写入缓存%s",
                 pool_id,
                 len(symbols),
@@ -109,7 +139,7 @@ def get_pool(pool_id: PoolId, refresh: bool = False) -> list[str]:
             and len(symbols) < len(cached) * _POOL_COLLAPSE_RATIO
         ):
             logger.warning(
-                "标的池 %s 上游仅返回 %d 只, 为本地有效缓存 %d 只的 %.1f%% "
+                "标的池 %s 上游规范化去重后仅返回 %d 只, 为本地有效缓存 %d 只的 %.1f%% "
                 "(< %.0f%% 塌缩阈值), 疑似异常塌缩; 拒绝覆盖缓存并回退本地缓存",
                 pool_id,
                 len(symbols),

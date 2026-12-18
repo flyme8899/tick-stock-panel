@@ -38,9 +38,17 @@ def _patch_common(monkeypatch, tmp_path, *, written=2, affected=("600519.SH",),
 
     captured_sync: dict = {}
 
-    def fake_sync(symbols, repo, capset, start_time=None, end_time=None, on_chunk_done=None):
+    def fake_sync(
+        symbols, repo, capset, start_time=None, end_time=None, on_chunk_done=None,
+        failed_out=None, failed_chunks_out=None, errors_out=None,
+    ):
         captured_sync["symbols"] = symbols
         captured_sync["start_time"] = start_time
+        captured_sync["failed_kwargs"] = (
+            failed_out is not None,
+            failed_chunks_out is not None,
+            errors_out is not None,
+        )
         return written, list(affected)
 
     monkeypatch.setattr(kline_sync, "sync_adj_factor", fake_sync)
@@ -72,6 +80,7 @@ def test_full_history_window_and_partial_recompute(monkeypatch, tmp_path):
 
     assert sync["start_time"] is None, "无本地日K起点时不钳制, 仍拉全历史"
     assert sync["symbols"] == ["600519.SH", "000001.SZ"]
+    assert sync["failed_kwargs"] == (True, True, True)
     assert recompute["symbols"] == ["600519.SH"], "只重算因子变化个股 (与管道 adj 增量分支同语义)"
     assert invalidated == ["adj_factor", "enriched"]
     assert refreshed == ["adj_factor", "kline_enriched"]

@@ -727,7 +727,7 @@ def test_start_scheduler_registers_st_history_incremental_job(monkeypatch):
     assert job.misfire_grace_time == 3600
     trigger_text = str(job.trigger)
     assert "hour='18'" in trigger_text
-    assert "minute='40'" in trigger_text
+    assert "minute='50'" in trigger_text
     assert "day_of_week='mon-fri'" in trigger_text
 
 

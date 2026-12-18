@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import socket
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime, timedelta
@@ -36,7 +37,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from app.market_time import cn_today
+from app.market_time import cn_now, cn_today
 from app.price_limits import parse_listing_date, polars_is_risk_warning_name
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,9 @@ _RETRY_BACKOFF_S = 2.0
 # baostock 用裸 socket, 对端无响应时 recv 会一直堵。超时是两次 recv 之间的静默上限。
 _FETCH_TIMEOUT_S = 30.0
 _SYNC_ENABLED_ENV = "ST_HISTORY_SYNC_ENABLED"
+_INCREMENTAL_WATERMARK_FILENAME = ".incremental_watermark.json"
+_INCREMENTAL_WATERMARK_KEY = "last_success_end"
+_INCREMENTAL_MAX_LOOKBACK_DAYS = 180
 
 FlagRow = tuple[date, bool]
 FetchFlags = Callable[[str, date, date], list[FlagRow]]
@@ -80,6 +84,55 @@ def st_history_dir(data_dir: Path) -> Path:
 
 def st_history_path(data_dir: Path) -> Path:
     return st_history_dir(data_dir) / "intervals.parquet"
+
+
+def incremental_watermark_path(data_dir: Path) -> Path:
+    return st_history_dir(data_dir) / _INCREMENTAL_WATERMARK_FILENAME
+
+
+def read_incremental_watermark(data_dir: Path) -> date | None:
+    """上次增量成功结束日; 文件缺失/损坏返回 None (回退固定 days 窗口)。"""
+    path = incremental_watermark_path(data_dir)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("ST 增量水位读取失败, 忽略: %s (%s)", path, exc)
+        return None
+    raw = payload.get(_INCREMENTAL_WATERMARK_KEY) if isinstance(payload, dict) else None
+    if not isinstance(raw, str):
+        logger.warning("ST 增量水位缺少 %s, 忽略: %s", _INCREMENTAL_WATERMARK_KEY, path)
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        logger.warning("ST 增量水位日期无效 (%s), 忽略: %s", raw, path)
+        return None
+
+
+def _write_incremental_watermark(data_dir: Path, end_day: date) -> None:
+    """原子写 ST 增量成功水位 (同目录临时文件 + os.replace)。"""
+    path = incremental_watermark_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        _INCREMENTAL_WATERMARK_KEY: end_day.isoformat(),
+        "updated_at": cn_now().isoformat(timespec="seconds"),
+    }
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp",
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def st_history_fingerprint(data_dir: Path) -> str:
@@ -689,6 +742,11 @@ def sync_st_history(
     # 全部目标都尝试过之后清掉进度, 下次默认为增量重拉; 有失败则保留进度以便续跑。
     if not failures and progress_path.exists() and keep_symbols <= completed:
         progress_path.unlink()
+    if not failures and symbols is None:
+        try:
+            _write_incremental_watermark(data_dir, end_day)
+        except OSError as exc:
+            logger.warning("ST 增量水位写入失败: %s", exc)
     logger.info("ST 区间写入 %s, %d 行", st_history_path(data_dir), len(rows))
     return len(rows)
 
@@ -787,13 +845,32 @@ def sync_st_history_incremental(
 
     与旧全量 CLI 不同: 不丢 pending 标的的旧区间; 既有已结束区间原样保留,
     未结束区间由窗口内首个明确 False 闭合或继续保持未结束, 窗口内新进入
-    ST 的区段追加。窗口起点为 ``end - days``, 每只标的不早于其上市日。
-    拉取失败的标的保留既有历史区间并记入 ``failed_out``。
+    ST 的区段追加。默认窗口起点为 ``min(end - days, 上次成功水位)``,
+    并受 180 天安全回溯上限约束 (超过时告警建议执行全量 CLI);
+    每只标的不早于其上市日。拉取失败的标的保留既有历史区间并记入
+    ``failed_out``, 且不推进成功水位。
     返回合并后总区间行数。
     """
     data_dir = Path(data_dir)
     end_day = end or cn_today()
-    window_start = start or (end_day - timedelta(days=max(1, int(days))))
+    default_window_start = end_day - timedelta(days=max(1, int(days)))
+    if start is not None:
+        window_start = start
+    else:
+        watermark = read_incremental_watermark(data_dir)
+        window_start = (
+            min(default_window_start, watermark)
+            if watermark is not None
+            else default_window_start
+        )
+    earliest = end_day - timedelta(days=_INCREMENTAL_MAX_LOOKBACK_DAYS)
+    if window_start < earliest:
+        logger.warning(
+            "ST 增量起点 %s 早于安全回溯上限 %d 天 (%s), 已按上限截断; "
+            "停机较久建议执行全量 CLI: python -m app.services.st_history_sync --data-dir %s",
+            window_start, _INCREMENTAL_MAX_LOOKBACK_DAYS, earliest, data_dir,
+        )
+        window_start = earliest
     targets = _symbols_from_instruments(data_dir, symbols)
     if not targets:
         raise ValueError(f"没有可同步的股票代码, 请先同步标的维表: {data_dir / 'instruments'}")
@@ -872,6 +949,11 @@ def sync_st_history_incremental(
         )
     if merged_rows or path.exists():
         _write_intervals(data_dir, merged_rows)
+    if not failures:
+        try:
+            _write_incremental_watermark(data_dir, end_day)
+        except OSError as exc:
+            logger.warning("ST 增量水位写入失败: %s", exc)
     logger.info(
         "ST 增量区间写入 %s, 窗口 %s..%s, 目标 %d 只, 失败 %d, 共 %d 行",
         path, window_start, end_day, len(targets), len(failures), len(merged_rows),

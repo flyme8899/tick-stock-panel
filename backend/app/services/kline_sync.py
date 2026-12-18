@@ -8,9 +8,13 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import json
 import logging
+import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -219,6 +223,93 @@ _HTTP_STATUS_IN_MSG_RE = re.compile(
     re.IGNORECASE,
 )
 
+# adj_factor 独立成功水位: 记录上次「0 失败且全市场标的非空」同步的截止日。
+# 部分分块失败绝不推进 (避免本地 max 被部分写入拉高后永久丢事件); 安静期即使
+# 没有新除权事件写入本地, 成功水位也按本轮截止日前移, 不再反复回溯旧区间。
+ADJ_SYNC_WATERMARK_FILENAME = ".sync_watermark.json"
+ADJ_SYNC_WATERMARK_KEY = "last_synced_date"
+
+
+def adj_sync_watermark_path(data_dir: Path | str) -> Path:
+    return Path(data_dir) / "adj_factor" / ADJ_SYNC_WATERMARK_FILENAME
+
+
+def read_adj_sync_watermark(data_dir: Path | str) -> date | None:
+    """读取上次全市场除权同步成功截止日; 文件缺失或损坏返回 None。"""
+    path = adj_sync_watermark_path(data_dir)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("adj_factor 同步水位读取失败, 忽略: %s (%s)", path, exc)
+        return None
+    raw = payload.get(ADJ_SYNC_WATERMARK_KEY) if isinstance(payload, dict) else None
+    if not isinstance(raw, str):
+        logger.warning("adj_factor 同步水位缺少 %s, 忽略: %s", ADJ_SYNC_WATERMARK_KEY, path)
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        logger.warning("adj_factor 同步水位日期无效 (%s), 忽略: %s", raw, path)
+        return None
+
+
+def write_adj_sync_watermark(data_dir: Path | str, synced_date: date) -> None:
+    """原子写 adj_factor 全市场同步成功水位 (同目录临时文件 + os.replace)。"""
+    path = adj_sync_watermark_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        ADJ_SYNC_WATERMARK_KEY: synced_date.isoformat(),
+        "updated_at": cn_now().isoformat(timespec="seconds"),
+    }
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp",
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+@functools.lru_cache(maxsize=1)
+def _network_exception_types() -> tuple[type[BaseException], ...]:
+    """明确可重试的网络/IO/超时异常类型 (httpx/requests/urllib 可选导入)。"""
+    types: list[type[BaseException]] = [ConnectionError, TimeoutError, OSError]
+    try:
+        import httpx
+
+        types.append(getattr(httpx, "TransportError", httpx.HTTPError))
+        types.append(httpx.TimeoutException)
+    except Exception:  # noqa: BLE001 — 可选依赖缺失时忽略
+        pass
+    try:
+        import requests
+
+        types.append(requests.exceptions.RequestException)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from urllib.error import URLError
+
+        types.append(URLError)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from http.client import HTTPException
+
+        types.append(HTTPException)
+    except Exception:  # noqa: BLE001
+        pass
+    return tuple(types)
+
 
 def _http_status_from_error(exc: Exception) -> int | None:
     """从异常属性 / response / 消息文本提取 HTTP 状态码; 无则 None。"""
@@ -235,15 +326,19 @@ def _http_status_from_error(exc: Exception) -> int | None:
 
 
 def _is_retryable_daily_error(exc: Exception) -> bool:
-    """分块级重试判定: 5xx/408/429 或未带 HTTP 状态码的网络类异常 → 可重试。
+    """分块级重试判定: 5xx/408/429 或明确网络/IO/超时异常 → 可重试。
 
     P3-6: HTTP 4xx (非 408/429) 无论状态码来自异常属性、response 还是
     消息文本都不重试 —— 权限/参数错误重试无益。
+    收口 P3-2: ValueError/TypeError/KeyError 等代码/协议异常不重试;
+    SDKCallTimeoutError 已耗尽守护 deadline 也不重试。
     """
     status = _http_status_from_error(exc)
     if status is not None:
         return status >= 500 or status in (408, 429)
-    return True
+    if isinstance(exc, SDKCallTimeoutError):
+        return False
+    return isinstance(exc, _network_exception_types())
 
 
 def sync_daily_batch(symbols: list[str],
