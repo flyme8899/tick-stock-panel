@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shutil
 import threading
@@ -43,6 +44,13 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import CN_TZ, cn_now, cn_today
+from app.price_limits import (
+    BEIJING_BOARD_LIMIT,
+    GROWTH_BOARD_LIMIT,
+    MAIN_BOARD_LIMIT,
+    is_risk_warning_name,
+    price_limit_pct,
+)
 from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -279,24 +287,63 @@ def sell_fee(qty: int, price: float, commission_pct: float, stamp_tax_pct: float
 
 
 # ── 涨跌停 (纯函数, 金融口径须测试) ─────────────────────
-def limit_pct(symbol: str, asset_type: str) -> float:
-    """涨跌停幅度。V1 简化: ST 未识别 (无名称数据), 基金统一 10%。
+# 股票口径统一由 app.price_limits 权威实现提供: 北交所 .BJ (含 82x/88x/92x) 30%,
+# 创业板 300/301/302 与科创板 688/689 20%, 其余 10%; 主板 ST 在 2026-07-06 前 5%。
+# 模拟盘不再自维护一份代码前缀表 (旧表漏 .BJ 号段与科创/创业 ETF 20%)。
+_ETF_GROWTH_NAME_HINTS = ("科创", "创业", "双创")
 
-    股票: 创业板 300/301/302 与科创板 688/689 → 20%; 北交所 43/83/87/92 开头 → 30%; 其余 10%。
+
+def _etf_limit_pct(symbol: str, name: str | None = None) -> float:
+    """场内基金涨跌幅: 科创板 ETF 与跟踪创业板/科创板/双创指数的 ETF 20%, 其余 10%。
+
+    交易所口径 (与仓内维表名称/代码约定一致):
+      - 上交所: 科创板 ETF 代码均为 588xxx (科创板涨跌幅 20%), 一律 20%;
+        其余沪市 ETF (如 510300 沪深300) 10%。
+      - 深交所: 159xxx 号段主体仍是 10% 主板 ETF (如 159919 沪深300、159928 消费);
+        只有跟踪创业板/科创板/双创指数的 ETF (如 159915 创业板ETF、159781 双创50ETF)
+        才是 20% —— 不能按 159 前缀一刀切; 以维表名称含 科创/创业/双创 判定。
+    名称缺失时按 10% 保守口径 (不把深市主板 ETF 误当 20%)。债券 ETF (如科创债ETF)
+    仍按 10%, 不因名称含「科创」误判 20%。
+    """
+    if symbol.endswith(".BJ"):
+        return BEIJING_BOARD_LIMIT  # 北交所暂无 ETF; 若出现按北交所 30% 口径
+    code = symbol.split(".")[0]
+    if code.startswith("588"):
+        return GROWTH_BOARD_LIMIT
+    text = str(name or "")
+    if "债" not in text and any(hint in text for hint in _ETF_GROWTH_NAME_HINTS):
+        return GROWTH_BOARD_LIMIT
+    return MAIN_BOARD_LIMIT
+
+
+def limit_pct(
+    symbol: str,
+    asset_type: str,
+    *,
+    name: str | None = None,
+    trade_date: _date | None = None,
+) -> float:
+    """涨跌停幅度。股票复用 app.price_limits 权威口径; ETF 见 _etf_limit_pct。
+
+    name 传入时识别主板 ST 5% (2026-07-06 前, 由 price_limit_pct 的 trade_date 划断);
+    trade_date 省略按当前北京交易日。不传 name/trade_date 保持旧签名与板块默认。
     """
     if asset_type == "etf":
-        return 0.10
-    code = symbol.split(".")[0]
-    if code.startswith(("300", "301", "302", "688", "689")):
-        return 0.20
-    if code.startswith(("43", "83", "87", "92")):
-        return 0.30
-    return 0.10
+        return _etf_limit_pct(symbol, name)
+    when = trade_date if trade_date is not None else cn_today()
+    return price_limit_pct(symbol, when, is_risk_warning=is_risk_warning_name(name))
 
 
-def limit_prices(prev_close: float, symbol: str, asset_type: str) -> tuple[float, float]:
+def limit_prices(
+    prev_close: float,
+    symbol: str,
+    asset_type: str,
+    *,
+    name: str | None = None,
+    trade_date: _date | None = None,
+) -> tuple[float, float]:
     """(涨停价, 跌停价)。股票 2 位小数, 基金 3 位小数。"""
-    pct = limit_pct(symbol, asset_type)
+    pct = limit_pct(symbol, asset_type, name=name, trade_date=trade_date)
     digits = 3 if asset_type == "etf" else 2
     return round(prev_close * (1 + pct), digits), round(prev_close * (1 - pct), digits)
 
@@ -315,19 +362,58 @@ def qty_from_amount(amount: float, ref_price: float) -> int:
 
 
 # ── 订单 ────────────────────────────────────────────────
+# load_orders 进程内缓存: 行情轮询每 6s 多次调 load_orders / evaluate_intraday,
+# 订单文件只增不删, 每次全量 JSON 解析会长时间占用 PAPER_LOCK。缓存按订单目录隔离,
+# 值同时记 (文件名, mtime_ns, size, ino) 指纹: 外部或测试直接写入/改写 order_*.json
+# 也会立刻失配重读 (绝不读脏), save_order 写完同步失效。
+_ORDERS_CACHE: dict[str, tuple[tuple[tuple[str, int, int, int], ...], list[dict]]] = {}
+_ORDERS_CACHE_LOCK = threading.Lock()
+
+
+def _orders_fingerprint(orders_dir: Path) -> tuple[tuple[str, int, int, int], ...]:
+    entries: list[tuple[str, int, int, int]] = []
+    try:
+        with os.scandir(orders_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not (name.startswith("order_") and name.endswith(".json")):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((name, st.st_mtime_ns, st.st_size, st.st_ino))
+    except OSError:
+        return ()
+    entries.sort()
+    return tuple(entries)
+
+
 def load_orders(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
+    orders_dir = _orders_dir(data_dir, account_id)
+    key = str(orders_dir)
+    fingerprint = _orders_fingerprint(orders_dir)
+    with _ORDERS_CACHE_LOCK:
+        cached = _ORDERS_CACHE.get(key)
+        if cached is not None and cached[0] == fingerprint:
+            return [dict(o) for o in cached[1]]
     out: list[dict] = []
-    for f in sorted(_orders_dir(data_dir, account_id).glob("order_*.json")):
+    for name, _mtime, _size, _ino in fingerprint:
         try:
-            out.append(json.loads(f.read_text(encoding="utf-8")))
+            out.append(json.loads((orders_dir / name).read_text(encoding="utf-8")))
         except Exception as e:
-            logger.warning("paper order load failed %s: %s", f.name, e)
-    return out
+            logger.warning("paper order load failed %s: %s", name, e)
+    with _ORDERS_CACHE_LOCK:
+        _ORDERS_CACHE[key] = (fingerprint, out)
+    return [dict(o) for o in out]
 
 
 def save_order(data_dir: Path, order: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
-    p = _orders_dir(data_dir, account_id) / f"{order['id']}.json"
+    orders_dir = _orders_dir(data_dir, account_id)
+    p = orders_dir / f"{order['id']}.json"
     atomic_write_text(p, json.dumps(order, ensure_ascii=False, indent=2))
+    with _ORDERS_CACHE_LOCK:
+        _ORDERS_CACHE.pop(str(orders_dir), None)
 
 
 def get_order(data_dir: Path, order_id: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
@@ -605,6 +691,56 @@ def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> d
 
 
 # ── 撮合 ────────────────────────────────────────────────
+_NAME_MAP_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
+def _instrument_names_cached(path: Path) -> dict[str, str]:
+    """instruments 维表 {symbol: name}, 按 (mtime_ns, size) 缓存 (文件更新即失效)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    stamp = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    cached = _NAME_MAP_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        df = pl.read_parquet(path)
+    except Exception as e:  # noqa: BLE001 — 名称维表缺失/损坏不影响撮合
+        logger.debug("paper 名称维表读取失败 %s: %s", path, e)
+        return {}
+    if df.is_empty() or "symbol" not in df.columns or "name" not in df.columns:
+        return {}
+    names = {
+        str(sym): str(nm).strip()
+        for sym, nm in zip(df["symbol"].to_list(), df["name"].to_list(), strict=False)
+        if sym and nm and str(nm).strip()
+    }
+    _NAME_MAP_CACHE[key] = (stamp, names)
+    return names
+
+
+def _symbol_name(data_dir: Path, symbol: str, asset_type: str) -> str | None:
+    """撮合涨跌停判定用的当前名称 (ST / ETF 20%); 维表缺失返回 None 按板块默认."""
+    if asset_type == "etf":
+        candidates = (
+            data_dir / "instruments_etf" / "instruments_etf.parquet",
+            data_dir / "instruments_index" / "instruments_index.parquet",
+            data_dir / "instruments" / "instruments.parquet",
+        )
+    else:
+        candidates = (
+            data_dir / "instruments" / "instruments.parquet",
+            data_dir / "instruments_etf" / "instruments_etf.parquet",
+        )
+    for path in candidates:
+        name = _instrument_names_cached(path).get(symbol)
+        if name:
+            return name
+    return None
+
+
 def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
     """按指定 raw 价成交一笔订单 (费用/滑点/资金与持仓校验), 返回 fill 或 None。
 
@@ -619,7 +755,11 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
     # 涨跌停检查 (基于上一交易日 raw close; 无上日收盘则跳过检查 — 新股/数据缺失)
     prev = _prev_close(data_dir, symbol, asset_type, day)
     if prev is not None:
-        up, down = limit_prices(prev, symbol, asset_type)
+        up, down = limit_prices(
+            prev, symbol, asset_type,
+            name=_symbol_name(data_dir, symbol, asset_type),
+            trade_date=_date.fromisoformat(day),
+        )
         if side == "buy" and price >= up:
             _queue_or_expire(data_dir, order, acc, f"触及涨停 {up} 买不进 (模拟)", account_id)
             return None
@@ -851,9 +991,16 @@ def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> di
     base = _daily_path(data_dir, asset_type)
     if not base.exists():
         return None
+    partitions = _daily_partitions(base)
+    if partitions is not None:
+        source = next((p.as_posix() for d, p in partitions if d == day), None)
+        if source is None:
+            return None  # 该日无分区 (停牌/未落盘), 不必扫全历史
+    else:
+        source = _daily_scan_source(base)
     try:
         df = (
-            pl.scan_parquet((base / "**" / "*.parquet").as_posix())
+            pl.scan_parquet(source)
             .filter((pl.col("symbol") == symbol) & (pl.col("date") == _date.fromisoformat(day)))
             .select(["open", "close"])
             .collect()
@@ -866,25 +1013,70 @@ def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> di
     return {"open": float(df["open"][0]), "close": float(df["close"][0])}
 
 
+def _daily_partitions(base: Path) -> list[tuple[str, Path]] | None:
+    """日K按 date=YYYY-MM-DD/part.parquet 分区时的清单 [(日期, 文件)], 升序。
+
+    日K落盘约定见 repository._write_daily_partition。目录里出现平铺 parquet
+    (非分区布局) 或没有任何 date= 分区时返回 None, 调用方回退全量 scan (行为不变)。
+    """
+    if not base.exists():
+        return None
+    parts: list[tuple[str, Path]] = []
+    partitioned = False
+    for child in base.iterdir():
+        if child.is_dir():
+            if child.name.startswith("date="):
+                partitioned = True
+                part = child / "part.parquet"
+                if part.exists():
+                    parts.append((child.name[len("date="):], part))
+        elif child.suffix.lower() == ".parquet":
+            return None  # 平铺 parquet → 回退全量 scan
+    if not partitioned:
+        return None
+    parts.sort(key=lambda item: item[0])
+    return parts
+
+
+def _daily_scan_source(base: Path) -> str:
+    return (base / "**" / "*.parquet").as_posix()
+
+
 def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float | None:
     """day 之前最近一个有数据的交易日 raw close (严格 < day, 按日期排序取最后)。"""
     base = _daily_path(data_dir, asset_type)
     if not base.exists():
         return None
+    partitions = _daily_partitions(base)
     try:
-        df = (
-            pl.scan_parquet((base / "**" / "*.parquet").as_posix())
-            .filter((pl.col("symbol") == symbol) & (pl.col("date") < _date.fromisoformat(day)))
-            .sort("date")
-            .select(pl.col("close").last())
-            .collect()
-        )
+        if partitions is None:
+            df = (
+                pl.scan_parquet(_daily_scan_source(base))
+                .filter((pl.col("symbol") == symbol) & (pl.col("date") < _date.fromisoformat(day)))
+                .sort("date")
+                .select(pl.col("close").last())
+                .collect()
+            )
+            if df.is_empty() or df["close"][0] is None:
+                return None
+            return float(df["close"][0])
+        # 分区布局: 从新到旧只读命中的最近分区 (正常只需 1 个分区)
+        for part_day, part_path in reversed(partitions):
+            if part_day >= day:
+                continue
+            df = (
+                pl.scan_parquet(part_path.as_posix())
+                .filter((pl.col("symbol") == symbol) & (pl.col("date") < _date.fromisoformat(day)))
+                .sort("date")
+                .select(pl.col("close").last())
+                .collect()
+            )
+            if not df.is_empty():
+                return None if df["close"][0] is None else float(df["close"][0])
+        return None
     except Exception as e:
         logger.warning("paper prev_close failed %s: %s", symbol, e)
         return None
-    if df.is_empty() or df["close"][0] is None:
-        return None
-    return float(df["close"][0])
 
 
 def _index_close(data_dir: Path, day: str) -> float | None:
@@ -892,9 +1084,16 @@ def _index_close(data_dir: Path, day: str) -> float | None:
     base = data_dir / "kline_index_daily"
     if not base.exists():
         return None
+    partitions = _daily_partitions(base)
+    if partitions is not None:
+        source = next((p.as_posix() for d, p in partitions if d == day), None)
+        if source is None:
+            return None
+    else:
+        source = _daily_scan_source(base)
     try:
         df = (
-            pl.scan_parquet((base / "**" / "*.parquet").as_posix())
+            pl.scan_parquet(source)
             .filter((pl.col("symbol") == "000300.SH") & (pl.col("date") == _date.fromisoformat(day)))
             .select("close")
             .collect()
@@ -1147,12 +1346,30 @@ def overview(
 
 # ── 回合统计 (FIFO) ─────────────────────────────────────
 def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
-    """FIFO 配对的开→平回合: 入场价含买入费, 出场净额扣卖出费。"""
-    fills = [f for f in load_fills(data_dir, account_id) if f.get("kind", "fill") == "fill"]
+    """FIFO 配对的开→平回合: 入场价含买入费, 出场净额扣卖出费。
+
+    台账按时间顺序遍历, 遇 corp_action 与 replay_positions 同口径地调整该 symbol
+    当前未平仓 FIFO 批次: 数量 × factor (批次总成本不变, buy_date 归属不变),
+    再按调整后的批次配对后续卖出 (送转/拆分/缩股后不丢回合)。
+    """
     lots: dict[str, list[dict]] = {}
     rounds: list[dict] = []
-    for f in fills:
+    for f in load_fills(data_dir, account_id):
         symbol = f["symbol"]
+        kind = f.get("kind", "fill")
+        if kind == "corp_action":
+            pool = lots.get(symbol)
+            try:
+                factor = float(f.get("factor", 0))
+            except (TypeError, ValueError):
+                continue
+            if not pool or factor <= 0:
+                continue
+            for lot in pool:
+                lot["qty"] = round(lot["qty"] * factor, 6)
+            continue
+        if kind != "fill":
+            continue
         if f["side"] == "buy":
             lots.setdefault(symbol, []).append({
                 "date": f["date"], "qty": int(f["qty"]),
