@@ -42,7 +42,7 @@ const mockApi = vi.hoisted(() => ({
 vi.mock('@/lib/useSharedQueries', () => ({
   useCapabilities: () => ({ data: { capabilities: {} }, isLoading: false, isError: false }),
   usePreferences: () => ({ data: { minute_intraday_refresh: false, minute_intraday_refresh_interval: 6 } }),
-  useQuoteStatus: () => ({ data: { running: false, is_trading_hours: false, mode: 'none', watchlist_symbol_count: 0 } }),
+  useQuoteStatus: () => ({ data: { running: false, is_trading_hours: false, mode: 'none' } }),
   useIntradayFundFlow: () => ({ data: null }),
   useSettings: () => ({ data: undefined }),
   useCapabilityMatrix: () => ({ data: undefined }),

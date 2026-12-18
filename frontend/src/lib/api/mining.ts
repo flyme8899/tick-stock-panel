@@ -197,8 +197,6 @@ export interface MiningTelemetry {
   peak_rss_bytes?: number
   panel_scans?: number
   matrix_bytes?: number
-  cache_hits?: number
-  fold_reuses?: number
   serialized_result_bytes?: number
   phase_ms?: Record<string, number>
 }

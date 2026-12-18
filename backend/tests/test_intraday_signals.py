@@ -98,13 +98,64 @@ def test_feature_frame_rolling_window_never_crosses_lunch():
 def test_feature_frame_open_30m_and_day_extremes():
     frame = build_feature_frame(_bars([10.0 + 0.1 * i for i in range(32)]))
     o30h = frame["open_30m_high_dist"].to_list()
-    assert all(v is None for v in o30h[:29])      # 开盘未满 30 分钟
-    # _bars 里 high = price*1.01 → 第 30 根 close/开盘30分钟最高 = 1/1.01
-    assert o30h[29] == pytest.approx(1.0 / 1.01 - 1)
-    assert o30h[31] == pytest.approx(13.1 / (12.9 * 1.01) - 1)
+    # 09:30 竞价 bar + 09:31..10:00 连续竞价 = 开盘 30 分钟; 09:59 前仍为 null
+    assert all(v is None for v in o30h[:30])
+    # 10:00 (第 31 根, idx30) 起释放: 极值覆盖至 10:00 闭合 bar
+    assert o30h[30] == pytest.approx(1.0 / 1.01 - 1)
+    assert o30h[31] == pytest.approx(13.1 / (13.0 * 1.01) - 1)
     assert frame["day_high_dist"][5] == pytest.approx(1.0 / 1.01 - 1)
     # 累计最低 = 首根 low(10.0*0.99), close_5 = 10.5
     assert frame["day_low_dist"][5] == pytest.approx(10.5 / 9.9 - 1)
+
+
+def _open_30m_boundary_bars(start: datetime, *, count: int) -> pl.DataFrame:
+    """开盘 30 分钟边界测试帧: 把 10:00 那根设成同时刷新最高/最低。"""
+    df = _bars([10.0] * count, start=start)
+    ten = datetime(2026, 9, 4, 10, 0)
+    at_ten = pl.col("datetime") == ten
+    return df.with_columns(
+        pl.when(at_ten).then(11.0).otherwise(pl.col("high")).alias("high"),
+        pl.when(at_ten).then(9.0).otherwise(pl.col("low")).alias("low"),
+        pl.when(at_ten).then(10.2).otherwise(pl.col("open")).alias("open"),
+        pl.when(at_ten).then(10.2).otherwise(pl.col("close")).alias("close"),
+        pl.when(at_ten).then(10.2 * 100.0 * 100.0).otherwise(pl.col("amount")).alias("amount"),
+    )
+
+
+def test_open_30m_with_auction_bar_releases_at_1000_and_includes_1000_extreme():
+    """含 09:30 竞价 bar: 09:30..09:59 保持 null, 10:00 起计入 10:00 极值并释放。"""
+    frame = build_feature_frame(
+        _open_30m_boundary_bars(datetime(2026, 9, 4, 9, 30), count=34)  # 09:30..10:03
+    )
+    times = frame["datetime"].dt.strftime("%H:%M").to_list()
+    assert (times[0], times[29], times[30]) == ("09:30", "09:59", "10:00")
+    hi = frame["open_30m_high_dist"].to_list()
+    lo = frame["open_30m_low_dist"].to_list()
+    assert all(v is None for v in hi[:30])
+    assert all(v is None for v in lo[:30])
+    # 10:00 这根同时刷新最高 11.0 / 最低 9.0, 必须被计入开盘 30 分钟极值
+    assert hi[30] == pytest.approx(10.2 / 11.0 - 1.0)
+    assert lo[30] == pytest.approx(10.2 / 9.0 - 1.0)
+    # 后续 bar 沿用 10:00 锁定的极值 (10:01 close=10.0)
+    assert hi[31] == pytest.approx(10.0 / 11.0 - 1.0)
+    assert lo[31] == pytest.approx(10.0 / 9.0 - 1.0)
+
+
+def test_open_30m_without_auction_bar_releases_at_1000():
+    """不含 09:30 竞价 bar (从 09:31 起): 同样在 10:00 锁定极值并释放。"""
+    frame = build_feature_frame(
+        _open_30m_boundary_bars(datetime(2026, 9, 4, 9, 31), count=33)  # 09:31..10:02
+    )
+    times = frame["datetime"].dt.strftime("%H:%M").to_list()
+    assert (times[0], times[28], times[29]) == ("09:31", "09:59", "10:00")
+    hi = frame["open_30m_high_dist"].to_list()
+    lo = frame["open_30m_low_dist"].to_list()
+    assert all(v is None for v in hi[:29])
+    assert all(v is None for v in lo[:29])
+    assert hi[29] == pytest.approx(10.2 / 11.0 - 1.0)
+    assert lo[29] == pytest.approx(10.2 / 9.0 - 1.0)
+    assert hi[30] == pytest.approx(10.0 / 11.0 - 1.0)
+    assert lo[30] == pytest.approx(10.0 / 9.0 - 1.0)
 
 
 @pytest.mark.parametrize(

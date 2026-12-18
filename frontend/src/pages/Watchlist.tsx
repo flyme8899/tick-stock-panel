@@ -411,27 +411,6 @@ function StockSearchBox({
   )
 }
 
-// ===== 实时监控圆点 =====
-// 自选页 symbol 列代码后的小圆点, 标识该标的正在被实时行情监控 (Free/低档按自选监控模式)。
-// 视觉: 内圈实心点 + 外圈 animate-ping 扩散晕, 语义=「在线/活动」。
-// 配色用 accent (电光蓝) 而非绿/红: 项目设计规范规定红绿仅用于价格/K线,
-// UI 状态用 accent, 避免与 A 股涨跌色混淆。
-// 全市场模式不显示 —— 全部都在监控, 标记无信息量。
-function RealtimeDot({ title = '实时监控中' }: { title?: string }) {
-  return (
-    <span
-      title={title}
-      className="relative inline-flex h-2 w-2 shrink-0"
-      aria-label={title}
-    >
-      {/* 外圈: 扩散晕 (ping 动画) */}
-      <span className="absolute inline-flex h-full w-full rounded-full bg-accent/60 animate-ping motion-reduce:hidden" />
-      {/* 内圈: 实心点 + 微辉光 */}
-      <span className="relative inline-flex rounded-full h-2 w-2 bg-accent shadow-[0_0_5px_rgba(61,214,140,0.6)]" />
-    </span>
-  )
-}
-
 // ===== 卡片组件 =====
 
 // 共享的空 K 线数组常量 — 避免每次渲染传入新的 [] 破坏 StockCard 的 memo
@@ -470,7 +449,6 @@ const StockCard = React.memo(function StockCard({
   expandedCells,
   onToggleExpand,
   onDimensionClick,
-  isMonitored,
   active,
   groups,
   onToggleMember,
@@ -491,7 +469,6 @@ const StockCard = React.memo(function StockCard({
   expandedCells: Set<string>
   onToggleExpand: (key: string) => void
   onDimensionClick: (target: DimensionMembersTarget) => void
-  isMonitored?: boolean
   /** 正在 K 线弹窗预览中 → 高亮卡片 */
   active?: boolean
   groups: WatchlistGroup[]
@@ -584,7 +561,6 @@ const StockCard = React.memo(function StockCard({
               {r.consecutive_limit_ups === 1 ? '首板' : `${r.consecutive_limit_ups}连`}
             </span>
           )}
-          {isMonitored && <span className="ml-auto"><RealtimeDot /></span>}
         </div>
 
         {/* 第二行: 大价格 + 涨跌幅胶囊 */}
@@ -1110,18 +1086,6 @@ export function Watchlist() {
   }, [groupBySymbol, rows, selectedGroup])
   const watchlistContentLoading = list.isLoading || (allSymbols.length > 0 && enriched.isLoading)
 
-  // 实时监控圆点: 仅 Free/低档 "按自选股实时监控" 模式 (mode === 'watchlist') 下显示;
-  // 全市场模式 (mode === 'full_market') 全部标的都在监控, 标圆点无意义, 故不显示。
-  // 后端自选实时模式实际只监控自选页前 N 个 (N = watchlist_symbol_count), 顺序与 allSymbols 一致。
-  const realtimeMode = quoteStatus.data?.mode
-  const watchlistMonitoredCount = quoteStatus.data?.watchlist_symbol_count ?? 0
-  const showRealtimeDot = realtimeRunning && realtimeMode === 'watchlist'
-  // 真正被监控的标的集合 (自选列表前 watchlistMonitoredCount 个)
-  const monitoredSymbols = useMemo(
-    () => showRealtimeDot ? new Set(allSymbols.slice(0, watchlistMonitoredCount)) : new Set<string>(),
-    [showRealtimeDot, allSymbols, watchlistMonitoredCount],
-  )
-
   // ===== 筛选 =====
   const [filterOpen, setFilterOpen] = useState(false)
   const [filters, setFilters] = useState<Record<string, { min?: string; max?: string; text?: string }>>({})
@@ -1349,7 +1313,6 @@ export function Watchlist() {
       expandedCells={expandedCells}
       onToggleExpand={handleToggleExpand}
       onDimensionClick={setDimensionTarget}
-      isMonitored={monitoredSymbols.has(r.symbol)}
       active={previewSymbol === r.symbol}
       groups={groups}
       onToggleMember={handleToggleMember}
@@ -1778,7 +1741,6 @@ export function Watchlist() {
                               {board.label}
                             </span>
                           ) : null}
-                          {monitoredSymbols.has(r.symbol) && <span className="ml-2"><RealtimeDot /></span>}
                         </button>
                         {/* 删除入口：从分组移除 + 从自选移除(二次确认) + 移到顶部 */}
                         <div className="ml-auto pl-1 shrink-0">
