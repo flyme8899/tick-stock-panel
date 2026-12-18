@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import shutil
 import threading
 import time
@@ -205,13 +206,38 @@ def _normalize_bare_symbols(
 _DAILY_CHUNK_MAX_RETRIES = 2
 _DAILY_CHUNK_RETRY_BACKOFF_S = 1.0
 
+# 异常消息里的 HTTP 状态码 (如 "HTTP 403 Forbidden" / "400 Bad Request" /
+# "Client error '403 Forbidden'"), 仅在带 HTTP/状态/错误上下文时识别,
+# 避免把 "timed out after 400 ms" 之类数字误判成 4xx。
+_HTTP_STATUS_IN_MSG_RE = re.compile(
+    r"(?:^|(?:\b(?:http|status|status_code|statuscode|client\s+error|server\s+error|code|error)\b[\s:=]*))"
+    r"['\"]?([1-5]\d\d)\b",
+    re.IGNORECASE,
+)
+
+
+def _http_status_from_error(exc: Exception) -> int | None:
+    """从异常属性 / response / 消息文本提取 HTTP 状态码; 无则 None。"""
+    for candidate in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ):
+        if isinstance(candidate, str) and candidate.isdigit():
+            candidate = int(candidate)
+        if isinstance(candidate, int):
+            return candidate
+    match = _HTTP_STATUS_IN_MSG_RE.search(str(exc))
+    return int(match.group(1)) if match else None
+
 
 def _is_retryable_daily_error(exc: Exception) -> bool:
-    """分块级重试判定: 5xx/408/429 或未带 HTTP 状态码的网络类异常 → 可重试。"""
-    status = getattr(exc, "status_code", None)
-    if not isinstance(status, int):
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-    if isinstance(status, int):
+    """分块级重试判定: 5xx/408/429 或未带 HTTP 状态码的网络类异常 → 可重试。
+
+    P3-6: HTTP 4xx (非 408/429) 无论状态码来自异常属性、response 还是
+    消息文本都不重试 —— 权限/参数错误重试无益。
+    """
+    status = _http_status_from_error(exc)
+    if status is not None:
         return status >= 500 or status in (408, 429)
     return True
 
@@ -276,6 +302,13 @@ def sync_daily_batch(symbols: list[str],
                         _DAILY_CHUNK_MAX_RETRIES, delay, e,
                     )
                     attempt += 1
+                    if on_chunk_done:
+                        # 心跳/协作取消检查点: 重试间隙不推进完成计数, 只为刷新
+                        # reap 活跃时间并让 JobCancelledError(BaseException) 立即退出。
+                        on_chunk_done(i, len(chunks))
+                    # 重试同样占用限速槽位; attempt>=1 → index>0 走实际等待
+                    # (首块 index=0 只登记不 sleep 的例外不适用于重试)。
+                    sleep_between_batches(attempt, rpm)
                     if delay > 0:
                         time.sleep(delay)
                     continue

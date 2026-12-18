@@ -5,6 +5,7 @@ null); 历史交易日的 quote_ts 时刻 < 15:00 即盘中快照 → 坏。
 """
 from __future__ import annotations
 
+import logging
 import time
 from datetime import date, datetime, time, timedelta, timezone
 from types import SimpleNamespace
@@ -797,3 +798,87 @@ def test_small_normal_row_dip_not_flagged(tmp_path):
     _write_daily_rows(tmp_path, _DROP_D3, 5500)
 
     assert scan_recent_integrity(tmp_path, today=_DROP_TODAY) == []
+
+
+# ── P2-3: shrunken 只驱动管道自愈, 不阻塞实时行情门禁 409 ────────────────
+
+
+def _recent_weekdays(day: date, n: int) -> list[date]:
+    out: list[date] = []
+    cursor = day
+    while len(out) < n:
+        cursor -= timedelta(days=1)
+        if cursor.weekday() < 5:
+            out.append(cursor)
+    return out  # 由近到远
+
+
+def test_shrunken_drives_pipeline_repair_but_not_realtime_gate(tmp_path, monkeypatch):
+    """P2-3: shrunken 问题仍被管道识别为需补拉, 但实时行情门禁不被它阻塞 409。"""
+    from app.api import settings as settings_api
+
+    today = datetime.now(CN_TZ).date()
+    newest, shrunken_day, oldest = _recent_weekdays(today, 3)
+    _write_daily_rows(tmp_path, oldest, 5500)
+    _write_daily_rows(tmp_path, shrunken_day, 5150)
+    _write_daily_rows(tmp_path, newest, 5500)
+
+    issues = scan_recent_integrity(tmp_path, today=today)
+    assert [(i.day, i.kind) for i in issues] == [(shrunken_day, "shrunken")]
+    # daily_pipeline 自愈分支用 earliest_issue_day(issues, ("kline_daily",)) 取起点
+    assert earliest_issue_day(issues, ("kline_daily",)) == shrunken_day
+
+    launched = []
+    monkeypatch.setattr(
+        di, "launch_integrity_repair",
+        lambda *a, **k: (launched.append(a) or ("job-x", True)),
+    )
+    saved = {}
+    monkeypatch.setattr(
+        "app.services.preferences.save", lambda payload: saved.update(payload),
+    )
+    qs = _QuoteServiceStub()
+    request = _gate_state(tmp_path, qs, repo=None)
+    req = settings_api.RealtimeQuotesPrefs(realtime_quotes_enabled=True)
+
+    result = settings_api.update_realtime_quotes(req, request)
+    assert result["realtime_quotes_enabled"] is True
+    assert qs.enabled is True
+    assert saved == {"realtime_quotes_enabled": True}
+    assert launched == []
+
+
+# ── P2-4: 过半分区残缺时基准不得塌陷; P3-11: 元数据读取失败留 WARNING ──────
+
+
+def test_majority_shrunken_partitions_all_detected(tmp_path):
+    """P2-4: 10 个分区中 6 天残缺 (5,150) + 4 天正常 (5,500) → 6 个残缺日全部检出。"""
+    today = date(2026, 8, 21)
+    weekdays: list[date] = []
+    cursor = today
+    while len(weekdays) < 10:
+        cursor -= timedelta(days=1)
+        if cursor.weekday() < 5:
+            weekdays.append(cursor)
+    shrunken = weekdays[:6]
+    for day in shrunken:
+        _write_daily_rows(tmp_path, day, 5150)
+    for day in weekdays[6:]:
+        _write_daily_rows(tmp_path, day, 5500)
+
+    issues = scan_recent_integrity(tmp_path, today=today, lookback_days=15)
+
+    got = sorted(i.day for i in issues if i.kind == "shrunken")
+    assert got == sorted(shrunken)
+
+
+def test_partition_row_count_metadata_error_logs_warning(tmp_path, caplog):
+    """P3-11: parquet 元数据读取失败由静默返回升为 WARNING 日志。"""
+    part = tmp_path / "date=2026-08-20"
+    part.mkdir()
+    (part / "broken.parquet").write_bytes(b"not a parquet")
+
+    with caplog.at_level(logging.WARNING, logger="app.services.data_integrity"):
+        assert di._partition_row_count(part) is None
+
+    assert any("row count scan skipped" in rec.getMessage() for rec in caplog.records)

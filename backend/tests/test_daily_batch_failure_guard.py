@@ -141,6 +141,150 @@ def test_sync_daily_batch_timeout_is_not_retried(monkeypatch) -> None:
     assert failed_chunks == [1]
 
 
+def test_sync_daily_batch_retry_respects_rate_limit(monkeypatch) -> None:
+    """P2-5: 重试前同样经过 sleep_between_batches 限速 (以 >0 序号等待槽位)。"""
+    pacing: list[tuple[int, int | None]] = []
+    attempts: list[list[str]] = []
+    state = {"failed": False}
+
+    def fake_batch(symbols, **kwargs):
+        attempts.append(list(symbols))
+        if not state["failed"]:
+            state["failed"] = True
+            raise _HTTPStatusError(503, "503 Service Unavailable")
+        return _raw_klines(symbols, TODAY)
+
+    monkeypatch.setattr(kline_sync, "get_client", lambda: _fake_client(fake_batch))
+    monkeypatch.setattr(kline_sync, "_DAILY_CHUNK_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(
+        kline_sync, "sleep_between_batches",
+        lambda index, rpm, **kwargs: pacing.append((index, rpm)),
+    )
+
+    df = kline_sync.sync_daily_batch(
+        ["600000.SH"], batch_size=1, rpm=60,
+        start_time=datetime(2026, 12, 16),
+        end_time=datetime(2026, 12, 17, 23, 59, 59),
+    )
+
+    assert df.height == 1
+    assert len(attempts) == 2
+    assert len(pacing) == 2  # 初次调用 + 重试前各一次
+    assert [rpm for _index, rpm in pacing] == [60, 60]
+    assert pacing[0][0] == 0
+    assert pacing[1][0] > 0
+
+
+class _CancelHeartbeat(BaseException):
+    """模拟 JobCancelledError (BaseException, 不被分块异常隔离吞掉)。"""
+
+
+def test_sync_daily_batch_heartbeat_between_retries_honors_cancel(monkeypatch) -> None:
+    """P2-5: 重试间隙触发心跳/取消检查, 取消后不再发下一次请求。"""
+    attempts: list[list[str]] = []
+    heartbeats: list[tuple[int, int]] = []
+
+    def fake_batch(symbols, **kwargs):
+        attempts.append(list(symbols))
+        raise _HTTPStatusError(503, "503 Service Unavailable")
+
+    def on_done(cur: int, tot: int) -> None:
+        heartbeats.append((cur, tot))
+        raise _CancelHeartbeat()
+
+    monkeypatch.setattr(kline_sync, "get_client", lambda: _fake_client(fake_batch))
+    monkeypatch.setattr(kline_sync, "_DAILY_CHUNK_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(kline_sync, "sleep_between_batches", lambda *a, **k: None)
+
+    with pytest.raises(_CancelHeartbeat):
+        kline_sync.sync_daily_batch(
+            ["600000.SH"], batch_size=1, rpm=0,
+            start_time=datetime(2026, 12, 16),
+            end_time=datetime(2026, 12, 17, 23, 59, 59),
+            on_chunk_done=on_done,
+        )
+
+    assert len(attempts) == 1
+    assert heartbeats == [(0, 1)]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _HTTPStatusError(400, "400 Bad Request"),
+        _HTTPStatusError(403, "403 Forbidden"),
+        RuntimeError("HTTP 403 Forbidden"),
+        RuntimeError("400 Bad Request"),
+    ],
+)
+def test_is_retryable_daily_error_rejects_4xx(exc) -> None:
+    """P3-6: HTTP 4xx (非 408/429) 无论状态码在属性还是消息中都不重试。"""
+    assert kline_sync._is_retryable_daily_error(exc) is False
+
+
+def test_is_retryable_daily_error_accepts_network_error_without_status() -> None:
+    """P3-6: 未带 HTTP 状态码的网络类异常仍可重试。"""
+    assert kline_sync._is_retryable_daily_error(ConnectionError("connection reset")) is True
+
+
+def test_is_retryable_daily_error_reads_response_status_code() -> None:
+    class _ResponseError(Exception):
+        response = SimpleNamespace(status_code=403)
+
+    assert kline_sync._is_retryable_daily_error(_ResponseError("forbidden")) is False
+
+
+@pytest.mark.parametrize("message", ["HTTP 403 Forbidden", "400 Bad Request"])
+def test_sync_daily_batch_4xx_not_retried(monkeypatch, message) -> None:
+    """P3-6: 403/400 不重试 (仅 1 次请求即计入失败分块)。"""
+    attempts: list[list[str]] = []
+
+    def fake_batch(symbols, **kwargs):
+        attempts.append(list(symbols))
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(kline_sync, "get_client", lambda: _fake_client(fake_batch))
+    monkeypatch.setattr(kline_sync, "_DAILY_CHUNK_RETRY_BACKOFF_S", 0.0)
+    failed_chunks: list[int] = []
+
+    df = kline_sync.sync_daily_batch(
+        ["600000.SH"], batch_size=1, rpm=0,
+        start_time=datetime(2026, 12, 16),
+        end_time=datetime(2026, 12, 17, 23, 59, 59),
+        failed_chunks_out=failed_chunks,
+    )
+
+    assert df.is_empty()
+    assert len(attempts) == 1
+    assert failed_chunks == [1]
+
+
+def test_sync_daily_batch_retries_network_error_without_status(monkeypatch) -> None:
+    """P3-6: 无 status_code 的网络异常重试一次后成功。"""
+    attempts: list[list[str]] = []
+    state = {"failed": False}
+
+    def fake_batch(symbols, **kwargs):
+        attempts.append(list(symbols))
+        if not state["failed"]:
+            state["failed"] = True
+            raise ConnectionError("connection reset by peer")
+        return _raw_klines(symbols, TODAY)
+
+    monkeypatch.setattr(kline_sync, "get_client", lambda: _fake_client(fake_batch))
+    monkeypatch.setattr(kline_sync, "_DAILY_CHUNK_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(kline_sync, "sleep_between_batches", lambda *a, **k: None)
+
+    df = kline_sync.sync_daily_batch(
+        ["600000.SH"], batch_size=1, rpm=0,
+        start_time=datetime(2026, 12, 16),
+        end_time=datetime(2026, 12, 17, 23, 59, 59),
+    )
+
+    assert len(attempts) == 2
+    assert df.height == 1
+
+
 def test_sync_and_persist_reports_failed_chunk_separately_from_zero_rows(
     monkeypatch, tmp_path
 ) -> None:
@@ -192,6 +336,10 @@ def _run_pipeline(
         "daily_data_provider": "tickflow",
     })
     monkeypatch.setattr(daily_pipeline, "cn_today", lambda: TODAY)
+    monkeypatch.setattr(
+        daily_pipeline, "cn_now",
+        lambda: datetime(2026, 12, 17, 15, 35, tzinfo=CN_TZ),
+    )
     monkeypatch.setattr(daily_pipeline.instrument_sync, "sync_instruments", lambda *_a, **_k: 0)
     monkeypatch.setattr(daily_pipeline, "_resolve_universe", lambda *_a, **_k: list(universe))
     monkeypatch.setattr(data_integrity, "scan_recent_integrity", lambda *_a, **_k: [])
@@ -287,6 +435,55 @@ def test_pipeline_override_batch_failure_checked_even_if_pull_disabled(
         )
 
     assert "日K批量同步不完整" in "; ".join(exc_info.value.errors)
+
+
+# ── P2-1: 无交易日/未实际写入不得误报 PipelineStageError ──────────────────
+
+
+def test_health_error_zero_ratio_4_9_percent_allowed() -> None:
+    """P3-10 边界: 零行 49/1000 = 4.9% 未过 5% 门槛 → 不报。"""
+    assert daily_pipeline._daily_batch_health_error(
+        total=1000, zero_rows=49, failed_chunks=0, failed_symbols=0, written_daily=1000,
+    ) is None
+
+
+def test_health_error_zero_ratio_5_1_percent_flagged() -> None:
+    """P3-10 边界: 零行 51/1000 = 5.1% 且 ≥20 只 → 报异常。"""
+    err = daily_pipeline._daily_batch_health_error(
+        total=1000, zero_rows=51, failed_chunks=0, failed_symbols=0, written_daily=1000,
+    )
+    assert err is not None
+    assert "入库 0 行" in err
+
+
+def test_health_error_no_writes_and_no_failed_chunks_not_flagged() -> None:
+    """P2-1: 本轮未写入任何行 (节假日/窗口无交易日) 且无失败分块 → 不误报。"""
+    assert daily_pipeline._daily_batch_health_error(
+        total=5500, zero_rows=5500, failed_chunks=0, failed_symbols=0, written_daily=0,
+    ) is None
+
+
+def test_health_error_failed_chunk_still_flagged_even_without_writes() -> None:
+    """P2-1: 存在失败分块时仍直接报错 (written_daily 前置条件只约束零行门禁)。"""
+    err = daily_pipeline._daily_batch_health_error(
+        total=5500, zero_rows=5500, failed_chunks=1, failed_symbols=100, written_daily=0,
+    )
+    assert err is not None
+    assert "分块" in err
+
+
+def test_pipeline_holiday_zero_rows_no_writes_not_flagged(monkeypatch, tmp_path) -> None:
+    """P2-1: 节假日 override 全 0 行、未实际写入且无失败分块 → 不抛 PipelineStageError。"""
+    universe = [f"{600000 + i:06d}.SH" for i in range(400)]
+
+    def fake_batch(symbols, **kwargs):
+        return {}
+
+    result = _run_pipeline(
+        monkeypatch, tmp_path, universe=universe, batch_fn=fake_batch,
+        limit_batch=100, override_start_date=TODAY,
+    )
+    assert result["stage_errors"] == []
 
 
 # ── 指数/ETF 日K分块失败同样可见 ─────────────────────────────────────────

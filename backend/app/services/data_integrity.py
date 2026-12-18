@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import statistics
+import math
 import threading
 import time
 from collections.abc import Iterable
@@ -121,7 +121,7 @@ def _partition_row_count(part_dir: Path) -> int | None:
         try:
             total += int(pq.read_metadata(path).num_rows)
         except Exception as e:  # noqa: BLE001
-            logger.debug("row count scan skipped %s: %s", path, e)
+            logger.warning("row count scan skipped %s: %s", path, e)
             return None
     return total
 
@@ -137,20 +137,31 @@ def _recent_row_counts(base: Path, existing: set[date], today: date) -> dict[dat
     return counts
 
 
+def _shrunken_baseline(counts: dict[date, int], exclude: date) -> int | None:
+    """近期分区行数的抗污染基准: 其余分区的最近秩上四分位 (nearest-rank p75)。
+
+    P2-4: 中位数在「基准里过半分区本身残缺」时会塌到残缺值 (6/10 残缺 →
+    一个都不标记); p75 在 6–7 天残缺时仍以正常日立基准, 又不像 max 那样
+    容易被单日异常高值拉高。
+    """
+    baseline = sorted(n for d, n in counts.items() if d != exclude and n > 0)
+    if not baseline:
+        return None
+    rank = max(1, math.ceil(0.75 * len(baseline)))
+    return baseline[rank - 1]
+
+
 def _is_shrunken_row_count(day: date, counts: dict[date, int]) -> bool:
-    """该日总行数是否较近期基准中位数骤降 (单日成片缺股)。"""
+    """该日总行数是否较近期基准 (其余分区 p75) 骤降 (单日成片缺股)。"""
     count = counts.get(day)
     if count is None:
         return False
-    baseline = [n for d, n in counts.items() if d != day and n > 0]
-    if not baseline:
-        return False
-    median = statistics.median(baseline)
-    if median <= 0:
+    baseline = _shrunken_baseline(counts, day)
+    if baseline is None or baseline <= 0:
         return False
     return (
-        median - count >= SHRUNK_MIN_MISSING_ROWS
-        and count < median * (1 - SHRUNK_ROW_RATIO)
+        baseline - count >= SHRUNK_MIN_MISSING_ROWS
+        and count < baseline * (1 - SHRUNK_ROW_RATIO)
     )
 
 

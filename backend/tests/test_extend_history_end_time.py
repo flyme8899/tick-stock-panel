@@ -51,9 +51,13 @@ def test_extend_stock_daily_and_adj_end_cover_full_boundary_days(monkeypatch, tm
     daily_end = captured["daily"]["end_date"]
     assert daily_end.date() == EARLIEST
     assert daily_end >= datetime.combine(EARLIEST, time(15, 0))
+    assert daily_end == datetime(EARLIEST.year, EARLIEST.month, EARLIEST.day, 23, 59, 59)
+    assert daily_end.microsecond == 0
     adj_end = captured["adj"]["end_time"]
     assert adj_end.date() == TODAY
     assert adj_end >= datetime.combine(TODAY, time(15, 0))
+    assert adj_end == datetime(TODAY.year, TODAY.month, TODAY.day, 23, 59, 59)
+    assert adj_end.microsecond == 0
 
 
 @pytest.mark.parametrize("asset_type", ["etf", "index"])
@@ -82,5 +86,7 @@ def test_extend_index_etf_end_covers_full_earliest_day(monkeypatch, tmp_path, as
     end_dt = captured["kwargs"]["end_date"]
     assert end_dt.date() == EARLIEST
     assert end_dt >= datetime.combine(EARLIEST, time(15, 0))
+    assert end_dt == datetime(EARLIEST.year, EARLIEST.month, EARLIEST.day, 23, 59, 59)
+    assert end_dt.microsecond == 0
     start_dt = captured["kwargs"]["start_date"]
     assert start_dt == datetime.combine(EARLIEST - timedelta(days=30), time(0, 0))
