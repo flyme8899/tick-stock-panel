@@ -1053,14 +1053,18 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
                 issues = data_integrity.scan_recent_integrity(repo.store.data_dir)
             except Exception:  # noqa: BLE001
                 issues = []
-            earliest = data_integrity.earliest_issue_day(issues)
-            if issues and data_integrity.within_auto_repair_window(earliest):
+            # P2-3: shrunken(单日行数残缺)可能是永久性标的数变化(上游不再返回/
+            # 维表删项), 修复拉不回行会让开实时行情陷入循环 409。它只驱动管道
+            # 自愈(daily_pipeline 仍读全部 issues), 门禁只保留快照/缺日等硬阻塞。
+            gate_issues = [i for i in issues if i.kind != "shrunken"]
+            earliest = data_integrity.earliest_issue_day(gate_issues)
+            if gate_issues and data_integrity.within_auto_repair_window(earliest):
                 job_id, is_new = data_integrity.launch_integrity_repair(
                     request.app.state, earliest, "realtime_gate",
                 )
                 if job_id is not None:
                     detail = (
-                        f"检测到{data_integrity.describe_issues(issues)}，"
+                        f"检测到{data_integrity.describe_issues(gate_issues)}，"
                         + ("已自动创建修复任务，完成后即可开启实时行情"
                            if is_new else "修复任务正在进行中，请稍后再开启")
                         + f"（任务 {job_id}）"

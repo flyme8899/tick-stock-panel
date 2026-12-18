@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import shutil
 import threading
 import time
@@ -198,6 +199,49 @@ def _normalize_bare_symbols(
     return out, resolved, skipped
 
 
+# ── 日K分块级失败重试 ────────────────────────────────────────────────
+# TickFlow SDK 内部对 5xx/429/网络超时已重试 3 次(约 1+2+4s), 仍失败时向调用方
+# 抛异常。分块级再给有限次重试(覆盖上游短时 503 风暴), 耗尽必须计入失败并上报
+# (failed_out / failed_chunks_out), 让上层不再把"部分分块 0 行"当成功。
+_DAILY_CHUNK_MAX_RETRIES = 2
+_DAILY_CHUNK_RETRY_BACKOFF_S = 1.0
+
+# 异常消息里的 HTTP 状态码 (如 "HTTP 403 Forbidden" / "400 Bad Request" /
+# "Client error '403 Forbidden'"), 仅在带 HTTP/状态/错误上下文时识别,
+# 避免把 "timed out after 400 ms" 之类数字误判成 4xx。
+_HTTP_STATUS_IN_MSG_RE = re.compile(
+    r"(?:^|(?:\b(?:http|status|status_code|statuscode|client\s+error|server\s+error|code|error)\b[\s:=]*))"
+    r"['\"]?([1-5]\d\d)\b",
+    re.IGNORECASE,
+)
+
+
+def _http_status_from_error(exc: Exception) -> int | None:
+    """从异常属性 / response / 消息文本提取 HTTP 状态码; 无则 None。"""
+    for candidate in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ):
+        if isinstance(candidate, str) and candidate.isdigit():
+            candidate = int(candidate)
+        if isinstance(candidate, int):
+            return candidate
+    match = _HTTP_STATUS_IN_MSG_RE.search(str(exc))
+    return int(match.group(1)) if match else None
+
+
+def _is_retryable_daily_error(exc: Exception) -> bool:
+    """分块级重试判定: 5xx/408/429 或未带 HTTP 状态码的网络类异常 → 可重试。
+
+    P3-6: HTTP 4xx (非 408/429) 无论状态码来自异常属性、response 还是
+    消息文本都不重试 —— 权限/参数错误重试无益。
+    """
+    status = _http_status_from_error(exc)
+    if status is not None:
+        return status >= 500 or status in (408, 429)
+    return True
+
+
 def sync_daily_batch(symbols: list[str],
                      count: int | None = None,
                      batch_size: int | None = None,
@@ -205,7 +249,8 @@ def sync_daily_batch(symbols: list[str],
                      start_time: datetime | None = None,
                      end_time: datetime | None = None,
                      on_chunk_done: Callable[[int, int], None] | None = None,
-                     failed_out: list[str] | None = None) -> pl.DataFrame:
+                     failed_out: list[str] | None = None,
+                     failed_chunks_out: list[int] | None = None) -> pl.DataFrame:
     """批量拉取多股日 K。
 
     优先使用 start_time / end_time 区间 + count=10000,确保覆盖完整时间段。
@@ -213,40 +258,72 @@ def sync_daily_batch(symbols: list[str],
 
     failed_out: 可选出参。拉取失败的分块标的会追加进该 list, 供上层判定「部分失败」
                 而非静默当成功(某分块断网 → 这些标的本轮未更新, 保持旧数据)。
+    failed_chunks_out: 可选出参。重试耗尽仍失败的分块序号(1-based)追加进该 list,
+                供上层统计 chunk 级失败(与 0 行区分)。
     """
     tf = get_client()
     out: list[pl.DataFrame] = []
     chunks = chunked(symbols, batch_size)
     failed_syms: list[str] = []
+    failed_chunks: list[int] = []
 
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, rpm)
-        try:
-            if start_time and end_time:
-                raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
-                    chunk, period="1d", adjust="none",
-                    start_time=_datetime_to_ms(start_time),
-                    end_time=_datetime_to_ms(end_time),
-                    count=10000,
-                    as_dataframe=False, show_progress=False,
-                ))
-            else:
-                raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
-                    chunk, period="1d", count=count or 250, adjust="none",
-                    as_dataframe=False, show_progress=False))
-        except SDKCallTimeoutError as e:
-            logger.warning("batch fetch timed out for %d symbols (chunk %d/%d): %s",
-                           len(chunk), i + 1, len(chunks), e)
+        raw = None
+        chunk_failed = False
+        attempt = 0
+        while True:
+            try:
+                if start_time and end_time:
+                    raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
+                        chunk, period="1d", adjust="none",
+                        start_time=_datetime_to_ms(start_time),
+                        end_time=_datetime_to_ms(end_time),
+                        count=10000,
+                        as_dataframe=False, show_progress=False,
+                    ))
+                else:
+                    raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
+                        chunk, period="1d", count=count or 250, adjust="none",
+                        as_dataframe=False, show_progress=False))
+                break
+            except SDKCallTimeoutError as e:
+                # 挂死已耗守护 deadline, 不再叠加分块重试
+                logger.warning("batch fetch timed out for %d symbols (chunk %d/%d): %s",
+                               len(chunk), i + 1, len(chunks), e)
+                chunk_failed = True
+                break
+            except Exception as e:  # noqa: BLE001
+                if attempt < _DAILY_CHUNK_MAX_RETRIES and _is_retryable_daily_error(e):
+                    delay = _DAILY_CHUNK_RETRY_BACKOFF_S * (attempt + 1)
+                    logger.warning(
+                        "batch fetch failed for %d symbols (chunk %d/%d), retry %d/%d in %.1fs: %s",
+                        len(chunk), i + 1, len(chunks), attempt + 1,
+                        _DAILY_CHUNK_MAX_RETRIES, delay, e,
+                    )
+                    attempt += 1
+                    if on_chunk_done:
+                        # 心跳/协作取消检查点: 重试间隙不推进完成计数, 只为刷新
+                        # reap 活跃时间并让 JobCancelledError(BaseException) 立即退出。
+                        on_chunk_done(i, len(chunks))
+                    # 重试同样占用限速槽位; attempt>=1 → index>0 走实际等待
+                    # (首块 index=0 只登记不 sleep 的例外不适用于重试)。
+                    sleep_between_batches(attempt, rpm)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
+                               len(chunk), i + 1, len(chunks), e)
+                chunk_failed = True
+                break
+
+        if chunk_failed:
             failed_syms.extend(chunk)
+            failed_chunks.append(i + 1)
             if on_chunk_done:
                 # 心跳: 分块失败也推进进度/取消检查点, 防持续超时的同步
                 # 长时间无上报(reap 误判)且协作取消无边界可退出。
                 on_chunk_done(i + 1, len(chunks))
-            continue
-        except Exception as e:  # noqa: BLE001
-            logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
-                           len(chunk), i + 1, len(chunks), e)
-            failed_syms.extend(chunk)
             continue
 
         # False 直转: timestamp(UTC 毫秒) → 北京墙钟 datetime 列,
@@ -262,10 +339,13 @@ def sync_daily_batch(symbols: list[str],
 
     # 部分失败可见化: 聚合一条 WARNING(而非只有逐块 debug/warning), 并回传出参。
     if failed_syms:
-        logger.warning("日K批量同步部分失败: %d/%d 标的未获取, 本轮保持旧数据 (样例: %s)",
-                       len(failed_syms), len(symbols), failed_syms[:10])
+        logger.warning(
+            "日K批量同步部分失败: %d/%d 标的未获取 (%d 个分块重试耗尽), 本轮保持旧数据 (样例: %s)",
+            len(failed_syms), len(symbols), len(failed_chunks), failed_syms[:10])
         if failed_out is not None:
             failed_out.extend(failed_syms)
+        if failed_chunks_out is not None:
+            failed_chunks_out.extend(failed_chunks)
 
     if not out:
         return pl.DataFrame()
@@ -281,6 +361,8 @@ def sync_and_persist_daily_batch(
     end_date: datetime | None = None,
     on_chunk_done: Callable[[int, int], None] | None = None,
     zero_row_out: list[str] | None = None,
+    failed_out: list[str] | None = None,
+    failed_chunks_out: list[int] | None = None,
 ) -> int:
     """批量同步日 K 并落到 Parquet。返回写入的行数。
 
@@ -289,9 +371,12 @@ def sync_and_persist_daily_batch(
     zero_row_out: 可选出参。本轮实际入库 0 行的标的(含无法识别被跳过的裸符号、
                   上游 200 空 payload 的静默 0 行)按调用方原始写法追加进该 list,
                   供上层 fail-loud 展示, 不再"显示成功实则全空" (#302)。
+    failed_out: 可选出参。分块请求重试耗尽而失败的标的(与本轮 0 行区分)追加进该 list。
+    failed_chunks_out: 可选出参。重试耗尽仍失败的分块序号(1-based)追加进该 list。
     """
     seen: set[str] = set()
     failed_syms: list[str] = []
+    failed_chunks: list[int] = []
     skipped_bare: list[str] = []
 
     def _finalize(written: int) -> int:
@@ -304,6 +389,12 @@ def sync_and_persist_daily_batch(
             if zero_row_out is not None:
                 zero_row_out.extend(zero)
         return written
+
+    def _report_failures() -> None:
+        if failed_syms and failed_out is not None:
+            failed_out.extend(failed_syms)
+        if failed_chunks and failed_chunks_out is not None:
+            failed_chunks_out.extend(failed_chunks)
 
     original = list(symbols)
     symbols, resolved, skipped_bare = _normalize_bare_symbols(symbols, repo.store.data_dir)
@@ -377,12 +468,14 @@ def sync_and_persist_daily_batch(
         start_time=start_time, end_time=end_time,
         on_chunk_done=on_chunk_done,
         failed_out=failed_syms,
+        failed_chunks_out=failed_chunks,
     )
 
     if not df.is_empty() and "symbol" in df.columns:
         seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
 
     if df.is_empty():
+        _report_failures()
         return _finalize(0)
 
     repo.append_daily(df)
@@ -396,6 +489,7 @@ def sync_and_persist_daily_batch(
     except Exception as e:  # noqa: BLE001
         logger.warning("refresh view failed: %s", e)
 
+    _report_failures()
     return _finalize(df.height)
 
 

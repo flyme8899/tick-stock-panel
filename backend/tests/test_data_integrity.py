@@ -5,6 +5,7 @@ null); 历史交易日的 quote_ts 时刻 < 15:00 即盘中快照 → 坏。
 """
 from __future__ import annotations
 
+import logging
 import time
 from datetime import date, datetime, time, timedelta, timezone
 from types import SimpleNamespace
@@ -595,7 +596,9 @@ def test_pipeline_self_heals_snapshot_day(tmp_path, monkeypatch):
     monkeypatch.setattr(instrument_sync, "sync_instruments", lambda data_dir: 0)
     batch_calls: list[dict] = []
 
-    def _fake_batch(universe, repo, capset, start_date=None, end_date=None, on_chunk_done=None):
+    def _fake_batch(
+        universe, repo, capset, start_date=None, end_date=None, on_chunk_done=None, **kwargs
+    ):
         batch_calls.append({
             "start": start_date.date() if hasattr(start_date, "date") else start_date,
             "end": end_date.date() if hasattr(end_date, "date") else end_date,
@@ -752,3 +755,130 @@ def test_scan_no_false_missing_when_etf_lags_over_holiday(tmp_path, monkeypatch)
     for day in (date(2026, 9, 22), date(2026, 9, 23), date(2026, 9, 24)):
         _write_daily_partition(tmp_path, "kline_etf_daily", day, None)
     assert scan_recent_integrity(tmp_path, today=date(2026, 9, 28)) == []
+
+
+# ── 单日行数骤降 (P1-2: 批量 503 静默缺股) ──────────────────────────────
+
+# 2026-08-21(周五) 扫描日: 候选日=08-20/19/18/17/14, 无"晚于最新分区"的尾部缺失
+_DROP_TODAY = date(2026, 8, 21)
+_DROP_D1, _DROP_D2, _DROP_D3 = date(2026, 8, 18), date(2026, 8, 19), date(2026, 8, 20)
+
+
+def _write_daily_rows(root, day: date, n: int, table: str = "kline_daily") -> None:
+    part = root / table / f"date={day.isoformat()}"
+    part.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": [f"{600000 + i:06d}.SH" for i in range(n)],
+        "date": [day] * n,
+        "open": [10.0] * n, "high": [10.1] * n, "low": [9.9] * n,
+        "close": [10.0] * n, "volume": [100.0] * n, "amount": [1000.0] * n,
+        "quote_ts": [None] * n,
+    }).write_parquet(part / "part.parquet")
+
+
+def test_single_day_row_drop_flagged_as_incomplete(tmp_path):
+    """某日仅 5,150 行而相邻日 5,500 行 (12-16 实测 5,159 vs 5,501) → 检出残缺分区。"""
+    _write_daily_rows(tmp_path, _DROP_D1, 5500)
+    _write_daily_rows(tmp_path, _DROP_D2, 5150)
+    _write_daily_rows(tmp_path, _DROP_D3, 5500)
+
+    issues = scan_recent_integrity(tmp_path, today=_DROP_TODAY)
+
+    assert [(i.day, i.table, i.kind) for i in issues] == [
+        (_DROP_D2, "kline_daily", "shrunken"),
+    ]
+    assert earliest_issue_day(issues, ("kline_daily",)) == _DROP_D2
+    assert "残缺" in di.describe_issues(issues)
+
+
+def test_small_normal_row_dip_not_flagged(tmp_path):
+    """正常交易日波动 (5,500→5,480, 少 20 只停牌) 不得误报残缺。"""
+    _write_daily_rows(tmp_path, _DROP_D1, 5500)
+    _write_daily_rows(tmp_path, _DROP_D2, 5480)
+    _write_daily_rows(tmp_path, _DROP_D3, 5500)
+
+    assert scan_recent_integrity(tmp_path, today=_DROP_TODAY) == []
+
+
+# ── P2-3: shrunken 只驱动管道自愈, 不阻塞实时行情门禁 409 ────────────────
+
+
+def _recent_weekdays(day: date, n: int) -> list[date]:
+    out: list[date] = []
+    cursor = day
+    while len(out) < n:
+        cursor -= timedelta(days=1)
+        if cursor.weekday() < 5:
+            out.append(cursor)
+    return out  # 由近到远
+
+
+def test_shrunken_drives_pipeline_repair_but_not_realtime_gate(tmp_path, monkeypatch):
+    """P2-3: shrunken 问题仍被管道识别为需补拉, 但实时行情门禁不被它阻塞 409。"""
+    from app.api import settings as settings_api
+
+    today = datetime.now(CN_TZ).date()
+    newest, shrunken_day, oldest = _recent_weekdays(today, 3)
+    _write_daily_rows(tmp_path, oldest, 5500)
+    _write_daily_rows(tmp_path, shrunken_day, 5150)
+    _write_daily_rows(tmp_path, newest, 5500)
+
+    issues = scan_recent_integrity(tmp_path, today=today)
+    assert [(i.day, i.kind) for i in issues] == [(shrunken_day, "shrunken")]
+    # daily_pipeline 自愈分支用 earliest_issue_day(issues, ("kline_daily",)) 取起点
+    assert earliest_issue_day(issues, ("kline_daily",)) == shrunken_day
+
+    launched = []
+    monkeypatch.setattr(
+        di, "launch_integrity_repair",
+        lambda *a, **k: (launched.append(a) or ("job-x", True)),
+    )
+    saved = {}
+    monkeypatch.setattr(
+        "app.services.preferences.save", lambda payload: saved.update(payload),
+    )
+    qs = _QuoteServiceStub()
+    request = _gate_state(tmp_path, qs, repo=None)
+    req = settings_api.RealtimeQuotesPrefs(realtime_quotes_enabled=True)
+
+    result = settings_api.update_realtime_quotes(req, request)
+    assert result["realtime_quotes_enabled"] is True
+    assert qs.enabled is True
+    assert saved == {"realtime_quotes_enabled": True}
+    assert launched == []
+
+
+# ── P2-4: 过半分区残缺时基准不得塌陷; P3-11: 元数据读取失败留 WARNING ──────
+
+
+def test_majority_shrunken_partitions_all_detected(tmp_path):
+    """P2-4: 10 个分区中 6 天残缺 (5,150) + 4 天正常 (5,500) → 6 个残缺日全部检出。"""
+    today = date(2026, 8, 21)
+    weekdays: list[date] = []
+    cursor = today
+    while len(weekdays) < 10:
+        cursor -= timedelta(days=1)
+        if cursor.weekday() < 5:
+            weekdays.append(cursor)
+    shrunken = weekdays[:6]
+    for day in shrunken:
+        _write_daily_rows(tmp_path, day, 5150)
+    for day in weekdays[6:]:
+        _write_daily_rows(tmp_path, day, 5500)
+
+    issues = scan_recent_integrity(tmp_path, today=today, lookback_days=15)
+
+    got = sorted(i.day for i in issues if i.kind == "shrunken")
+    assert got == sorted(shrunken)
+
+
+def test_partition_row_count_metadata_error_logs_warning(tmp_path, caplog):
+    """P3-11: parquet 元数据读取失败由静默返回升为 WARNING 日志。"""
+    part = tmp_path / "date=2026-08-20"
+    part.mkdir()
+    (part / "broken.parquet").write_bytes(b"not a parquet")
+
+    with caplog.at_level(logging.WARNING, logger="app.services.data_integrity"):
+        assert di._partition_row_count(part) is None
+
+    assert any("row count scan skipped" in rec.getMessage() for rec in caplog.records)
