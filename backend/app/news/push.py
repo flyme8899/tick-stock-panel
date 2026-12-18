@@ -1726,11 +1726,11 @@ def _bars_of(frame) -> list[dict]:
         return []
 
 
-def _minute_reads_adjusted(repo) -> bool:
+def _minute_reads_adjusted(repo, trade_date=None) -> bool:
     from app.services.price_basis import minute_reads_are_adjusted, repo_data_dir
 
     try:
-        return bool(minute_reads_are_adjusted(repo_data_dir(repo)))
+        return bool(minute_reads_are_adjusted(repo_data_dir(repo), trade_date))
     except Exception:  # noqa: BLE001
         return False
 
@@ -2013,4 +2013,3 @@ def _is_trading(now: datetime) -> bool:
 def _now() -> datetime:
     from app.market_time import cn_now
     return cn_now()
-

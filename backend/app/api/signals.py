@@ -291,7 +291,7 @@ def intraday_replay(req: IntradayReplayRequest, request: Request):
     from app.services.price_basis import minute_prev_close, minute_reads_are_adjusted, repo_data_dir
 
     repo = request.app.state.repo
-    reads_adjusted = minute_reads_are_adjusted(repo_data_dir(repo))
+    data_dir = repo_data_dir(repo)
     # 昨收映射: 一次性取区间(含前置 15 天)日K。分钟未投影时按当日因子折回原始尺度。
     daily = repo.get_daily_batch(
         symbols, start - timedelta(days=15), end,
@@ -313,6 +313,7 @@ def intraday_replay(req: IntradayReplayRequest, request: Request):
         if minute_df is not None and not minute_df.is_empty():
             days_scanned += 1
             bars_scanned += minute_df.height
+            reads_adjusted = minute_reads_are_adjusted(data_dir, day)
             prev_close = {}
             for sym, rows in history.items():
                 previous = next((item for item in reversed(rows) if item[0] < day), None)

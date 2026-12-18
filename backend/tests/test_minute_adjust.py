@@ -50,14 +50,31 @@ def _write_minute_partition(data_dir: Path, day: date, df: pl.DataFrame, etf: bo
     df.write_parquet(part / "part.parquet")
 
 
-def _write_daily_partition(data_dir: Path, day: date, closes: dict[str, float], etf: bool = False) -> None:
+def _write_daily_partition(
+    data_dir: Path, day: date, source: dict[str, float] | pl.DataFrame, etf: bool = False,
+) -> None:
+    """写日K原始分区: source 为 {symbol: raw_close} 时按分钟样本聚合出可匹配的 OHLC/amount。"""
     root = data_dir / ("kline_etf_daily" if etf else "kline_daily")
     part = root / f"date={day.isoformat()}"
     part.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame({
-        "symbol": list(closes.keys()),
-        "close": list(closes.values()),
-    }).write_parquet(part / "part.parquet")
+    if isinstance(source, pl.DataFrame):
+        frame = source
+    else:
+        frame = pl.concat([_minute_frame(sym, day, price) for sym, price in source.items()])
+    agg = (
+        frame.group_by("symbol", maintain_order=True)
+        .agg(
+            pl.col("open").first().alias("open"),
+            pl.col("high").max().alias("high"),
+            pl.col("low").min().alias("low"),
+            pl.col("close").last().alias("close"),
+            pl.col("volume").sum().alias("volume"),
+            pl.col("amount").sum().alias("amount"),
+        )
+        .sort("symbol")
+        .with_columns(pl.lit(day).cast(pl.Date).alias("date"))
+    )
+    agg.write_parquet(part / "part.parquet")
 
 
 # ================================================================
@@ -157,28 +174,33 @@ def test_repository_marker_gate(tmp_path):
 def test_migration_mixed_basis_partitions(tmp_path):
     """前复权存量 → 原始; 原始存量 no-op; 全部成功建标记; 幂等。"""
     _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
-    day = date(2026, 6, 30)
+    day_qfq = date(2026, 6, 30)
+    day_raw = date(2026, 6, 29)
     raw_price = 10.0
     # AA: 旧架构落盘形态 — 价格为"拉取时前复权"(*1/1.25), amount 保持原始 (复权只动价格)
-    adjusted_stored = _minute_frame(AA, day, raw_price).with_columns(
+    adjusted_stored = _minute_frame(AA, day_qfq, raw_price).with_columns(
         [pl.col(c) * RATIO_BEFORE for c in ("open", "high", "low", "close")]
     )
-    raw_stored = _minute_frame(BB, day, raw_price)
-    _write_minute_partition(tmp_path, day, pl.concat([adjusted_stored, raw_stored]))
-    _write_daily_partition(tmp_path, day, {AA: raw_price, BB: raw_price})
+    raw_stored = _minute_frame(BB, day_raw, raw_price)
+    _write_minute_partition(tmp_path, day_qfq, adjusted_stored)
+    _write_minute_partition(tmp_path, day_raw, raw_stored)
+    _write_daily_partition(tmp_path, day_qfq, _minute_frame(AA, day_qfq, raw_price))
+    _write_daily_partition(tmp_path, day_raw, _minute_frame(BB, day_raw, raw_price))
 
     stats = minute_adjust.migrate_minute_to_raw(tmp_path)
     assert stats["failed"] == 0
     assert stats["marked"] is True
     assert stats["converted_symbols"] == 1  # 仅 AA
+    assert stats["skipped_already_raw"] == 1  # BB 已属 raw 跳过
     assert minute_adjust.minute_basis_is_raw(tmp_path) is True
 
-    stored = pl.read_parquet(tmp_path / "kline_minute" / f"date={day.isoformat()}" / "part.parquet")
-    aa = stored.filter(pl.col("symbol") == AA)
-    bb = stored.filter(pl.col("symbol") == BB)
-    assert abs(aa["close"][0] - raw_price) < 1e-9          # 前复权被还原为原始
-    assert abs(bb["close"][0] - raw_price) < 1e-12         # 原始 no-op
-    assert abs(aa["amount"][0] - raw_price * 100 * 100) < 1e-6  # amount 本就原始, 不动
+    stored_aa = pl.read_parquet(tmp_path / "kline_minute" / f"date={day_qfq.isoformat()}" / "part.parquet")
+    stored_bb = pl.read_parquet(tmp_path / "kline_minute" / f"date={day_raw.isoformat()}" / "part.parquet")
+    assert abs(stored_aa["close"][0] - raw_price) < 1e-9          # 前复权被还原为原始
+    assert abs(stored_bb["close"][0] - raw_price) < 1e-12         # 原始 no-op
+    assert abs(stored_aa["amount"][0] - raw_price * 100 * 100) < 1e-6  # amount 本就原始, 不动
+    assert minute_adjust.read_day_basis(tmp_path, day_qfq)["basis"] == "raw"
+    assert minute_adjust.read_day_basis(tmp_path, day_raw)["basis"] == "raw"
 
     # 幂等: 二次运行为 no-op
     stats2 = minute_adjust.migrate_minute_to_raw(tmp_path)
@@ -198,9 +220,10 @@ def test_migration_missing_daily_anchor_skipped(tmp_path):
     assert minute_adjust.minute_basis_is_raw(tmp_path) is False
 
     # 补齐日K锚点后续跑 → 收敛并标记
-    _write_daily_partition(tmp_path, day, {AA: 10.0})
+    _write_daily_partition(tmp_path, day, _minute_frame(AA, day, 10.0))
     stats2 = minute_adjust.migrate_minute_to_raw(tmp_path)
     assert stats2["marked"] is True
+    assert stats2["skipped_already_raw"] == 1
 
 
 def test_migration_partial_missing_anchor_not_marked(tmp_path):
@@ -216,7 +239,7 @@ def test_migration_partial_missing_anchor_not_marked(tmp_path):
                 [pl.col(c) * RATIO_BEFORE for c in ("open", "high", "low", "close")]
             ),
         )
-    _write_daily_partition(tmp_path, day1, {AA: raw_price})
+    _write_daily_partition(tmp_path, day1, _minute_frame(AA, day1, raw_price))
 
     stats = minute_adjust.migrate_minute_to_raw(tmp_path)
     assert stats["skipped_no_daily"] == 1
@@ -225,7 +248,7 @@ def test_migration_partial_missing_anchor_not_marked(tmp_path):
     assert minute_adjust.minute_basis_is_raw(tmp_path) is False
 
     # 补齐 day2 日K锚点后续跑 → day2 换算为原始价并建标记
-    _write_daily_partition(tmp_path, day2, {AA: raw_price})
+    _write_daily_partition(tmp_path, day2, _minute_frame(AA, day2, raw_price))
     stats2 = minute_adjust.migrate_minute_to_raw(tmp_path)
     assert stats2["marked"] is True
     assert stats2["converted_symbols"] == 1
@@ -236,15 +259,17 @@ def test_migration_partial_missing_anchor_not_marked(tmp_path):
     assert abs(shown["close"][0] - raw_price * RATIO_BEFORE) < 1e-9
 
 
-def test_migration_anchor_out_of_sane_range_rejected(tmp_path):
-    """锚点偏离合理界 (数据异常) 不换算, 不产生破坏性写入。"""
+def test_migration_unknown_caliber_fails_closed(tmp_path):
+    """无法归类的分区 (数据异常) 严格 fail-closed: 不改写、不建标记。"""
     _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
     day = date(2026, 6, 30)
-    # 日K锚点 0.001 vs 分钟 10 → k=10000 超界: 视为异常, 原样保留
+    # 日K锚点 0.001 vs 分钟 10 → OHL/amount 全不匹配 → mixed_or_unknown
     _write_minute_partition(tmp_path, day, _minute_frame(AA, day, 10.0))
     _write_daily_partition(tmp_path, day, {AA: 0.001})
 
     stats = minute_adjust.migrate_minute_to_raw(tmp_path)
-    assert stats["marked"] is True  # 分区处理完成 (仅未换算), 仍可收敛
+    assert stats["mixed_or_unknown"] == 1
+    assert stats["marked"] is False
+    assert minute_adjust.minute_basis_is_raw(tmp_path) is False
     stored = pl.read_parquet(tmp_path / "kline_minute" / f"date={day.isoformat()}" / "part.parquet")
     assert abs(stored["close"][0] - 10.0) < 1e-12

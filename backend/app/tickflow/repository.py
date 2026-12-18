@@ -35,7 +35,12 @@ from app.enriched_generation import (
 from app.market_time import cn_today
 from app.parquet import scan_enriched_parquet
 from app.polars_guard import guarded_collect
-from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
+from app.services.minute_adjust import (
+    apply_minute_adjustment,
+    has_any_day_basis,
+    minute_basis_is_raw,
+    resolve_day_basis,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1873,11 +1878,53 @@ class KlineRepository:
 
         标记未开启 (存量未迁移) 原样返回, 行为与旧版逐字节一致; 投影异常也按原样
         返回 (fail-open, 与日K缺因子语义一致), 不让复权层破坏数据可用性。
+
+        按日 sidecar O(1) 守卫: 全局 .raw_basis 存在但当日 sidecar 明确非 raw
+        或 caliber_ok=False 时, 该日拒绝复权投影 (fail-safe 原样返回, 防二次缩放)。
         """
-        if df.is_empty() or not minute_basis_is_raw(self.store.data_dir):
+        if df.is_empty():
+            return df
+        data_dir = self.store.data_dir
+        try:
+            if not minute_basis_is_raw(data_dir):
+                return df
+        except (OSError, TypeError, ValueError):
             return df
         try:
-            return apply_minute_adjustment(df, self.store.data_dir, asset_type)
+            conflict_days: list[date] = []
+            if (
+                has_any_day_basis(data_dir)
+                and "datetime" in df.columns
+                and df.height > 0
+            ):
+                try:
+                    days = df.select(pl.col("datetime").dt.date().unique()).to_series().to_list()
+                except Exception:  # noqa: BLE001 — 非日期列时按全局标记处理
+                    days = []
+                for day in days:
+                    if day is None:
+                        continue
+                    info = resolve_day_basis(data_dir, day)
+                    if info.get("conflict"):
+                        conflict_days.append(day)
+                        logger.error(
+                            "分钟K基准冲突: 全局 .raw_basis 存在但 %s sidecar basis=%s "
+                            "caliber_ok=%s → 该日拒绝复权投影(原样返回)",
+                            day, (info.get("sidecar") or {}).get("basis"),
+                            (info.get("sidecar") or {}).get("caliber_ok"),
+                        )
+            if conflict_days:
+                mask = pl.col("datetime").dt.date().is_in(conflict_days)
+                safe = df.filter(~mask)
+                refused = df.filter(mask)
+                adjusted = (
+                    apply_minute_adjustment(safe, data_dir, asset_type)
+                    if not safe.is_empty() else safe
+                )
+                out = pl.concat([adjusted, refused], how="diagonal_relaxed")
+                sort_cols = [c for c in ("symbol", "datetime") if c in out.columns]
+                return out.sort(sort_cols) if sort_cols else out
+            return apply_minute_adjustment(df, data_dir, asset_type)
         except Exception as e:
             logger.warning("分钟复权投影失败, 按原始数据返回: %s", e)
             return df

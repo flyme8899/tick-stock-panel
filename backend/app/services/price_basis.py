@@ -98,15 +98,23 @@ def minute_prev_close(
     return session_prev_on_raw_scale(prev_adjusted, prev_raw, day_close, day_raw)
 
 
-def minute_reads_are_adjusted(data_dir) -> bool:
-    """仓库 get_minute* 是否已经投影到前复权。无数据目录视为未投影。"""
+def minute_reads_are_adjusted(data_dir, trade_date=None) -> bool:
+    """仓库 get_minute* 是否已经投影到前复权。无数据目录视为未投影。
+
+    trade_date 给定时按当日 sidecar O(1) 判定: 全局 .raw_basis 存在但该日
+    sidecar 明确非 raw / caliber_ok=False 冲突时, 读取侧拒绝投影 (返回 False)。
+    """
     if data_dir is None:
         return False
-    from app.services.minute_adjust import minute_basis_is_raw
+    from app.services.minute_adjust import minute_basis_is_raw, resolve_day_basis
 
     try:
-        return bool(minute_basis_is_raw(data_dir))
-    except OSError:
+        if not minute_basis_is_raw(data_dir):
+            return False
+        if trade_date is None:
+            return True
+        return not bool(resolve_day_basis(data_dir, trade_date).get("conflict"))
+    except (OSError, TypeError, ValueError):
         return False
 
 
@@ -183,19 +191,42 @@ def _load_daily_factor_frame(repo, symbols: list[str], start: date, end: date, a
 
 def lookup_minute_price_factors(repo, symbols, dates, asset_type: str = "stock") -> dict[tuple[str, str], float]:
     """未投影分钟读取要乘上的 close/raw_close。已投影或拿不到原始收盘时为空。"""
-    if minute_reads_are_adjusted(repo_data_dir(repo)):
-        return {}
+    data_dir = repo_data_dir(repo)
     parsed = _parse_dates(dates)
     symbol_list = [str(symbol) for symbol in symbols if symbol]
     if not symbol_list or not parsed:
         return {}
-    frame = _load_daily_factor_frame(repo, symbol_list, min(parsed), max(parsed), asset_type)
+    target_dates = parsed
+    if data_dir is not None:
+        if minute_reads_are_adjusted(data_dir):
+            return {}
+        from app.services.minute_adjust import has_any_day_basis, resolve_day_basis
+
+        if has_any_day_basis(data_dir):
+            # 混合目录 (无全局 .raw_basis 但有按日 sidecar): 仅明确 raw 的日期是
+            # 未投影的原始价, 需乘因子; 旧日无 sidecar / qfq 已在前复权尺度, 保持原样。
+            target_dates = []
+            for day in parsed:
+                info = resolve_day_basis(data_dir, day)
+                if (
+                    info.get("basis") == "raw"
+                    and not info.get("conflict")
+                    and info.get("caliber_ok") is not False
+                ):
+                    target_dates.append(day)
+            if not target_dates:
+                return {}
+    target_keys = {day.isoformat() for day in target_dates}
+    frame = _load_daily_factor_frame(repo, symbol_list, min(target_dates), max(target_dates), asset_type)
     if frame is None or frame.is_empty() or "close" not in frame.columns or "raw_close" not in frame.columns:
         return {}
     rows = []
     for row in frame.iter_rows(named=True):
         symbol = row.get("symbol")
         if symbol is None:
+            continue
+        day_text = str(row.get("date"))[:10]
+        if day_text not in target_keys:
             continue
         rows.append((symbol, row.get("date"), row.get("close"), row.get("raw_close")))
     return factors_from_rows(rows)

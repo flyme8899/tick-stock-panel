@@ -1,0 +1,349 @@
+"""离线幂等历史分钟口径修复 CLI (scripts/repair_minute_caliber.py) 闭环测试。
+
+覆盖:
+- 默认 --dry-run 零写盘, 仅输出逐日分类与异常 JSON 报告;
+- --backup-dir 位于 --minute-dir 内或相同 → 拒绝执行;
+- --apply 还原 qfq 分区 / 跳过 raw 与 raw_missing_close_auction 分区 /
+  拒写 mixed_or_unknown 分区且不建 .raw_basis;
+- 全部通过时创建 .raw_basis 并记录 created_raw_basis;
+- --verify-only 复核;
+- --rollback 逐字节 SHA-256 还原并移除本次创建的 .raw_basis/还原 sidecar;
+- 688498 缺 15:00 收盘竞价形态不缩放 (回滚后逐字节一致)。
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from app.services import minute_adjust
+
+_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "repair_minute_caliber.py"
+_SPEC = importlib.util.spec_from_file_location("repair_minute_caliber", _SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+repair_cli = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = repair_cli
+_SPEC.loader.exec_module(repair_cli)
+
+AA = "600001.SH"
+STAR = "688498.SH"
+QFQ_DAY = date(2026, 8, 20)
+RAW_DAY = date(2026, 10, 9)
+AUCTION_DAY = date(2026, 10, 12)
+UNKNOWN_DAY = date(2026, 10, 13)
+EX_DATE = date(2026, 9, 15)
+EX_FACTOR = 1.25
+CUTOFF = "2026-10-09"
+
+
+def _minute_entries(entries: list[dict]) -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": [e["symbol"] for e in entries],
+        "datetime": [e["datetime"] for e in entries],
+        "open": [e["open"] for e in entries],
+        "high": [e["high"] for e in entries],
+        "low": [e["low"] for e in entries],
+        "close": [e["close"] for e in entries],
+        "volume": [e["volume"] for e in entries],
+        "amount": [e["amount"] for e in entries],
+    })
+
+
+def _raw_bars(day: date, close: float = 10.0, amount: float = 1_000_000.0, symbol: str = AA) -> pl.DataFrame:
+    return _minute_entries([
+        {
+            "symbol": symbol, "datetime": datetime(day.year, day.month, day.day, 9, 31),
+            "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.0,
+            "volume": 100.0, "amount": amount * 0.4,
+        },
+        {
+            "symbol": symbol, "datetime": datetime(day.year, day.month, day.day, 14, 57),
+            "open": 10.0, "high": 10.5, "low": 9.8, "close": close,
+            "volume": 100.0, "amount": amount * 0.6,
+        },
+    ])
+
+
+def _qfq_bars(day: date, symbol: str = AA, scale: float = EX_FACTOR) -> pl.DataFrame:
+    k = 1.0 / scale
+    return _minute_entries([
+        {
+            "symbol": symbol, "datetime": datetime(day.year, day.month, day.day, 9, 31),
+            "open": 10.0 * k, "high": 10.5 * k, "low": 9.8 * k, "close": 10.0 * k,
+            "volume": 100.0, "amount": 400_000.0,
+        },
+        {
+            "symbol": symbol, "datetime": datetime(day.year, day.month, day.day, 14, 57),
+            "open": 10.0 * k, "high": 10.5 * k, "low": 9.8 * k, "close": 10.0 * k,
+            "volume": 100.0, "amount": 600_000.0,
+        },
+    ])
+
+
+def _daily(day: date, rows: list[dict]) -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": [r["symbol"] for r in rows],
+        "date": [day] * len(rows),
+        "open": [r.get("open", 10.0) for r in rows],
+        "high": [r.get("high", 10.5) for r in rows],
+        "low": [r.get("low", 9.8) for r in rows],
+        "close": [r.get("close", 10.0) for r in rows],
+        "volume": [200.0 for _ in rows],
+        "amount": [r.get("amount", 1_000_000.0) for r in rows],
+    })
+
+
+def _write_part(root: Path, day: date, df: pl.DataFrame) -> Path:
+    part = root / f"date={day.isoformat()}" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    df.write_parquet(part)
+    return part
+
+
+def _snapshot(root: Path) -> dict[str, tuple[int, str]]:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            data = p.read_bytes()
+            out[str(p.relative_to(root))] = (p.stat().st_mtime_ns, hashlib.sha256(data).hexdigest())
+    return out
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _setup_dataset(tmp_path: Path, *, with_unknown: bool = True) -> dict:
+    minute_dir = tmp_path / "kline_minute"
+    daily_dir = tmp_path / "kline_daily"
+    adj_dir = tmp_path / "adj_factor"
+    adj_dir.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "symbol": [AA, STAR],
+            "trade_date": [EX_DATE, EX_DATE],
+            "ex_factor": [EX_FACTOR, EX_FACTOR],
+        },
+        schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
+    ).write_parquet(adj_dir / "all.parquet")
+
+    qfq_part = _write_part(minute_dir, QFQ_DAY, _qfq_bars(QFQ_DAY))
+    _write_part(daily_dir, QFQ_DAY, _daily(QFQ_DAY, [{"symbol": AA}]))
+
+    raw_part = _write_part(minute_dir, RAW_DAY, _raw_bars(RAW_DAY))
+    _write_part(daily_dir, RAW_DAY, _daily(RAW_DAY, [{"symbol": AA}]))
+
+    # 688498 缺 15:00 收盘竞价: OHL 一致, close=10.115 (+1.15%), amount 低 1%
+    auction_bars = _minute_entries([
+        {
+            "symbol": STAR, "datetime": datetime(2026, 10, 12, 9, 31),
+            "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.05,
+            "volume": 100.0, "amount": 490_000.0,
+        },
+        {
+            "symbol": STAR, "datetime": datetime(2026, 10, 12, 14, 57),
+            "open": 10.05, "high": 10.4, "low": 9.9, "close": 10.115,
+            "volume": 100.0, "amount": 500_000.0,
+        },
+    ])
+    auction_part = _write_part(minute_dir, AUCTION_DAY, auction_bars)
+    _write_part(daily_dir, AUCTION_DAY, _daily(AUCTION_DAY, [{"symbol": STAR}]))
+
+    unknown_part = None
+    if with_unknown:
+        unknown_part = _write_part(
+            minute_dir, UNKNOWN_DAY, _raw_bars(UNKNOWN_DAY, close=12.5),
+        )
+        _write_part(daily_dir, UNKNOWN_DAY, _daily(UNKNOWN_DAY, [{"symbol": AA}]))
+
+    return {
+        "minute_dir": minute_dir,
+        "daily_dir": daily_dir,
+        "adj_dir": adj_dir,
+        "qfq_part": qfq_part,
+        "raw_part": raw_part,
+        "auction_part": auction_part,
+        "unknown_part": unknown_part,
+    }
+
+
+def _base_args(ds: dict) -> list[str]:
+    return [
+        "--minute-dir", str(ds["minute_dir"]),
+        "--daily-dir", str(ds["daily_dir"]),
+        "--adj-file", str(ds["adj_dir"]),
+        "--cutoff", CUTOFF,
+    ]
+
+
+def test_cli_default_dry_run_touches_nothing_and_reports_anomalies(tmp_path):
+    ds = _setup_dataset(tmp_path)
+    report = tmp_path / "dry_report.json"
+    before_min = _snapshot(ds["minute_dir"])
+    before_daily = _snapshot(ds["daily_dir"])
+
+    rc = repair_cli.main([*_base_args(ds), "--report", str(report)])
+
+    assert rc == 0
+    # 零写盘: minute 目录逐字节无变化 (报告写在数据目录之外)
+    assert _snapshot(ds["minute_dir"]) == before_min
+    assert _snapshot(ds["daily_dir"]) == before_daily
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["mode"] == "dry-run"
+    by_day = {d["date"]: d for d in payload["days"]}
+    assert by_day[QFQ_DAY.isoformat()]["classification"] == "qfq_as_of_cutoff"
+    assert by_day[QFQ_DAY.isoformat()]["action"] == "would_scale"
+    assert by_day[RAW_DAY.isoformat()]["classification"] == "raw"
+    assert by_day[AUCTION_DAY.isoformat()]["classification"] == "raw_missing_close_auction"
+    assert by_day[AUCTION_DAY.isoformat()]["action"] == "skip_already_raw"
+    assert by_day[UNKNOWN_DAY.isoformat()]["classification"] == "mixed_or_unknown"
+    assert by_day[UNKNOWN_DAY.isoformat()]["action"] == "refuse_unknown"
+    assert payload["counts"]["mixed_or_unknown"] == 1
+    assert payload["anomalies"]
+    assert payload["created_raw_basis"] is False
+    assert not (ds["minute_dir"] / ".raw_basis").exists()
+
+
+def test_cli_rejects_backup_dir_inside_or_equal_minute_dir(tmp_path):
+    ds = _setup_dataset(tmp_path, with_unknown=False)
+    before = _snapshot(ds["minute_dir"])
+    for bad in (ds["minute_dir"], ds["minute_dir"] / "backups"):
+        rc = repair_cli.main([
+            *_base_args(ds), "--apply", "--backup-dir", str(bad),
+        ])
+        assert rc != 0
+        assert _snapshot(ds["minute_dir"]) == before
+        assert not (ds["minute_dir"] / ".raw_basis").exists()
+
+    # --apply 缺 --backup-dir 也必须拒绝
+    rc = repair_cli.main([*_base_args(ds), "--apply"])
+    assert rc != 0
+    assert _snapshot(ds["minute_dir"]) == before
+
+
+def test_cli_apply_refuses_unknown_and_rollback_restores_bytes(tmp_path):
+    ds = _setup_dataset(tmp_path, with_unknown=True)
+    backup = tmp_path / "backup"
+    original_qfq = _sha(ds["qfq_part"])
+    original_raw = _sha(ds["raw_part"])
+    original_auction = _sha(ds["auction_part"])
+    original_unknown = _sha(ds["unknown_part"])
+    qfq_bytes = ds["qfq_part"].read_bytes()
+
+    report = tmp_path / "apply_report.json"
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(backup), "--report", str(report),
+    ])
+    assert rc == 1  # 存在 mixed_or_unknown → 未完全收敛
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["mode"] == "apply"
+    assert payload["ok"] is False
+    assert payload["created_raw_basis"] is False
+    assert not (ds["minute_dir"] / ".raw_basis").exists()
+    counts = payload["counts"]
+    assert counts["qfq_as_of_cutoff"] == 1
+    assert counts["raw"] == 1
+    assert counts["raw_missing_close_auction"] == 1
+    assert counts["mixed_or_unknown"] == 1
+    assert counts["converted"] == 1
+    assert counts["skipped_already_raw"] == 2
+
+    # qfq 分区已还原为 raw: 价格 = raw, volume/amount 不变
+    scaled = pl.read_parquet(ds["qfq_part"])
+    assert scaled["open"].max() == pytest.approx(10.0)
+    assert scaled["high"].max() == pytest.approx(10.5)
+    assert scaled["low"].min() == pytest.approx(9.8)
+    assert scaled["close"][-1] == pytest.approx(10.0)
+    assert scaled["amount"].sum() == pytest.approx(1_000_000.0)
+    assert scaled["volume"].sum() == pytest.approx(200.0)
+    # raw / raw_missing / unknown 分区绝不改写
+    assert _sha(ds["raw_part"]) == original_raw
+    assert _sha(ds["auction_part"]) == original_auction
+    assert _sha(ds["unknown_part"]) == original_unknown
+    # sidecar: 通过校验的 raw 日期写入; unknown 不写
+    assert minute_adjust.read_day_basis(ds["minute_dir"].parent, QFQ_DAY)["basis"] == "raw"
+    assert minute_adjust.read_day_basis(ds["minute_dir"].parent, RAW_DAY)["basis"] == "raw"
+    assert minute_adjust.read_day_basis(ds["minute_dir"].parent, AUCTION_DAY)["basis"] == "raw"
+    assert minute_adjust.read_day_basis(ds["minute_dir"].parent, UNKNOWN_DAY) is None
+
+    # 备份与 manifest 记录
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    qfq_entry = manifest["days"][QFQ_DAY.isoformat()]
+    assert qfq_entry["action"] == "scaled"
+    assert qfq_entry["sha256"] == original_qfq
+    assert qfq_entry["size"] == len(qfq_bytes)
+    assert qfq_entry["rows"] == 2
+    backup_file = backup / qfq_entry["backup"]
+    assert backup_file.read_bytes() == qfq_bytes
+    assert manifest["created_raw_basis"] is False
+
+    # verify-only: 存在 unknown → 失败 (非零), 且零写盘
+    before_verify = _snapshot(ds["minute_dir"])
+    verify_report = tmp_path / "verify_report.json"
+    rc_verify = repair_cli.main([
+        *_base_args(ds), "--verify-only", "--report", str(verify_report),
+    ])
+    assert rc_verify == 1
+    assert _snapshot(ds["minute_dir"]) == before_verify
+    vpayload = json.loads(verify_report.read_text(encoding="utf-8"))
+    assert vpayload["mode"] == "verify-only"
+    assert vpayload["ok"] is False
+
+    # rollback: 逐字节 SHA-256 还原 qfq 分区, 清理 sidecar
+    rollback_report = tmp_path / "rollback_report.json"
+    rc_rb = repair_cli.main([
+        "--minute-dir", str(ds["minute_dir"]),
+        "--rollback", str(backup),
+        "--report", str(rollback_report),
+    ])
+    assert rc_rb == 0
+    assert _sha(ds["qfq_part"]) == original_qfq
+    assert _sha(ds["auction_part"]) == original_auction
+    assert _sha(ds["unknown_part"]) == original_unknown
+    for day in (QFQ_DAY, RAW_DAY, AUCTION_DAY, UNKNOWN_DAY):
+        assert minute_adjust.read_day_basis(ds["minute_dir"].parent, day) is None
+    assert not (ds["minute_dir"] / ".raw_basis").exists()
+
+
+def test_cli_apply_converges_creates_raw_basis_and_rollback_removes_it(tmp_path):
+    ds = _setup_dataset(tmp_path, with_unknown=False)
+    backup = tmp_path / "backup2"
+    original_qfq = _sha(ds["qfq_part"])
+    original_auction = _sha(ds["auction_part"])
+
+    report = tmp_path / "apply_ok.json"
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(backup), "--report", str(report),
+    ])
+    assert rc == 0
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert payload["created_raw_basis"] is True
+    assert (ds["minute_dir"] / ".raw_basis").exists()
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["created_raw_basis"] is True
+    assert manifest["raw_basis_existed_before"] is False
+
+    # verify-only 全部通过, 且 zero write
+    before = _snapshot(ds["minute_dir"])
+    rc_v = repair_cli.main([*_base_args(ds), "--verify-only"])
+    assert rc_v == 0
+    assert _snapshot(ds["minute_dir"]) == before
+
+    # rollback: 移除本次创建的 .raw_basis, 分区逐字节还原
+    rc_rb = repair_cli.main([
+        "--minute-dir", str(ds["minute_dir"]),
+        "--rollback", str(backup),
+    ])
+    assert rc_rb == 0
+    assert not (ds["minute_dir"] / ".raw_basis").exists()
+    assert _sha(ds["qfq_part"]) == original_qfq
+    assert _sha(ds["auction_part"]) == original_auction
+    assert minute_adjust.read_day_basis(ds["minute_dir"].parent, QFQ_DAY) is None
+    assert minute_adjust.read_day_basis(ds["minute_dir"].parent, AUCTION_DAY) is None

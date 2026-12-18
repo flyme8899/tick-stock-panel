@@ -361,7 +361,8 @@ def _align_chart_prev(ctx: ToolContext, row: dict[str, Any], prev_close: float |
         return None
     from app.services.price_basis import minute_prev_close, minute_reads_are_adjusted, repo_data_dir
 
-    if minute_reads_are_adjusted(repo_data_dir(ctx.repo)):
+    row_day = row.get("date") if isinstance(row, dict) else None
+    if minute_reads_are_adjusted(repo_data_dir(ctx.repo), row_day):
         return prev_close
     aligned = minute_prev_close(
         prev_close,
