@@ -2087,22 +2087,36 @@ def sync_and_persist_minute(
     def _persist(seg_df: pl.DataFrame) -> None:
         nonlocal raw_basis
         frame = seg_df
-        if raw_basis and not global_raw and not frame.is_empty() and "datetime" in frame.columns:
-            # 混合窗口 (旧 qfq 日 + 新 raw 日) 以 adjust="none" 取数: 只落明确 raw
-            # 的日期, 不把 raw 行写进旧 qfq 分区造成日内混口径。
+        if raw_basis and not frame.is_empty() and "datetime" in frame.columns:
+            # 写入侧按日守卫:
+            # - global_raw=True: 跳过 resolve_day_basis 判为 conflict 的日期
+            #   (绝不覆盖其冲突 sidecar / 分区);
+            # - 混合窗口 (旧 qfq 日 + 新 raw 日, 以 adjust="none" 取数): 仅跳过
+            #   磁盘已存在且非 raw 的旧分区, 全新日期可直接按 raw 落盘并写 sidecar。
             try:
                 days = sorted({
                     d for d in frame.select(pl.col("datetime").dt.date()).to_series().to_list()
                     if d is not None
                 })
-                keep = [
-                    d for d in days
-                    if minute_adjust.day_requires_raw(data_dir, d)
-                ]
+                if global_raw:
+                    keep = [
+                        d for d in days
+                        if not minute_adjust.resolve_day_basis(data_dir, d).get("conflict")
+                    ]
+                else:
+                    keep = [
+                        d for d in days
+                        if minute_adjust.day_requires_raw(data_dir, d)
+                        or not (
+                            minute_dir / f"date={d.isoformat()}" / "part.parquet"
+                        ).exists()
+                    ]
                 if len(keep) != len(days):
                     dropped = [d.isoformat() for d in days if d not in keep]
                     logger.warning(
-                        "分钟增量落盘跳过非 raw 日期(避免混口径): %s", ", ".join(dropped),
+                        "分钟增量落盘跳过%s日期: %s",
+                        "冲突" if global_raw else "非 raw(避免混口径)",
+                        ", ".join(dropped),
                     )
                     frame = frame.filter(pl.col("datetime").dt.date().is_in(keep))
                 if frame.is_empty():
@@ -2111,21 +2125,36 @@ def sync_and_persist_minute(
                 logger.warning("分钟落盘 raw 日期过滤失败(按原段处理): %s", e)
         # 单股自动补齐可能与另一个补齐请求同时写同一日期分区。Windows 不允许
         # 替换仍被另一写入占用的临时文件,因此读-改-写必须复用仓库写锁。
+        if frame.is_empty():
+            return
+        written_days: list[tuple[date, int]] = []
         with repo._write_lock:
-            written_box[0] += _write_minute_partition(frame, minute_dir)
-        if raw_basis and not frame.is_empty() and "datetime" in frame.columns:
-            try:
-                days = sorted({
+            if "datetime" not in frame.columns:
+                written = _write_minute_partition(frame, minute_dir)
+                written_box[0] += written
+            else:
+                days_to_write = sorted({
                     d for d in frame.select(pl.col("datetime").dt.date()).to_series().to_list()
                     if d is not None
                 })
-                for d in days:
+                for d in days_to_write:
+                    day_frame = frame.filter(pl.col("datetime").dt.date() == d)
+                    if day_frame.is_empty():
+                        continue
+                    day_written = _write_minute_partition(day_frame, minute_dir)
+                    written_box[0] += day_written
+                    written_days.append((d, day_written))
+        if raw_basis and written_days:
+            for d, day_written in written_days:
+                if day_written <= 0:
+                    continue
+                try:
                     minute_adjust.write_day_basis(
                         data_dir, d, basis="raw", source="kline_sync",
-                        row_count=None, caliber_ok=None,
+                        row_count=day_written, caliber_ok=None,
                     )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("分钟 raw sidecar 写入失败: %s", e)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("分钟 raw sidecar 写入失败 %s: %s", d, e)
 
     segment_days = preferences.get_minute_sync_segment_days()
     sync_minute_batch(

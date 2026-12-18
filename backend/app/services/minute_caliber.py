@@ -65,6 +65,7 @@ def _empty_result(trade_date: str, reason: str | None, *, symbols: int = 0) -> d
         "unknown": symbols,
         "missing_daily": symbols,
         "daily_only": 0,
+        "suspended_zero_vol_count": 0,
         "first_open_mismatch_count": 0,
         "placeholder_open_tolerated": 0,
         "close_mismatch": 0,
@@ -85,11 +86,11 @@ def _aggregate_minute(minute_df: pl.DataFrame, trade_date: date) -> pl.DataFrame
         try:
             dtype = df.schema["datetime"]
             day_expr = pl.col("datetime") if dtype == pl.Date else pl.col("datetime").dt.date()
-            filtered = df.filter(day_expr == trade_date)
-            if not filtered.is_empty():
-                df = filtered
+            df = df.filter(day_expr == trade_date)
         except Exception:  # noqa: BLE001 — 日期过滤仅收敛范围, 失败按整帧处理
             pass
+        if df.is_empty():
+            return df
         sort_cols = [c for c in ("symbol", "datetime") if c in df.columns]
         if sort_cols:
             df = df.sort(sort_cols)
@@ -139,17 +140,20 @@ def _prepare_daily(daily_df: pl.DataFrame, trade_date: date) -> tuple[pl.DataFra
                 day_expr = pl.col(date_col).dt.date() == trade_date
             else:
                 day_expr = pl.col(date_col).cast(pl.Utf8).str.slice(0, 10) == trade_date.isoformat()
-            filtered = df.filter(day_expr)
-            if not filtered.is_empty():
-                df = filtered
+            df = df.filter(day_expr)
         except Exception:  # noqa: BLE001
             pass
+        if df.is_empty():
+            return pl.DataFrame(), 0
     cols = ["symbol", "open", "high", "low", "close", "amount"]
+    value_cols = list(cols[1:])
+    if "volume" in df.columns:
+        value_cols.append("volume")
     out = df.select([
         pl.col("symbol").cast(pl.Utf8),
-        *[pl.col(c).cast(pl.Float64, strict=False) for c in cols[1:]],
+        *[pl.col(c).cast(pl.Float64, strict=False) for c in value_cols],
     ]).group_by("symbol", maintain_order=True).agg([
-        pl.col(c).last() for c in cols[1:]
+        pl.col(c).last() for c in value_cols
     ])
     return out, out.height
 
@@ -172,15 +176,20 @@ def audit_minute_day_vs_daily(
     if daily is None or daily.is_empty():
         return _empty_result(day_s, "missing_daily_anchor", symbols=agg.height)
 
-    d = daily.select([
+    daily_exprs = [
         pl.col("symbol"),
         pl.col("open").alias("d_open"),
         pl.col("high").alias("d_high"),
         pl.col("low").alias("d_low"),
         pl.col("close").alias("d_close"),
         pl.col("amount").alias("d_amount"),
-    ])
-    daily_only = max(0, d.height - agg.select(pl.col("symbol").unique()).height)
+        pl.lit(None, dtype=pl.Float64).alias("d_volume"),
+    ]
+    if "volume" in daily.columns:
+        daily_exprs[-1] = pl.col("volume").cast(pl.Float64, strict=False).alias("d_volume")
+    d = daily.select(daily_exprs)
+    # daily_only 用 symbol 集合差 (d.height - 分钟去重数 在符号错位时会低估)
+    daily_only = len(set(daily["symbol"].to_list()) - set(agg["symbol"].to_list()))
     joined = agg.join(d, on="symbol", how="left")
     n = joined.height
     if adj_scale_map is not None:
@@ -189,14 +198,25 @@ def audit_minute_day_vs_daily(
     else:
         joined = joined.with_columns(pl.lit(None, dtype=pl.Float64).alias("_scale"))
 
-    has_daily = (
+    daily_present = (
         pl.col("d_open").is_not_null()
         & pl.col("d_high").is_not_null()
         & pl.col("d_low").is_not_null()
         & pl.col("d_close").is_not_null()
         & pl.col("d_amount").is_not_null()
-        & (pl.col("d_amount") > 0)
     )
+    # 停牌/全天零成交: 日K 行存在但 amount==0 (或 volume==0), 且分钟聚合 amount==0。
+    # 这类标的不存在口径矛盾, 从比对分母排除并单独计数, 不判 missing_daily。
+    suspended_zero_vol = (
+        daily_present
+        & (
+            (pl.col("d_amount") == 0)
+            | (pl.col("d_volume").fill_null(1.0) == 0)
+        )
+        & (pl.col("amount").fill_null(0.0) == 0)
+    ).fill_null(False)
+    has_daily = (daily_present & (pl.col("d_amount") > 0)).fill_null(False)
+    missing_daily_flag = (~has_daily & ~suspended_zero_vol).fill_null(False)
     ratio = pl.when(has_daily).then(pl.col("amount") / pl.col("d_amount")).otherwise(None)
     raw_open_ok = _close_expr(pl.col("open"), pl.col("d_open"))
     raw_high_ok = _close_expr(pl.col("high"), pl.col("d_high"))
@@ -232,7 +252,8 @@ def audit_minute_day_vs_daily(
     ohl_mismatch = has_daily & ~raw_ohl_ok
 
     flags = {
-        "missing_daily": (~has_daily).sum(),
+        "missing_daily": missing_daily_flag.sum(),
+        "suspended": suspended_zero_vol.sum(),
         "raw": raw_ok.sum(),
         "auction": close_auction_missing.sum(),
         "qfq": (has_daily & ~raw_accepted & scaled_ok).sum(),
@@ -245,6 +266,7 @@ def audit_minute_day_vs_daily(
     }
     row = joined.select([
         flags["missing_daily"].cast(pl.Int64).alias("missing_daily"),
+        flags["suspended"].cast(pl.Int64).alias("suspended"),
         flags["raw"].cast(pl.Int64).alias("raw"),
         flags["auction"].cast(pl.Int64).alias("auction"),
         flags["qfq"].cast(pl.Int64).alias("qfq"),
@@ -259,13 +281,15 @@ def audit_minute_day_vs_daily(
 
     classification = CLASS_MIXED_OR_UNKNOWN
     reason: str | None = None
+    suspended_count = int(row["suspended"])
+    evaluated = n - suspended_count
     if row["missing_daily"] > 0:
         reason = "missing_daily_anchor"
-    elif row["raw"] == n:
+    elif row["raw"] == evaluated:
         classification = CLASS_RAW
-    elif row["raw"] + row["auction"] == n:
+    elif row["raw"] + row["auction"] == evaluated:
         classification = CLASS_RAW_MISSING_CLOSE_AUCTION
-    elif adj_scale_map is not None and row["scaled_ok"] == n:
+    elif adj_scale_map is not None and row["scaled_ok"] == evaluated:
         classification = CLASS_QFQ_AS_OF_CUTOFF
     else:
         reason = "symbol_caliber_mismatch"
@@ -280,6 +304,7 @@ def audit_minute_day_vs_daily(
         "unknown": int(row["unknown"]) + int(row["missing_daily"]),
         "missing_daily": int(row["missing_daily"]),
         "daily_only": int(daily_only),
+        "suspended_zero_vol_count": suspended_count,
         "first_open_mismatch_count": int(row["first_open_mismatch"]),
         "placeholder_open_tolerated": int(row["placeholder"]),
         "close_mismatch": int(row["close_mismatch"]),
@@ -306,7 +331,9 @@ def build_scale_map_from_factors(
         pl.col("symbol").cast(pl.Utf8),
         pl.col("trade_date").cast(pl.Date, strict=False),
         pl.col("ex_factor").cast(pl.Float64, strict=False),
-    ]).drop_nulls()
+    ]).drop_nulls().unique(
+        subset=["symbol", "trade_date"], keep="last",
+    ).sort(["symbol", "trade_date"])
     events: dict[str, list[tuple[date, float]]] = {}
     for symbol, d, factor in df.iter_rows():
         if d is None or factor is None or not (factor > 0):

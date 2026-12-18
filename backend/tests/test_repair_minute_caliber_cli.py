@@ -347,3 +347,142 @@ def test_cli_apply_converges_creates_raw_basis_and_rollback_removes_it(tmp_path)
     assert _sha(ds["auction_part"]) == original_auction
     assert minute_adjust.read_day_basis(ds["minute_dir"].parent, QFQ_DAY) is None
     assert minute_adjust.read_day_basis(ds["minute_dir"].parent, AUCTION_DAY) is None
+
+
+# ================================================================
+# PR #307 收口 (Grok Bot 二轮): P1 子范围 .raw_basis + P2×2 + P3×1
+# ================================================================
+
+def test_cli_subrange_apply_never_creates_global_raw_basis(tmp_path):
+    ds = _setup_dataset(tmp_path, with_unknown=False)
+    backup = tmp_path / "subrange_backup"
+    old_qfq = ds["qfq_part"]  # 2026-08-20 旧 qfq 分区, 在子范围之外
+    before_qfq = _sha(old_qfq)
+    report = tmp_path / "sub_report.json"
+
+    rc = repair_cli.main([
+        *_base_args(ds),
+        "--start", RAW_DAY.isoformat(), "--end", RAW_DAY.isoformat(),
+        "--apply", "--backup-dir", str(backup), "--report", str(report),
+    ])
+    assert rc == 0
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["full_scan"] is False
+    assert payload["created_raw_basis"] is False
+    assert payload.get("raw_basis_note")
+    assert not (ds["minute_dir"] / ".raw_basis").exists()
+    assert _sha(old_qfq) == before_qfq
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["created_raw_basis"] is False
+    assert manifest["full_scan"] is False
+
+    # 范围外旧 qfq 日读取不被二次复权: 无全局标记 → 原样返回 qfq 价 8.0 而非 6.4
+    from app.services.price_basis import minute_reads_are_adjusted
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    data_dir = ds["minute_dir"].parent
+    assert minute_adjust.minute_basis_is_raw(data_dir) is False
+    assert minute_reads_are_adjusted(data_dir, QFQ_DAY) is False
+    repo = KlineRepository(DataStore(data_dir))
+    out = repo._maybe_adjust_minute(_qfq_bars(QFQ_DAY), "stock")
+    assert out["close"][0] == pytest.approx(10.0 / EX_FACTOR)
+
+
+def test_cli_rejects_backup_dir_that_is_parent_or_ancestor(tmp_path):
+    ds = _setup_dataset(tmp_path, with_unknown=False)
+    before = _snapshot(ds["minute_dir"])
+    for bad in (ds["minute_dir"].parent, ds["minute_dir"].parent.parent):
+        rc = repair_cli.main([
+            *_base_args(ds), "--apply", "--backup-dir", str(bad),
+        ])
+        assert rc != 0
+        assert _snapshot(ds["minute_dir"]) == before
+        assert not (ds["minute_dir"] / ".raw_basis").exists()
+
+    m = ds["minute_dir"]
+    assert repair_cli._backup_conflicts_with_minute_dir(m, m) is True
+    assert repair_cli._backup_conflicts_with_minute_dir(m, m / "backups") is True
+    assert repair_cli._backup_conflicts_with_minute_dir(m, m.parent) is True
+    assert repair_cli._backup_conflicts_with_minute_dir(m, m.parent.parent) is True
+    # 同级兄弟前缀目录 (如 kline_minute_bak) 仍放行
+    sibling = m.with_name(m.name + "_bak")
+    assert repair_cli._backup_conflicts_with_minute_dir(m, sibling) is False
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(sibling),
+    ])
+    assert rc == 0
+    assert (sibling / "manifest.json").is_file()
+
+
+def test_cli_rollback_rejects_mismatched_minute_dir(tmp_path, capsys):
+    ds = _setup_dataset(tmp_path, with_unknown=False)
+    backup = tmp_path / "backup_rb"
+    assert repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(backup),
+    ]) == 0
+    scaled_qfq = _sha(ds["qfq_part"])
+
+    other = tmp_path / "other_minute"
+    other_part = other / f"date={QFQ_DAY.isoformat()}" / "part.parquet"
+    other_part.parent.mkdir(parents=True)
+    other_part.write_bytes(b"untouched")
+    other_before = _snapshot(other)
+    capsys.readouterr()
+
+    rc = repair_cli.main([
+        "--minute-dir", str(other),
+        "--rollback", str(backup),
+    ])
+    assert rc != 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert "--minute-dir" in payload["error"]
+    assert "manifest" in payload["error"]
+    assert _sha(ds["qfq_part"]) == scaled_qfq  # 未被误回滚
+    assert _snapshot(other) == other_before  # 未误写其它目录
+    assert (ds["minute_dir"] / ".raw_basis").exists()
+
+
+def test_atomic_copy_streams_and_cleans_temp_on_failure(tmp_path, monkeypatch):
+    src = tmp_path / "src.bin"
+    payload = (b"0123456789abcdef" * 4096) * 64  # 4 MiB
+    src.write_bytes(payload)
+    dest_dir = tmp_path / "dest"
+    dest = dest_dir / "part.parquet"
+
+    def _boom(self):
+        raise AssertionError("_atomic_copy 不应整文件 read_bytes")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_bytes", _boom)
+        repair_cli._atomic_copy(src, dest)
+    assert dest.read_bytes() == payload
+    assert [p.name for p in dest_dir.iterdir()] == ["part.parquet"]
+
+    # 失败路径: os.replace 抛错 → 清理临时文件, 不产生目标文件
+    dest2 = dest_dir / "part2.parquet"
+    with monkeypatch.context() as m:
+        m.setattr(repair_cli.os, "replace", lambda a, b: (_ for _ in ()).throw(
+            RuntimeError("replace boom"),
+        ))
+        with pytest.raises(RuntimeError):
+            repair_cli._atomic_copy(src, dest2)
+    assert sorted(p.name for p in dest_dir.iterdir()) == ["part.parquet"]
+
+
+def test_cli_apply_fsyncs_partition_tmp_before_replace(tmp_path, monkeypatch):
+    ds = _setup_dataset(tmp_path, with_unknown=False)
+    backup = tmp_path / "backup_fsync"
+    synced: list[str] = []
+    real_fsync = repair_cli._fsync_file
+
+    def spy(path):
+        synced.append(str(path))
+        real_fsync(Path(path))
+
+    monkeypatch.setattr(repair_cli, "_fsync_file", spy)
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(backup),
+    ])
+    assert rc == 0
+    assert any(Path(p).name.endswith(".parquet.tmp") for p in synced)

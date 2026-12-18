@@ -14,11 +14,14 @@
     仅写 basis=raw sidecar。
   - mixed_or_unknown: 拒绝写入 (报告标红), 不创建全局 .raw_basis。
 
-仅当 100% 扫描分区均通过校验且 mixed_or_unknown==0、failed==0 时才创建
-.raw_basis, 并在 manifest.json 记录 created_raw_basis。
+仅当全库扫描 (未传 --start/--end) 且 100% 扫描分区均通过校验、
+mixed_or_unknown==0、failed==0 时才创建 .raw_basis, 并在 manifest.json 记录
+created_raw_basis。子范围 --start/--end 运行绝不创建全局 .raw_basis (避免范围外
+旧 qfq 分区被读取侧二次复权)。
 
 --verify-only 只读复核; --rollback <backup-dir> 逐日校验备份 SHA-256 与行数后
-原子写回原分区, 若本次创建了 .raw_basis 一并移除并还原 sidecar。
+原子写回原分区, 若本次创建了 .raw_basis 一并移除并还原 sidecar; --rollback 的
+--minute-dir 必须与 manifest.minute_dir 一致, 否则拒绝回滚。
 
 典型用法 (仓库根目录):
 
@@ -78,12 +81,19 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
-            os.fsync(fh.fileno())
+        _fsync_file(Path(tmp_name))
         os.replace(tmp_name, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
+
+
+def _fsync_file(path: Path) -> None:
+    """对已写入的临时文件执行 fsync (os.replace 前落盘)。"""
+    with path.open("r+b") as fh:
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -92,7 +102,23 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 
 
 def _atomic_copy(src: Path, dest: Path) -> None:
-    _atomic_write_bytes(dest, src.read_bytes())
+    """分块流式复制并原子替换 (不把大分区整文件读进内存)。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+            while True:
+                chunk = in_fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+            out_fh.flush()
+        _fsync_file(Path(tmp_name))
+        os.replace(tmp_name, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _parse_day(value: str) -> date:
@@ -183,6 +209,7 @@ def _classify_day(
         "classification": result["classification"],
         "reason": result.get("reason"),
         "missing_daily": result.get("missing_daily", 0),
+        "suspended_zero_vol_count": result.get("suspended_zero_vol_count", 0),
         "unknown_symbols": result.get("unknown", 0),
         "matched_raw": result.get("matched_raw", 0),
         "matched_raw_missing_close_auction": result.get("matched_raw_missing_close_auction", 0),
@@ -226,6 +253,7 @@ def _write_report(args, payload: dict) -> None:
 
 
 def _backup_conflicts_with_minute_dir(minute_dir: Path, backup_dir: Path) -> bool:
+    """backup 目录不能与 minute 目录相同、位于其内部, 也不能是其父/祖先目录。"""
     try:
         m = minute_dir.resolve()
         b = backup_dir.resolve()
@@ -233,11 +261,13 @@ def _backup_conflicts_with_minute_dir(minute_dir: Path, backup_dir: Path) -> boo
         return True
     if b == m:
         return True
-    try:
-        b.relative_to(m)
-        return True
-    except ValueError:
-        return False
+    for inner, outer in ((b, m), (m, b)):
+        try:
+            inner.relative_to(outer)
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def _invalid_apply_args(args, minute_dir: Path) -> str | None:
@@ -264,6 +294,7 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
     data_dir = minute_dir.parent
     marker = minute_dir / ".raw_basis"
     raw_basis_existed = marker.exists()
+    is_full_scan = args.start is None and args.end is None
     counts = _empty_counts()
     days_out: list[dict] = []
     anomalies: list[dict] = []
@@ -275,6 +306,7 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
         "minute_dir": str(minute_dir),
         "daily_dir": str(daily_dir),
         "cutoff": cutoff.isoformat() if cutoff else None,
+        "full_scan": is_full_scan,
         "raw_basis_existed_before": raw_basis_existed,
         "created_raw_basis": False,
         "days": {},
@@ -373,6 +405,7 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
                         f"重读校验未通过 schema_ok={schema_ok} rows_ok={rows_ok} "
                         f"classification={re_audit['classification']}"
                     )
+                _fsync_file(tmp)
                 os.replace(tmp, part)
                 minute_adjust.write_day_basis(
                     data_dir, day, basis="raw", source="repair_minute_caliber",
@@ -430,10 +463,17 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
         and counts["failed"] == 0
     )
     created_raw_basis = False
-    if all_verified and not raw_basis_existed:
+    raw_basis_note: str | None = None
+    if not is_full_scan:
+        raw_basis_note = (
+            "子范围 --start/--end 运行不创建全局 .raw_basis "
+            "(仅全库扫描且全部通过时才创建)"
+        )
+    elif all_verified and not raw_basis_existed:
         minute_adjust.mark_minute_basis_raw(data_dir, minute_root=minute_dir)
         created_raw_basis = True
     manifest["created_raw_basis"] = created_raw_basis
+    manifest["raw_basis_note"] = raw_basis_note
     manifest["verified"] = all_verified
     manifest["verify_failures"] = verify_failures
     manifest["finished_at"] = _now_iso()
@@ -445,10 +485,12 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
         "minute_dir": str(minute_dir),
         "daily_dir": str(daily_dir),
         "cutoff": cutoff.isoformat() if cutoff else None,
+        "full_scan": is_full_scan,
         "backup_dir": str(backup_root),
         "counts": counts,
         "raw_basis_existed_before": raw_basis_existed,
         "created_raw_basis": created_raw_basis,
+        "raw_basis_note": raw_basis_note,
         "ok": all_verified,
         "verify_days": verify_days,
         "days": days_out,
@@ -533,6 +575,22 @@ def _run_rollback(args, minute_dir: Path) -> tuple[int, dict]:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return 2, {"mode": "rollback", "ok": False, "error": f"manifest 读取失败: {e}"}
+    manifest_minute_dir = manifest.get("minute_dir")
+    if not manifest_minute_dir:
+        return 2, {"mode": "rollback", "ok": False,
+                   "error": "manifest 缺少 minute_dir, 拒绝回滚"}
+    try:
+        same_dir = Path(manifest_minute_dir).resolve() == minute_dir.resolve()
+    except OSError as e:
+        return 2, {"mode": "rollback", "ok": False, "error": f"minute_dir 解析失败: {e}"}
+    if not same_dir:
+        return 2, {
+            "mode": "rollback", "ok": False,
+            "error": (
+                f"--minute-dir 与 manifest 记录不一致, 拒绝回滚: "
+                f"{minute_dir} != {manifest_minute_dir}"
+            ),
+        }
     entries = manifest.get("days") or {}
     if not isinstance(entries, dict):
         return 2, {"mode": "rollback", "ok": False, "error": "manifest.days 非对象"}

@@ -103,29 +103,49 @@ def basis_path(
     return basis_dir(data_dir, minute_root=minute_root) / f"{_day_iso(trade_date)}.json"
 
 
+def _load_day_basis(
+    data_dir: Path | str,
+    trade_date,
+    *,
+    minute_root: Path | str | None = None,
+) -> tuple[dict | None, bool]:
+    """读取某日基准 sidecar 并区分「文件不存在」与「文件存在但损坏」。
+
+    返回 (payload, corrupt): 缺失 → (None, False); 坏字节/坏 JSON/非对象/读取失败
+    → (None, True) 并打 WARNING。调用方在全局 .raw_basis 存在时把 corrupt 视为
+    冲突 (fail-safe 拒绝二次复权投影)。
+    """
+    try:
+        path = basis_path(data_dir, trade_date, minute_root=minute_root)
+    except (OSError, ValueError, TypeError) as e:
+        logger.warning("分钟基准 sidecar 路径解析失败(降级): %s: %s", trade_date, e)
+        return None, False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError, TypeError) as e:
+        logger.warning("分钟基准 sidecar 读取失败(按损坏降级): %s (%s: %s)", path, type(e).__name__, e)
+        return None, True
+    try:
+        payload = json.loads(text)
+    except ValueError as e:
+        logger.warning("分钟基准 sidecar JSON 解析失败(按损坏降级): %s: %s", path, e)
+        return None, True
+    if not isinstance(payload, dict):
+        logger.warning("分钟基准 sidecar 内容非对象(降级): %s", path)
+        return None, True
+    return payload, False
+
+
 def read_day_basis(
     data_dir: Path | str,
     trade_date,
     *,
     minute_root: Path | str | None = None,
 ) -> dict | None:
-    """读取某日基准 sidecar; 缺失返回 None, 坏 JSON/非 UTF-8 字节 WARNING 降级 None。"""
-    try:
-        path = basis_path(data_dir, trade_date, minute_root=minute_root)
-    except (OSError, ValueError, TypeError) as e:
-        logger.warning("分钟基准 sidecar 路径解析失败(降级): %s: %s", trade_date, e)
-        return None
-    try:
-        text = path.read_text(encoding="utf-8")
-        payload = json.loads(text)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, TypeError) as e:
-        logger.warning("分钟基准 sidecar 读取失败(降级): %s (%s: %s)", path, type(e).__name__, e)
-        return None
-    if not isinstance(payload, dict):
-        logger.warning("分钟基准 sidecar 内容非对象(降级): %s", path)
-        return None
+    """读取某日基准 sidecar; 缺失/损坏均返回 None (损坏详情见 _load_day_basis)。"""
+    payload, _corrupt = _load_day_basis(data_dir, trade_date, minute_root=minute_root)
     return payload
 
 
@@ -181,10 +201,14 @@ def resolve_day_basis(
 
     返回字段: trade_date, basis, source (global/sidecar/conflict/none),
     conflict, global_raw, caliber_ok, sidecar。
+
+    全局 .raw_basis 存在且当日 sidecar 文件存在但损坏 (坏字节/坏 JSON/非对象) 时,
+    同样按冲突处理 (basis=unknown, source=conflict, conflict=True), fail-safe 拒绝
+    读取侧二次复权投影。
     """
     day_s = _day_iso(trade_date)
     global_raw = minute_basis_is_raw(data_dir, minute_root=minute_root)
-    sidecar = read_day_basis(data_dir, day_s, minute_root=minute_root)
+    sidecar, corrupt = _load_day_basis(data_dir, day_s, minute_root=minute_root)
     sidecar_basis = sidecar.get("basis") if sidecar is not None else None
     caliber_ok = sidecar.get("caliber_ok") if sidecar is not None else None
     sidecar_not_raw = sidecar is not None and (sidecar_basis != "raw" or caliber_ok is False)
@@ -195,6 +219,13 @@ def resolve_day_basis(
         "sidecar": sidecar,
     }
     if global_raw:
+        if corrupt:
+            return {
+                **base,
+                "basis": "unknown",
+                "source": "conflict",
+                "conflict": True,
+            }
         if sidecar_not_raw:
             return {
                 **base,
@@ -460,9 +491,13 @@ def migrate_minute_to_raw(
         (data_dir / "kline_minute", data_dir / "kline_daily", "stock"),
         (data_dir / "kline_etf_minute", data_dir / "kline_etf_daily", "etf"),
     ]
+    seen_roots: list[Path] = []
+    clean_roots: list[Path] = []
     for minute_root, daily_root, asset_type in jobs:
         if not minute_root.exists():
             continue
+        seen_roots.append(minute_root)
+        bad_before = stats["failed"] + stats["skipped_no_daily"] + stats["mixed_or_unknown"]
         partitions = sorted(p for p in minute_root.glob("date=*") if (p / "part.parquet").exists())
         for part_dir in partitions:
             trade_day = date.fromisoformat(part_dir.name[5:])
@@ -545,17 +580,24 @@ def migrate_minute_to_raw(
                 logger.warning("分钟分区迁移失败 %s: %s", part_dir.name, e)
             if progress_cb is not None:
                 progress_cb(stats)
+        bad_after = stats["failed"] + stats["skipped_no_daily"] + stats["mixed_or_unknown"]
+        if bad_after == bad_before:
+            clean_roots.append(minute_root)
 
-    if (
-        stats["failed"] == 0
-        and stats["skipped_no_daily"] == 0
-        and stats["mixed_or_unknown"] == 0
-    ):
-        mark_minute_basis_raw(data_dir)
-        stats["marked"] = True
+    if not seen_roots:
+        # 空库直接切新基准 (与旧行为一致: 仅标股票根)
+        clean_roots.append(minute_dir(data_dir))
+    marked_roots: list[str] = []
+    for root in clean_roots:
+        mark_minute_basis_raw(data_dir, minute_root=root)
+        marked_roots.append(str(root))
+    stats["marked"] = bool(marked_roots)
+    stats["marked_roots"] = marked_roots
+    if marked_roots:
         logger.info(
-            "分钟K已迁移为原始口径: %d 分区, 换算 %d symbol·日, 已属 raw 跳过 %d, 缺日K %d",
+            "分钟K已迁移为原始口径: %d 分区, 换算 %d symbol·日, 已属 raw 跳过 %d, 缺日K %d, 标记根 %s",
             stats["partitions"], stats["converted_symbols"],
             stats["skipped_already_raw"], stats["skipped_no_daily"],
+            ", ".join(marked_roots),
         )
     return stats

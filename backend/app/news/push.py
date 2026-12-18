@@ -1638,7 +1638,7 @@ def _minute_bars_for_symbols(symbols: list[str]) -> list[tuple]:
     if not frames:
         return []
     levels = _prior_levels(symbols)
-    reads_adjusted = _minute_reads_adjusted(repo)
+    reads_adjusted = _minute_reads_adjusted(repo, day)
     found: list[tuple] = []
     for symbol in symbols:
         bars = frames.get(symbol) or []

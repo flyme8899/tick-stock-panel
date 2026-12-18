@@ -1885,15 +1885,18 @@ class KlineRepository:
         if df.is_empty():
             return df
         data_dir = self.store.data_dir
+        minute_root = Path(data_dir) / (
+            "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+        )
         try:
-            if not minute_basis_is_raw(data_dir):
+            if not minute_basis_is_raw(data_dir, minute_root=minute_root):
                 return df
         except (OSError, TypeError, ValueError):
             return df
         try:
             conflict_days: list[date] = []
             if (
-                has_any_day_basis(data_dir)
+                has_any_day_basis(data_dir, minute_root=minute_root)
                 and "datetime" in df.columns
                 and df.height > 0
             ):
@@ -1904,7 +1907,7 @@ class KlineRepository:
                 for day in days:
                     if day is None:
                         continue
-                    info = resolve_day_basis(data_dir, day)
+                    info = resolve_day_basis(data_dir, day, minute_root=minute_root)
                     if info.get("conflict"):
                         conflict_days.append(day)
                         logger.error(

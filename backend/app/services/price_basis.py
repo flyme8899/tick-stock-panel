@@ -98,22 +98,26 @@ def minute_prev_close(
     return session_prev_on_raw_scale(prev_adjusted, prev_raw, day_close, day_raw)
 
 
-def minute_reads_are_adjusted(data_dir, trade_date=None) -> bool:
+def minute_reads_are_adjusted(data_dir, trade_date=None, *, minute_root=None) -> bool:
     """仓库 get_minute* 是否已经投影到前复权。无数据目录视为未投影。
 
     trade_date 给定时按当日 sidecar O(1) 判定: 全局 .raw_basis 存在但该日
     sidecar 明确非 raw / caliber_ok=False 冲突时, 读取侧拒绝投影 (返回 False)。
+    minute_root 给定时按该分钟目录判定 (股票 kline_minute / ETF kline_etf_minute),
+    省略时保持股票目录旧行为。
     """
     if data_dir is None:
         return False
     from app.services.minute_adjust import minute_basis_is_raw, resolve_day_basis
 
     try:
-        if not minute_basis_is_raw(data_dir):
+        if not minute_basis_is_raw(data_dir, minute_root=minute_root):
             return False
         if trade_date is None:
             return True
-        return not bool(resolve_day_basis(data_dir, trade_date).get("conflict"))
+        return not bool(
+            resolve_day_basis(data_dir, trade_date, minute_root=minute_root).get("conflict")
+        )
     except (OSError, TypeError, ValueError):
         return False
 

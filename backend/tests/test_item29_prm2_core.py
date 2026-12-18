@@ -612,3 +612,364 @@ def test_daily_pipeline_runs_minute_caliber_hook_after_close(tmp_path, monkeypat
     assert sidecar["basis"] == "raw"
     assert sidecar["caliber_ok"] is True
     assert "raw_missing_close_auction" in sidecar["caliber_note"]
+
+
+# ================================================================
+# PR #307 收口 (Grok Bot 二轮): P2×6 + P3×4 回归
+# ================================================================
+
+SUSPENDED = "600002.SH"
+
+
+def _suspended_bars(day: date, symbol: str = SUSPENDED) -> pl.DataFrame:
+    """停牌/全天零成交: 分钟全零量零额, 日K amount=0。"""
+    base = datetime(day.year, day.month, day.day, 9, 31)
+    return _minute_frame([
+        {"symbol": symbol, "datetime": base, "open": 10.0, "high": 10.0,
+         "low": 10.0, "close": 10.0, "volume": 0.0, "amount": 0.0},
+        {"symbol": symbol, "datetime": base.replace(hour=14, minute=57),
+         "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+         "volume": 0.0, "amount": 0.0},
+    ])
+
+
+def test_audit_excludes_suspended_zero_volume_stock_from_denominator():
+    df = pl.concat([_raw_day_bars(DAY), _suspended_bars(DAY)])
+    daily = _daily_rows([
+        {"symbol": AA, "amount": 1_000_000.0},
+        {"symbol": SUSPENDED, "amount": 0.0},
+    ], DAY)
+    result = minute_caliber.audit_minute_day_vs_daily(df, daily, DAY)
+    assert result["classification"] == "raw"
+    assert result["missing_daily"] == 0
+    assert result["unknown"] == 0
+    assert result["suspended_zero_vol_count"] == 1
+    assert result["symbols"] == 2
+
+
+def test_audit_qfq_excludes_suspended_zero_volume_stock():
+    df = pl.concat([_qfq_bars(QFQ_DAY), _suspended_bars(QFQ_DAY)])
+    daily = _daily_rows([
+        {"symbol": AA, "amount": 1_000_000.0},
+        {"symbol": SUSPENDED, "amount": 0.0},
+    ], QFQ_DAY)
+    result = minute_caliber.audit_minute_day_vs_daily(
+        df, daily, QFQ_DAY, adj_scale_map={AA: EX_FACTOR},
+    )
+    assert result["classification"] == "qfq_as_of_cutoff"
+    assert result["missing_daily"] == 0
+    assert result["unknown"] == 0
+    assert result["suspended_zero_vol_count"] == 1
+
+
+def test_audit_daily_only_uses_symbol_set_difference():
+    minute_other = "600003.SH"
+    daily_only_sym = "600004.SH"
+    df = pl.concat([
+        _raw_day_bars(DAY, symbol=AA),
+        _raw_day_bars(DAY, symbol=minute_other),
+    ])
+    daily = _daily_rows([
+        {"symbol": AA, "amount": 1_000_000.0},
+        {"symbol": daily_only_sym, "amount": 1_000_000.0},
+    ], DAY)
+    result = minute_caliber.audit_minute_day_vs_daily(df, daily, DAY)
+    assert result["daily_only"] == 1
+    assert result["missing_daily"] == 1
+
+
+def test_audit_other_day_minute_frame_returns_empty_not_whole_frame():
+    df = _raw_day_bars(date(2026, 10, 13))
+    daily = _daily_rows([{"symbol": AA}], DAY)
+    result = minute_caliber.audit_minute_day_vs_daily(df, daily, DAY)
+    assert result["classification"] == "mixed_or_unknown"
+    assert result["reason"] == "empty_minute"
+    assert result["symbols"] == 0
+
+
+def test_audit_other_day_daily_frame_treated_as_missing_anchor():
+    df = _raw_day_bars(DAY)
+    daily = _daily_rows([{"symbol": AA}], date(2026, 10, 13))
+    result = minute_caliber.audit_minute_day_vs_daily(df, daily, DAY)
+    assert result["classification"] == "mixed_or_unknown"
+    assert result["reason"] == "missing_daily_anchor"
+    assert result["missing_daily"] == 1
+
+
+def test_build_scale_map_dedups_duplicate_symbol_date_events():
+    factors = pl.DataFrame({
+        "symbol": [AA, AA, AA],
+        "trade_date": [EX_DATE, EX_DATE, date(2026, 10, 20)],
+        "ex_factor": [EX_FACTOR, EX_FACTOR, 2.0],
+    })
+    # EX_DATE 行重复 2 次: 只能乘一次 1.25 (旧实现会连乘成 1.5625)
+    scales = minute_caliber.build_scale_map_from_factors(
+        factors, QFQ_DAY, cutoff=date(2026, 10, 9),
+    )
+    assert scales[AA] == pytest.approx(EX_FACTOR)
+    # 无 cutoff: 1.25 * 2.0 = 2.5 (旧实现 1.5625 * 2.0 = 3.125)
+    assert minute_caliber.build_scale_map_from_factors(factors, QFQ_DAY)[AA] == pytest.approx(2.5)
+
+
+def test_corrupt_day_sidecar_with_global_marker_marks_conflict(tmp_path, caplog):
+    _write_factors(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
+    day = QFQ_DAY  # 除权日前 → 复权投影 ratio = 0.8, 可直接观测
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    side = minute_adjust.basis_path(tmp_path, day)
+    side.parent.mkdir(parents=True, exist_ok=True)
+    side.write_bytes(b"\xff\xfe not-json")
+
+    with caplog.at_level(logging.WARNING, logger=minute_adjust.logger.name):
+        info = minute_adjust.resolve_day_basis(tmp_path, day)
+    assert info["conflict"] is True
+    assert info["basis"] == "unknown"
+    assert minute_reads_are_adjusted(tmp_path, day) is False
+    repo = KlineRepository(DataStore(tmp_path))
+    out = repo._maybe_adjust_minute(_raw_day_bars(day), "stock")
+    assert out["close"][0] == pytest.approx(10.0)  # fail-safe 拒绝二次复权
+    assert any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+
+ETF = "159001.SZ"
+
+
+def _write_etf_factors(data_dir: Path, rows: list[tuple[str, date, float]]) -> None:
+    d = data_dir / "adj_factor_etf"
+    d.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "symbol": [r[0] for r in rows],
+            "trade_date": [r[1] for r in rows],
+            "ex_factor": [r[2] for r in rows],
+        },
+        schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
+    ).write_parquet(d / "all.parquet")
+
+
+def test_etf_minute_read_guard_uses_etf_minute_root(tmp_path):
+    _write_etf_factors(tmp_path, [(ETF, EX_DATE, EX_FACTOR)])
+    etf_root = tmp_path / "kline_etf_minute"
+    day = QFQ_DAY
+    assert minute_reads_are_adjusted(tmp_path, day) is False  # 股票根未标记
+    minute_adjust.mark_minute_basis_raw(tmp_path, minute_root=etf_root)
+    assert minute_reads_are_adjusted(tmp_path, day, minute_root=etf_root) is True
+
+    repo = KlineRepository(DataStore(tmp_path))
+    projected = repo._maybe_adjust_minute(_raw_day_bars(day, symbol=ETF), "etf")
+    assert projected["close"][0] == pytest.approx(10.0 / EX_FACTOR)  # ETF 根标记生效
+
+    # ETF 冲突 sidecar 写在 kline_etf_minute/.basis, 股票目录不被污染
+    minute_adjust.write_day_basis(
+        tmp_path, day, basis="qfq_as_of_cutoff", source="unit", caliber_ok=True,
+        minute_root=etf_root,
+    )
+    assert (etf_root / ".basis" / f"{day.isoformat()}.json").exists()
+    assert not (tmp_path / "kline_minute" / ".basis").exists()
+    assert minute_adjust.read_day_basis(tmp_path, day) is None
+    assert minute_reads_are_adjusted(tmp_path, day, minute_root=etf_root) is False
+    refused = repo._maybe_adjust_minute(_raw_day_bars(day, symbol=ETF), "etf")
+    assert refused["close"][0] == pytest.approx(10.0)
+    # 股票读取完全不受 ETF 标记/sidecar 影响 (股票根无全局标记 → 原样)
+    stock_out = repo._maybe_adjust_minute(_raw_day_bars(day), "stock")
+    assert stock_out["close"][0] == pytest.approx(10.0)
+
+
+def test_minute_batch_api_etf_uses_etf_minute_root_for_read_and_write(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from app.api import kline as kline_api
+
+    day = date(2026, 12, 18)
+    etf_root = tmp_path / "kline_etf_minute"
+    minute_adjust.mark_minute_basis_raw(tmp_path, minute_root=etf_root)
+    captured: dict = {}
+    live = _raw_day_bars(day, symbol=ETF, close=10.1, amount=1_050_000.0)
+
+    def fake_sync(symbols, **kwargs):
+        captured.update(kwargs)
+        return live
+
+    monkeypatch.setattr(kline_api.kline_sync, "sync_minute_batch", fake_sync)
+    monkeypatch.setattr(
+        kline_api.kline_sync, "_write_minute_partition",
+        lambda df, d: df.height,
+    )
+    monkeypatch.setattr(kline_api, "minute_reads_are_adjusted", lambda *a, **k: False)
+
+    repo = MagicMock()
+    repo.store.data_dir = tmp_path
+    repo.get_etf_symbol_set.return_value = {ETF}
+    repo.get_minute_batch.return_value = pl.DataFrame()
+    repo._write_lock = Lock()
+    capset = MagicMock()
+    capset.has.return_value = True
+    capset.limits.return_value = None
+    request = MagicMock()
+    request.app.state.repo = repo
+    request.app.state.capabilities = capset
+
+    kline_api.get_minute_batch(request, {"symbols": [ETF], "date": day.isoformat()})
+    assert captured.get("raw_basis") is True  # ETF 根标记 → 强制 adjust=none
+    etf_sidecar = minute_adjust.read_day_basis(tmp_path, day, minute_root=etf_root)
+    assert etf_sidecar is not None and etf_sidecar["basis"] == "raw"
+    assert not (tmp_path / "kline_minute" / ".basis").exists()  # 不污染股票目录
+
+
+def _patch_sync_and_persist(
+    monkeypatch, tmp_path, *, latest_dt, frames, write_impl=None,
+):
+    monkeypatch.setattr(kline_sync.preferences, "get_minute_data_provider", lambda: "tickflow")
+    monkeypatch.setattr(kline_sync.preferences, "get_minute_sync_segment_days", lambda: 20)
+    monkeypatch.setattr(kline_sync, "cn_now", lambda: datetime(2026, 12, 18, 15, 5, tzinfo=CN_TZ))
+    monkeypatch.setattr(kline_sync, "_cleanup_null_datetime_minute", lambda repo: None)
+    monkeypatch.setattr(kline_sync, "_migrate_symbol_to_date_partition", lambda repo: None)
+    monkeypatch.setattr(
+        kline_sync, "resolve_limit", lambda *a, **kw: SimpleNamespace(batch=100, rpm=60),
+    )
+    captured: dict = {}
+
+    def fake_sync(symbols, **kwargs):
+        captured.update(kwargs)
+        on_segment = kwargs.get("on_segment")
+        if on_segment is not None:
+            for frame in frames:
+                on_segment(frame)
+            return pl.DataFrame()
+        return pl.concat(frames) if frames else pl.DataFrame()
+
+    monkeypatch.setattr(kline_sync, "sync_minute_batch", fake_sync)
+    written_frames: list[pl.DataFrame] = []
+
+    def default_write(df, d):
+        written_frames.append(df)
+        return df.height
+
+    monkeypatch.setattr(kline_sync, "_write_minute_partition", write_impl or default_write)
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        db=SimpleNamespace(execute=lambda sql: None),
+        _write_lock=Lock(),
+        execute_one=lambda sql: (latest_dt,),
+    )
+    return repo, captured, written_frames
+
+
+def test_sync_and_persist_minute_global_raw_skips_conflict_day(tmp_path, monkeypatch):
+    conflict_day = date(2026, 12, 17)
+    ok_day = date(2026, 12, 18)
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    minute_adjust.write_day_basis(
+        tmp_path, conflict_day, basis="qfq_as_of_cutoff", source="unit", caliber_ok=True,
+    )
+    frames = [
+        _raw_day_bars(conflict_day, close=10.05, amount=1_000_000.0),
+        _raw_day_bars(ok_day, close=10.1, amount=1_050_000.0),
+    ]
+    repo, captured, written_frames = _patch_sync_and_persist(
+        monkeypatch, tmp_path, latest_dt=datetime(2026, 12, 17, 14, 30), frames=frames,
+    )
+    written = kline_sync.sync_and_persist_minute(
+        [AA], repo, SimpleNamespace(has=lambda cap: True), days=5,
+    )
+    assert captured.get("raw_basis") is True
+    written_days = {
+        d for f in written_frames
+        for d in f.select(pl.col("datetime").dt.date()).to_series().to_list()
+    }
+    assert written_days == {ok_day}
+    assert written == frames[1].height
+    assert minute_adjust.read_day_basis(tmp_path, conflict_day)["basis"] == "qfq_as_of_cutoff"
+    assert minute_adjust.read_day_basis(tmp_path, ok_day)["basis"] == "raw"
+
+
+def test_sync_and_persist_minute_skips_sidecar_when_zero_rows_written(tmp_path, monkeypatch):
+    day = date(2026, 12, 18)
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    repo, _captured, _ = _patch_sync_and_persist(
+        monkeypatch, tmp_path,
+        latest_dt=datetime(2026, 12, 17, 14, 30),
+        frames=[_raw_day_bars(day)],
+        write_impl=lambda df, d: 0,
+    )
+    written = kline_sync.sync_and_persist_minute(
+        [AA], repo, SimpleNamespace(has=lambda cap: True), days=5,
+    )
+    assert written == 0
+    assert minute_adjust.read_day_basis(tmp_path, day) is None
+
+
+def test_sync_and_persist_minute_mixed_window_keeps_brand_new_day(tmp_path, monkeypatch):
+    old_day = date(2026, 12, 16)
+    raw_day = date(2026, 12, 17)
+    new_day = date(2026, 12, 18)
+    _write_minute(tmp_path, old_day, _raw_day_bars(old_day))
+    _write_minute(tmp_path, raw_day, _raw_day_bars(raw_day))
+    minute_adjust.write_day_basis(
+        tmp_path, raw_day, basis="raw", source="minute_refresh", caliber_ok=True,
+    )
+    assert minute_adjust.minute_basis_is_raw(tmp_path) is False
+    frames = [_raw_day_bars(old_day), _raw_day_bars(raw_day), _raw_day_bars(new_day)]
+    repo, captured, written_frames = _patch_sync_and_persist(
+        monkeypatch, tmp_path, latest_dt=datetime(2026, 12, 17, 14, 30), frames=frames,
+    )
+    written = kline_sync.sync_and_persist_minute(
+        [AA], repo, SimpleNamespace(has=lambda cap: True), days=5,
+    )
+    assert captured.get("raw_basis") is True
+    written_days = sorted({
+        d for f in written_frames
+        for d in f.select(pl.col("datetime").dt.date()).to_series().to_list()
+    })
+    assert written_days == [raw_day, new_day]  # 已有非 raw 旧分区跳过; 全新日保留
+    assert written == frames[1].height + frames[2].height
+    assert minute_adjust.read_day_basis(tmp_path, new_day)["basis"] == "raw"
+    assert minute_adjust.read_day_basis(tmp_path, old_day) is None
+
+
+def test_push_minute_reads_adjusted_passes_trade_day(tmp_path, monkeypatch):
+    from app.news import push as push_mod
+    from app.services import price_basis
+
+    day = date(2026, 12, 18)
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    minute_adjust.write_day_basis(
+        tmp_path, day, basis="qfq_as_of_cutoff", source="unit", caliber_ok=True,
+    )
+
+    class _Store:
+        data_dir = tmp_path
+
+    class _Repo:
+        store = _Store()
+
+    bars = [
+        {"datetime": datetime(2026, 12, 18, 9, 31), "close": 10.0},
+        {"datetime": datetime(2026, 12, 18, 9, 32), "close": 10.1},
+    ]
+    monkeypatch.setattr(push_mod, "_T_MINUTE_PROBE", None)
+    monkeypatch.setattr(push_mod, "_repo_or_none", lambda: _Repo())
+    monkeypatch.setattr(push_mod, "_minute_frames", lambda repo, symbols, d: {AA: bars})
+    monkeypatch.setattr(
+        push_mod, "_prior_levels", lambda symbols: {AA: {"name": "AA", "prev_close": 10.0}},
+    )
+    monkeypatch.setattr(push_mod, "_processed_stamps", lambda symbol, d: set())
+    monkeypatch.setattr("app.market_time.cn_today", lambda: day)
+
+    seen: list[bool] = []
+    real_prev = price_basis.minute_prev_close
+
+    def spy(prev, **kwargs):
+        seen.append(kwargs.get("reads_adjusted"))
+        return real_prev(prev, **kwargs)
+
+    monkeypatch.setattr(price_basis, "minute_prev_close", spy)
+    found = push_mod._minute_bars_for_symbols([AA])
+    assert len(found) == 1
+    assert seen == [False]  # 全局标记 + 当日冲突 sidecar → 读取未投影
+
+    minute_adjust.write_day_basis(
+        tmp_path, day, basis="raw", source="unit", caliber_ok=True,
+    )
+    seen.clear()
+    push_mod._minute_bars_for_symbols([AA])
+    assert seen == [True]
