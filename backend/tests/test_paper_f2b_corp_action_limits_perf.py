@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json as _stdlib_json
+import math
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -217,6 +218,31 @@ def test_round_trips_corp_action_reverse_split_keeps_total_cost(tmp_path):
     assert rounds[0]["pnl"] == pytest.approx(expected, abs=0.01)
 
 
+def test_round_trips_ignores_non_finite_corp_action_factor(tmp_path):
+    """corp_action factor 为 NaN/inf 时忽略, 不污染批次与 /api/paper/stats (不产 NaN)."""
+    d1, ex, s1 = date(2026, 9, 1), date(2026, 9, 2), date(2026, 9, 3)
+    _cap(tmp_path)
+    buy_fee = paper.buy_fee(1000, 20.0, paper.DEFAULT_COMMISSION_PCT)
+    sell_fee = paper.sell_fee(1000, 21.0, paper.DEFAULT_COMMISSION_PCT, paper.DEFAULT_STAMP_TAX_PCT)
+    paper._append_fill(tmp_path, _fill_row(1, d1, "buy", 1000, 20.0, buy_fee))
+    for seq, bad in ((2, float("nan")), (3, float("inf")), (4, float("-inf"))):
+        row = _corp_row(seq, ex, 1.0)
+        row["factor"] = bad
+        paper._append_fill(tmp_path, row)
+    paper._append_fill(tmp_path, _fill_row(5, s1, "sell", 1000, 21.0, sell_fee))
+
+    rounds = paper.round_trips(tmp_path)
+    assert len(rounds) == 1
+    r = rounds[0]
+    assert r["qty"] == 1000
+    expected_pnl = 1000 * 21.0 - sell_fee - (1000 * 20.0 + buy_fee)
+    assert math.isfinite(r["pnl"])
+    assert r["pnl"] == pytest.approx(expected_pnl, abs=0.01)
+    st = paper.stats(tmp_path)
+    assert math.isfinite(st["realized_pnl"])
+    assert st["realized_pnl"] == pytest.approx(expected_pnl, abs=0.01)
+
+
 # ── P2-1: 涨跌停口径统一 app.price_limits ────────────────
 def test_limit_pct_stock_board_authority():
     # 北交所全号段 30%: 43/83/87/92 旧段 + 82x/88x 新段
@@ -377,6 +403,42 @@ def test_read_daily_bar_and_prev_close_scan_single_partition(tmp_path, monkeypat
     assert calls == []
 
 
+def test_prev_close_backtracks_past_suspended_partition(tmp_path, monkeypatch):
+    """停牌复牌首日: 最近分区无该股 (聚合空帧) 时必须继续向更早分区回溯."""
+    t0, t1, t2 = DAY - timedelta(days=2), DAY - timedelta(days=1), DAY
+    _write_daily_rows(tmp_path, SYM, [(t0, 10.0, 10.0), (t2, 11.0, 11.0)])
+    _write_daily_rows(tmp_path, "000001.SZ", [(t0, 5.0, 5.0), (t1, 5.5, 5.5), (t2, 6.0, 6.0)])
+
+    calls = _spy_scan_parquet(monkeypatch)
+    assert paper._prev_close(tmp_path, SYM, "stock", t2.isoformat()) == pytest.approx(10.0)
+    assert len(calls) == 2
+    assert f"date={t1.isoformat()}" in calls[0] and "**" not in calls[0]
+    assert f"date={t0.isoformat()}" in calls[1] and "**" not in calls[1]
+
+    # 正常未停牌股仍只扫最近 1 个分区
+    calls.clear()
+    assert paper._prev_close(tmp_path, "000001.SZ", "stock", t2.isoformat()) == pytest.approx(5.5)
+    assert len(calls) == 1
+    assert f"date={t1.isoformat()}" in calls[0] and "**" not in calls[0]
+
+
+def test_latest_close_prices_prunes_partitions_and_stops_when_all_found(tmp_path, monkeypatch):
+    """50 个分区 + 最早分区损坏: 倒序只扫最近分区, 停牌股自动回退前一日, 找齐即停."""
+    days = [DAY - timedelta(days=49 - i) for i in range(50)]
+    rows = [(d, 10.0 + i, 10.0 + i) for i, d in enumerate(days)]
+    _write_daily_rows(tmp_path, SYM, rows)
+    _write_daily_rows(tmp_path, "000001.SZ", [(days[-2], 5.0, 5.0)])
+    (tmp_path / "kline_daily" / f"date={days[0].isoformat()}" / "part.parquet").write_bytes(b"bad-parquet")
+
+    calls = _spy_scan_parquet(monkeypatch)
+    prices = paper.latest_close_prices(tmp_path, {SYM: "stock", "000001.SZ": "stock"})
+    assert prices == pytest.approx({SYM: rows[-1][2], "000001.SZ": 5.0})
+    assert len(calls) == 2
+    assert f"date={days[-1].isoformat()}" in calls[0]
+    assert f"date={days[-2].isoformat()}" in calls[1]
+    assert all("**" not in c for c in calls)
+
+
 def test_daily_reader_falls_back_for_flat_layout(tmp_path):
     """非 date= 分区布局 (平铺 parquet) 安全回退全量 scan, 行为不变."""
     base = tmp_path / "kline_daily"
@@ -398,6 +460,7 @@ def test_daily_reader_falls_back_for_flat_layout(tmp_path):
     assert bar["open"] == pytest.approx(10.2)
     assert bar["close"] == pytest.approx(10.5)
     assert paper._prev_close(tmp_path, SYM, "stock", DAY.isoformat()) == pytest.approx(10.0)
+    assert paper.latest_close_prices(tmp_path, {SYM: "stock"}) == pytest.approx({SYM: 10.5})
 
 
 def test_index_close_uses_exact_partition(tmp_path, monkeypatch):

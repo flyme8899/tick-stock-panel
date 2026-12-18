@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -951,8 +952,10 @@ def latest_close_prices(
 ) -> dict[str, float]:
     """批量读取各标的最近一日 raw close (定版口径估值用)。
 
-    每类资产仅扫一次日K目录; 缺行情、缺收盘价或收盘价非正的标的不入表，
-    调用方按成本价保守兜底。不做 TTL 缓存，避免盘中快照口径被冻住。
+    分区布局按日期倒序只读最近分区, 全部标的找齐后立即停止 (停牌股自动
+    继续向更早分区回溯); 非分区 (平铺 parquet) 布局安全回退全量 scan。
+    缺行情、缺收盘价或收盘价非正的标的不入表，调用方按成本价保守兜底。
+    不做 TTL 缓存，避免盘中快照口径被冻住。
     """
     pairs = list(symbols.items()) if isinstance(symbols, dict) else list(symbols)
     by_asset: dict[str, list[str]] = {}
@@ -966,9 +969,39 @@ def latest_close_prices(
         if not base.exists():
             continue
         uniq = sorted(set(syms))
+        partitions = _daily_partitions(base)
+        if partitions is not None:
+            remaining = set(uniq)
+            for _part_day, part_path in reversed(partitions):
+                if not remaining:
+                    break
+                try:
+                    df = (
+                        pl.scan_parquet(part_path.as_posix())
+                        .filter(pl.col("symbol").is_in(sorted(remaining)))
+                        .select(["symbol", "date", "close"])
+                        .sort(["symbol", "date"])
+                        .group_by("symbol")
+                        .agg(pl.col("close").drop_nulls().last().alias("close"))
+                        .collect()
+                    )
+                except Exception as e:  # noqa: BLE001 — 估值降级成本价, 不阻断账户接口
+                    logger.warning("paper latest_close_prices partition failed (%s): %s", part_path, e)
+                    continue
+                for row in df.iter_rows(named=True):
+                    close = row.get("close")
+                    if close is None:
+                        continue
+                    sym = str(row["symbol"])
+                    if sym not in remaining:
+                        continue
+                    remaining.discard(sym)
+                    if float(close) > 0:
+                        out[sym] = float(close)
+            continue
         try:
             df = (
-                pl.scan_parquet((base / "**" / "*.parquet").as_posix())
+                pl.scan_parquet(_daily_scan_source(base))
                 .filter(pl.col("symbol").is_in(uniq))
                 .select(["symbol", "date", "close"])
                 .sort(["symbol", "date"])
@@ -1048,31 +1081,36 @@ def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float
     if not base.exists():
         return None
     partitions = _daily_partitions(base)
+    cutoff = _date.fromisoformat(day)
     try:
         if partitions is None:
             df = (
                 pl.scan_parquet(_daily_scan_source(base))
-                .filter((pl.col("symbol") == symbol) & (pl.col("date") < _date.fromisoformat(day)))
+                .filter((pl.col("symbol") == symbol) & (pl.col("date") < cutoff))
                 .sort("date")
-                .select(pl.col("close").last())
+                .select("close")
                 .collect()
             )
-            if df.is_empty() or df["close"][0] is None:
+            if df.is_empty():
                 return None
-            return float(df["close"][0])
-        # 分区布局: 从新到旧只读命中的最近分区 (正常只需 1 个分区)
+            last = df["close"][-1]
+            return None if last is None else float(last)
+        # 分区布局: 从新到旧只读命中的最近分区 (正常只需 1 个分区);
+        # 停牌分区无该股时继续向更早分区回溯 (不能用聚合 .last() 的空帧误判命中)
         for part_day, part_path in reversed(partitions):
             if part_day >= day:
                 continue
             df = (
                 pl.scan_parquet(part_path.as_posix())
-                .filter((pl.col("symbol") == symbol) & (pl.col("date") < _date.fromisoformat(day)))
+                .filter((pl.col("symbol") == symbol) & (pl.col("date") < cutoff))
                 .sort("date")
-                .select(pl.col("close").last())
+                .select("close")
                 .collect()
             )
             if not df.is_empty():
-                return None if df["close"][0] is None else float(df["close"][0])
+                last = df["close"][-1]
+                if last is not None:
+                    return float(last)
         return None
     except Exception as e:
         logger.warning("paper prev_close failed %s: %s", symbol, e)
@@ -1363,7 +1401,7 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
                 factor = float(f.get("factor", 0))
             except (TypeError, ValueError):
                 continue
-            if not pool or factor <= 0:
+            if not pool or not math.isfinite(factor) or factor <= 0:
                 continue
             for lot in pool:
                 lot["qty"] = round(lot["qty"] * factor, 6)
@@ -1395,7 +1433,7 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
             })
             lot["qty"] -= take
             lot["cost"] -= cost_part
-            if lot["qty"] <= 0:
+            if lot["qty"] <= 1e-9:
                 pool.pop(0)
             remain -= take
     return rounds
