@@ -35,6 +35,16 @@ logger = logging.getLogger(__name__)
 # 支持的资产类型 (与挖掘 availability 的 asset_type 口径一致)。
 ASSET_TYPES = ("stock", "etf", "index")
 
+
+def _day_end(day: date) -> datetime:
+    """窗口右端取边界日 23:59:59.999999 (北京墙钟 naive), 覆盖完整交易日。
+
+    传边界日 00:00 会经 ``kline_sync._datetime_to_ms`` 变成当天 00:00+08,
+    把边界日当天的日K/除权事件挡在区间外(与盘后管道 P1-1 同源)。
+    """
+    return datetime.combine(day, datetime.max.time())
+
+
 # 资产类型 → 日K/enriched 分区目录名, 用于统计扩展后的天数。
 _ASSET_DIRS = {
     "stock": ("kline_daily", "kline_daily_enriched"),
@@ -208,7 +218,7 @@ def _extend_stock(
     written_daily = kline_sync.sync_and_persist_daily_batch(
         universe, repo, capset,
         start_date=datetime.combine(new_start, datetime.min.time()),
-        end_date=datetime.combine(earliest, datetime.min.time()),
+        end_date=_day_end(earliest),
         on_chunk_done=_daily_chunk,
     )
     emit("extend_history", 45, f"日K 完成,写入 {written_daily} 行")
@@ -219,7 +229,7 @@ def _extend_stock(
     # 4. 拉除权因子 (新范围)
     written_adj = 0
     adj_start = datetime.combine(new_start, datetime.min.time())
-    adj_end = datetime.combine(today, datetime.min.time())
+    adj_end = _day_end(today)
     adj_start_str = new_start.strftime("%Y-%m-%d")
     adj_end_str = today.strftime("%Y-%m-%d")
 
@@ -301,7 +311,7 @@ def _extend_index_or_etf(
              f"{label}日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
 
     start_dt = datetime.combine(new_start, datetime.min.time())
-    end_dt = datetime.combine(earliest, datetime.min.time())
+    end_dt = _day_end(earliest)
 
     if asset_type == "etf":
         written_daily = index_sync.sync_and_persist_etf_daily(

@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import polars as pl
@@ -33,6 +33,42 @@ from app.tickflow.pools import DEMO_SYMBOLS, get_pool
 from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
+
+
+# 日K批量健康门槛 (P1-2): 正常停牌/退市只占全市场少数(几十只, ~1%), 上游 503
+# 成片失败时零行比例骤升(2026-12-17 实测 770/5931≈13%)。超过 5% 且至少 20 只
+# 零行才判异常, 避免把正常停牌或小标的池里的个别停牌误报为管道失败。
+DAILY_ZERO_ROW_RATIO_MAX = 0.05
+DAILY_ZERO_ROW_MIN_COUNT = 20
+
+
+def _daily_window_end(day: date) -> datetime:
+    """日K批量窗口右端: 当日 23:59:59.999999 (北京墙钟 naive)。
+
+    旧实现传 ``combine(today, min.time())`` = 当天 00:00, 经
+    ``kline_sync._datetime_to_ms`` 变成当天 00:00+08 的毫秒戳; 上游日线
+    时间戳落在当日盘中, 晚于该右端 → 最新交易日日K永远拉不到(滞后 1 天)。
+    取当日末尾既覆盖完整交易日, 又不越界到明天(不请求未来日期数据)。
+    """
+    return datetime.combine(day, datetime.max.time())
+
+
+def _daily_batch_health_error(
+    *, total: int, zero_rows: int, failed_chunks: int, failed_symbols: int,
+) -> str | None:
+    """日K批量结果健康判定: 分块请求失败或零行比例异常 → 返回错误描述。"""
+    details: list[str] = []
+    if failed_chunks > 0:
+        details.append(f"{failed_chunks} 个分块上游请求失败(涉及 {failed_symbols} 只)")
+    if total > 0 and zero_rows >= DAILY_ZERO_ROW_MIN_COUNT:
+        ratio = zero_rows / total
+        if ratio > DAILY_ZERO_ROW_RATIO_MAX:
+            details.append(
+                f"{zero_rows}/{total} 只入库 0 行 ({ratio:.1%} > {DAILY_ZERO_ROW_RATIO_MAX:.0%})"
+            )
+    if not details:
+        return None
+    return "日K批量同步不完整: " + "; ".join(details)
 
 
 def _refresh_candle_patterns(data_dir: Path) -> None:
@@ -279,6 +315,10 @@ def run_now(
     # 日K范围拉取的起点(分支3补缺口/分支4首次/数据修正); 实时增量/跳过时为 None。
     # 供 Step 1.5 除权因子回溯范围对齐: 范围拉取→用日K范围, 非范围→最近N天兜底。
     daily_range_start: _date | None = None
+    # 本轮日K批量的健康采集 (P1-2): 零行标的与失败分块分别上报, 分支结束后统一判定。
+    daily_zero_rows: list[str] = []
+    daily_failed_symbols: list[str] = []
+    daily_failed_chunks: list[int] = []
 
     # A 股日K拉取开关(默认开);关闭时跳过日K同步,保留已有数据。
     # 数据修正(override_start_date)时即使关闭开关也强制拉取 — 修正就是来补数据的。
@@ -299,8 +339,11 @@ def run_now(
         written_daily = kline_sync.sync_and_persist_daily_batch(
             universe, repo, capset,
             start_date=_dt.combine(start_date, _dt.min.time()),
-            end_date=_dt.combine(today, _dt.min.time()),
+            end_date=_daily_window_end(today),
             on_chunk_done=_daily_chunk_progress,
+            zero_row_out=daily_zero_rows,
+            failed_out=daily_failed_symbols,
+            failed_chunks_out=daily_failed_chunks,
         )
         gap_days = (today - start_date).days
         new_daily_days = gap_days
@@ -340,8 +383,11 @@ def run_now(
         written_daily = kline_sync.sync_and_persist_daily_batch(
             universe, repo, capset,
             start_date=_dt.combine(start_date, _dt.min.time()),
-            end_date=_dt.combine(today, _dt.min.time()),
+            end_date=_daily_window_end(today),
             on_chunk_done=_daily_chunk_progress,
+            zero_row_out=daily_zero_rows,
+            failed_out=daily_failed_symbols,
+            failed_chunks_out=daily_failed_chunks,
         )
         gap_days = (today - start_date).days
         new_daily_days = gap_days
@@ -360,12 +406,25 @@ def run_now(
         written_daily = kline_sync.sync_and_persist_daily_batch(
             universe, repo, capset,
             start_date=_dt.combine(start_date, _dt.min.time()),
-            end_date=_dt.combine(today, _dt.min.time()),
+            end_date=_daily_window_end(today),
             on_chunk_done=_daily_chunk_progress,
+            zero_row_out=daily_zero_rows,
+            failed_out=daily_failed_symbols,
+            failed_chunks_out=daily_failed_chunks,
         )
         new_daily_days = 365
         emit("sync_daily", 45, "日K 完成")
         logger.info("sync_daily: [%s ~ %s] done", start_date, today)
+    if pull_a_share or override_start_date is not None:
+        health_error = _daily_batch_health_error(
+            total=len(universe),
+            zero_rows=len(daily_zero_rows),
+            failed_chunks=len(daily_failed_chunks),
+            failed_symbols=len(daily_failed_symbols),
+        )
+        if health_error:
+            logger.warning("sync_daily: %s", health_error)
+            stage_errors.append(health_error)
     invalidate_data_cache("daily")
 
     # 完整性修复时删除股票 enriched 的坏分区: 增量重算只算 enriched 里不存在
@@ -591,13 +650,19 @@ def run_now(
                     emit("sync_index", 88, f"指数日K批次 {cur}/{tot}",
                          stage_pct=int(100 * cur / tot) if tot else 100, skip_log=cur < tot)
 
+                index_failed_chunks: list[int] = []
                 written_index_daily = index_sync.sync_and_persist_index_daily(
                     repo,
                     capset,
                     start_date=_dt.combine(index_start, _dt.min.time()),
-                    end_date=_dt.combine(today, _dt.min.time()),
+                    end_date=_daily_window_end(today),
                     on_chunk_done=_index_chunk,
+                    failed_chunks_out=index_failed_chunks,
                 )
+                if index_failed_chunks:
+                    msg = f"指数日K批量同步不完整: {len(index_failed_chunks)} 个分块上游请求失败"
+                    logger.warning("%s", msg)
+                    stage_errors.append(msg)
                 emit("sync_index", 88, f"指数日K完成,{written_index_daily} 行")
                 invalidate_data_cache("index_instruments")
                 invalidate_data_cache("index_daily")
@@ -647,13 +712,19 @@ def run_now(
                     emit("sync_index", 88, f"ETF 日K批次 {cur}/{tot}",
                          stage_pct=int(100 * cur / tot) if tot else 100, skip_log=cur < tot)
 
+                etf_failed_chunks: list[int] = []
                 written_etf_daily = index_sync.sync_and_persist_etf_daily(
                     repo,
                     capset,
                     start_date=_dt.combine(etf_start, _dt.min.time()),
-                    end_date=_dt.combine(today, _dt.min.time()),
+                    end_date=_daily_window_end(today),
                     on_chunk_done=_etf_chunk,
+                    failed_chunks_out=etf_failed_chunks,
                 )
+                if etf_failed_chunks:
+                    msg = f"ETF 日K批量同步不完整: {len(etf_failed_chunks)} 个分块上游请求失败"
+                    logger.warning("%s", msg)
+                    stage_errors.append(msg)
                 emit("sync_index", 88, f"ETF 日K完成,{written_etf_daily} 行")
                 invalidate_data_cache("etf_instruments")
                 invalidate_data_cache("etf_daily")

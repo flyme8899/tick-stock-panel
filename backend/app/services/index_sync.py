@@ -198,12 +198,14 @@ def sync_and_persist_index_daily(
     end_date: datetime | None = None,
     symbols_override: list[str] | None = None,
     on_chunk_done: Callable[[int, int], None] | None = None,
+    failed_chunks_out: list[int] | None = None,
 ) -> int:
     """同步指数/ETF 日K到独立 parquet,并计算 enriched。
 
     symbols_override 非空时,只拉这些代码(跳过 instruments 表),用于自定义范围。
     否则取 index_instruments 表全量(指数+ETF 合并存储)。
     on_chunk_done(current, total) 每个批次完成后回调。
+    failed_chunks_out: 可选出参。分块请求重试耗尽仍失败的分块序号(1-based)。
     """
     if not capset.has(Cap.KLINE_DAILY_BATCH):
         return 0
@@ -232,14 +234,23 @@ def sync_and_persist_index_daily(
     chunks = chunked(symbols, batch_size)
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, limit.rpm)
+        chunk_failed: list[str] = []
         raw = kline_sync.sync_daily_batch(
             chunk,
             count=count,
             batch_size=None,
             start_time=start_time,
             end_time=end_time,
+            failed_out=chunk_failed,
         )
+        if chunk_failed:
+            logger.warning("指数日K分块请求失败: chunk %d/%d, %d 只未获取",
+                           i + 1, len(chunks), len(chunk_failed))
+            if failed_chunks_out is not None:
+                failed_chunks_out.append(i + 1)
         if raw.is_empty():
+            if on_chunk_done:
+                on_chunk_done(i + 1, len(chunks))
             continue
 
         repo.append_index_daily(raw)
@@ -361,9 +372,11 @@ def sync_and_persist_etf_daily(
     end_date: datetime | None = None,
     symbols_override: list[str] | None = None,
     on_chunk_done: Callable[[int, int], None] | None = None,
+    failed_chunks_out: list[int] | None = None,
 ) -> int:
     """同步 ETF 日K到独立 kline_etf_* parquet,并计算 ETF enriched。
     on_chunk_done(current, total) 每个批次完成后回调。
+    failed_chunks_out: 可选出参。分块请求重试耗尽仍失败的分块序号(1-based)。
     """
     if not capset.has(Cap.KLINE_DAILY_BATCH):
         return 0
@@ -392,14 +405,23 @@ def sync_and_persist_etf_daily(
     factors = _load_etf_factors(repo)
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, limit.rpm)
+        chunk_failed: list[str] = []
         raw = kline_sync.sync_daily_batch(
             chunk,
             count=count,
             batch_size=None,
             start_time=start_time,
             end_time=end_time,
+            failed_out=chunk_failed,
         )
+        if chunk_failed:
+            logger.warning("ETF 日K分块请求失败: chunk %d/%d, %d 只未获取",
+                           i + 1, len(chunks), len(chunk_failed))
+            if failed_chunks_out is not None:
+                failed_chunks_out.append(i + 1)
         if raw.is_empty():
+            if on_chunk_done:
+                on_chunk_done(i + 1, len(chunks))
             continue
 
         repo.append_etf_daily(raw)

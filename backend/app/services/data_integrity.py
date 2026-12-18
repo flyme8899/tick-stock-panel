@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import statistics
 import threading
 import time
 from collections.abc import Iterable
@@ -46,6 +47,13 @@ AUTO_REPAIR_MAX_LAG_DAYS = 5
 # 参与检测的日K族表 (实时 flush 会写这三族的 daily/enriched)
 _DAILY_TABLES = ("kline_daily", "kline_etf_daily", "kline_index_daily")
 
+# 单日行数骤降判据 (P1-2): 某日分区总行数较近期基准中位数明显偏低 = 批量拉取缺股
+# (2026-12-16 实测 5,159 vs 5,501)。正常停牌/退市只占全市场少数(几十只, ~1%),
+# 相对阈值 5% + 绝对少 ≥20 行: 兼顾指数/ETF 小表, 不把正常波动几十只误报。
+SHRUNK_ROW_RATIO = 0.05
+SHRUNK_MIN_MISSING_ROWS = 20
+SHRUNK_BASELINE_DAYS = 10
+
 # 表 → 资产族 (用于管道/修复侧按族取起点)
 TABLE_FAMILY = {
     "kline_daily": "stock",
@@ -58,7 +66,7 @@ TABLE_FAMILY = {
 class IntegrityIssue:
     day: date
     table: str
-    kind: str  # "snapshot"=盘中快照 | "missing"=分区缺失
+    kind: str  # "snapshot"=盘中快照 | "missing"=分区缺失 | "shrunken"=单日行数骤降
 
 
 def _quote_ts_max_ms(part_dir: Path) -> int | None:
@@ -99,6 +107,51 @@ def _quote_ts_max_ms(part_dir: Path) -> int | None:
             logger.debug("quote_ts scan skipped %s: %s", path, e)
     values = [v for v in candidates if v is not None]
     return max(values) if values else None
+
+
+def _partition_row_count(part_dir: Path) -> int | None:
+    """读单个日期分区的总行数 (parquet 元数据 num_rows, 不解压数据页)。"""
+    import pyarrow.parquet as pq
+
+    files = sorted(part_dir.glob("*.parquet"))
+    if not files:
+        return None
+    total = 0
+    for path in files:
+        try:
+            total += int(pq.read_metadata(path).num_rows)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("row count scan skipped %s: %s", path, e)
+            return None
+    return total
+
+
+def _recent_row_counts(base: Path, existing: set[date], today: date) -> dict[date, int]:
+    """近期(今天之前最近 N 个)已存在分区的总行数, 供单日行数骤降比较。"""
+    days = sorted((d for d in existing if d < today), reverse=True)[:SHRUNK_BASELINE_DAYS]
+    counts: dict[date, int] = {}
+    for d in days:
+        n = _partition_row_count(base / f"date={d.isoformat()}")
+        if n is not None:
+            counts[d] = n
+    return counts
+
+
+def _is_shrunken_row_count(day: date, counts: dict[date, int]) -> bool:
+    """该日总行数是否较近期基准中位数骤降 (单日成片缺股)。"""
+    count = counts.get(day)
+    if count is None:
+        return False
+    baseline = [n for d, n in counts.items() if d != day and n > 0]
+    if not baseline:
+        return False
+    median = statistics.median(baseline)
+    if median <= 0:
+        return False
+    return (
+        median - count >= SHRUNK_MIN_MISSING_ROWS
+        and count < median * (1 - SHRUNK_ROW_RATIO)
+    )
 
 
 def _is_snapshot(day: date, quote_ts_ms: int | None) -> bool:
@@ -255,6 +308,8 @@ def scan_recent_integrity(
         if latest is None or latest < window_start:
             continue
 
+        row_counts = _recent_row_counts(base, existing, today)
+
         for day in _candidate_days(today, lookback_days):
             if day not in existing:
                 # 只报"尾部缺口": 晚于本地最新分区的缺失日。
@@ -266,6 +321,8 @@ def scan_recent_integrity(
             quote_ts = _quote_ts_max_ms(part_dir)
             if _partition_is_snapshot(day, part_dir, quote_ts):
                 issues.append(IntegrityIssue(day=day, table=table, kind="snapshot"))
+            if _is_shrunken_row_count(day, row_counts):
+                issues.append(IntegrityIssue(day=day, table=table, kind="shrunken"))
 
     issues.sort(key=lambda i: (i.day, i.table))
     return issues
@@ -326,7 +383,14 @@ def describe_issues(issues: list[IntegrityIssue]) -> str:
     days = sorted({i.day for i in issues})
     day_text = "、".join(d.isoformat() for d in days)
     kinds = {i.kind for i in issues}
-    reason = "停机前的盘中快照" if "snapshot" in kinds else "缺失"
+    reasons: list[str] = []
+    if "snapshot" in kinds:
+        reasons.append("停机前的盘中快照")
+    if "shrunken" in kinds:
+        reasons.append("单日行数残缺")
+    if "missing" in kinds:
+        reasons.append("缺失")
+    reason = "、".join(reasons) if reasons else "异常"
     return f"{day_text} 的数据为{reason}"
 
 

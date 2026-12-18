@@ -595,7 +595,9 @@ def test_pipeline_self_heals_snapshot_day(tmp_path, monkeypatch):
     monkeypatch.setattr(instrument_sync, "sync_instruments", lambda data_dir: 0)
     batch_calls: list[dict] = []
 
-    def _fake_batch(universe, repo, capset, start_date=None, end_date=None, on_chunk_done=None):
+    def _fake_batch(
+        universe, repo, capset, start_date=None, end_date=None, on_chunk_done=None, **kwargs
+    ):
         batch_calls.append({
             "start": start_date.date() if hasattr(start_date, "date") else start_date,
             "end": end_date.date() if hasattr(end_date, "date") else end_date,
@@ -752,3 +754,46 @@ def test_scan_no_false_missing_when_etf_lags_over_holiday(tmp_path, monkeypatch)
     for day in (date(2026, 9, 22), date(2026, 9, 23), date(2026, 9, 24)):
         _write_daily_partition(tmp_path, "kline_etf_daily", day, None)
     assert scan_recent_integrity(tmp_path, today=date(2026, 9, 28)) == []
+
+
+# ── 单日行数骤降 (P1-2: 批量 503 静默缺股) ──────────────────────────────
+
+# 2026-08-21(周五) 扫描日: 候选日=08-20/19/18/17/14, 无"晚于最新分区"的尾部缺失
+_DROP_TODAY = date(2026, 8, 21)
+_DROP_D1, _DROP_D2, _DROP_D3 = date(2026, 8, 18), date(2026, 8, 19), date(2026, 8, 20)
+
+
+def _write_daily_rows(root, day: date, n: int, table: str = "kline_daily") -> None:
+    part = root / table / f"date={day.isoformat()}"
+    part.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": [f"{600000 + i:06d}.SH" for i in range(n)],
+        "date": [day] * n,
+        "open": [10.0] * n, "high": [10.1] * n, "low": [9.9] * n,
+        "close": [10.0] * n, "volume": [100.0] * n, "amount": [1000.0] * n,
+        "quote_ts": [None] * n,
+    }).write_parquet(part / "part.parquet")
+
+
+def test_single_day_row_drop_flagged_as_incomplete(tmp_path):
+    """某日仅 5,150 行而相邻日 5,500 行 (12-16 实测 5,159 vs 5,501) → 检出残缺分区。"""
+    _write_daily_rows(tmp_path, _DROP_D1, 5500)
+    _write_daily_rows(tmp_path, _DROP_D2, 5150)
+    _write_daily_rows(tmp_path, _DROP_D3, 5500)
+
+    issues = scan_recent_integrity(tmp_path, today=_DROP_TODAY)
+
+    assert [(i.day, i.table, i.kind) for i in issues] == [
+        (_DROP_D2, "kline_daily", "shrunken"),
+    ]
+    assert earliest_issue_day(issues, ("kline_daily",)) == _DROP_D2
+    assert "残缺" in di.describe_issues(issues)
+
+
+def test_small_normal_row_dip_not_flagged(tmp_path):
+    """正常交易日波动 (5,500→5,480, 少 20 只停牌) 不得误报残缺。"""
+    _write_daily_rows(tmp_path, _DROP_D1, 5500)
+    _write_daily_rows(tmp_path, _DROP_D2, 5480)
+    _write_daily_rows(tmp_path, _DROP_D3, 5500)
+
+    assert scan_recent_integrity(tmp_path, today=_DROP_TODAY) == []
