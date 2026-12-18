@@ -221,9 +221,15 @@ def install(
     with _lock:
         if _depth == 0:
             _original = requests.sessions.Session.request
-            _limiter = None if timeout_only else (limiter or get_limiter())
-            _ths_pacer = None if timeout_only else _make_ths_pacer(_limiter)
             requests.sessions.Session.request = _patched  # type: ignore[method-assign]
+        # ``timeout_only`` 只影响当前线程的模式栈，不碰共享限流器。晚到的 gated
+        # 线程即使遇到 ``_depth > 0`` 也必须把共用 limiter / 同花顺 pacer 建起来，
+        # 否则先进入的 timeout_only 线程会让并发线程的限流全部失效。
+        if not timeout_only and _limiter is None:
+            resolved = limiter or get_limiter()
+            if resolved is not None:
+                _limiter = resolved
+                _ths_pacer = _make_ths_pacer(resolved)
         _depth += 1
     _set_thread_depth(_thread_depth() + 1)
     _push_mode(timeout_only, stop)

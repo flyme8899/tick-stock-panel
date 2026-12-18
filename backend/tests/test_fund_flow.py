@@ -397,12 +397,21 @@ def test_heartbeat_never_goes_backwards(tmp_path) -> None:
     store.set_heartbeat_clock(lambda: later)
     try:
         store.touch_heartbeat(tmp_path, deferred=None)
-        assert store.load_state(tmp_path)["kinds"]["_scheduler"]["updated_at"] == "2026-10-13T17:36:00"
+        assert (
+            store.load_state(tmp_path)["kinds"]["_scheduler"]["updated_at"]
+            == "2026-10-13T17:36:00+08:00"
+        )
         # 换成一个更旧的时钟（模拟陈旧快照写回），不该倒退。
         store.set_heartbeat_clock(lambda: earlier)
         store.touch_heartbeat(tmp_path, deferred=None)
-        assert store.load_state(tmp_path)["kinds"]["_scheduler"]["updated_at"] == "2026-10-13T17:36:00"
-        assert store.load_state(tmp_path)["kinds"]["_scheduler"]["updated_at"] != earlier.isoformat()
+        assert (
+            store.load_state(tmp_path)["kinds"]["_scheduler"]["updated_at"]
+            == "2026-10-13T17:36:00+08:00"
+        )
+        assert (
+            store.load_state(tmp_path)["kinds"]["_scheduler"]["updated_at"]
+            != "2026-10-13T15:42:46+08:00"
+        )
     finally:
         store.set_heartbeat_clock(None)
 

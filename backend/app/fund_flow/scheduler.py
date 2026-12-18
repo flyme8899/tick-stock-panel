@@ -474,14 +474,15 @@ class FundFlowWorker:
         self._intraday_generation = 0
         # 板块盘中快照：独立 daemon worker，单飞，不自动重启孤儿线程。
         self._sector_thread: threading.Thread | None = None
+        self._sector_task: str | None = None
         self._sector_started_at: float | None = None
         self._sector_timed_out = False
         self._sector_generation = 0
         self._sector_cancel = threading.Event()
-        self._sector_abandoned = 0
-        self._sector_abandoned_day: str | None = None
-        self._sector_disabled_day: str | None = None
-        self._sector_disabled_warned_day: str | None = None
+        self._sector_abandoned: dict[str, int] = {}
+        self._sector_abandoned_day: dict[str, str] = {}
+        self._sector_disabled_day: dict[str, str] = {}
+        self._sector_disabled_warned_day: dict[str, str] = {}
         self._sector_last_outcome: str | None = None
 
     def _defer_allowed(self, now: datetime) -> tuple[bool, str | None]:
@@ -645,7 +646,10 @@ class FundFlowWorker:
         ordered = list(planned)
         if detach_intraday:
             # 先把慢任务丢出去，后面的通用任务不用等分页 / 板块结束。
-            detached = [name for name in ("stock_intraday", "sector_intraday") if name in ordered]
+            detached = [
+                name for name in ("stock_intraday", "sector_intraday", "sector_close")
+                if name in ordered
+            ]
             if detached:
                 ordered = [*detached, *[name for name in ordered if name not in detached]]
         for name in ordered:
@@ -661,19 +665,20 @@ class FundFlowWorker:
                 )
                 ran.append(name)
                 continue
-            if name == "sector_intraday" and detach_intraday:
+            if name in {"sector_intraday", "sector_close"} and detach_intraday:
                 day = now.date().isoformat()
-                if self._sector_disabled_day == day:
-                    if self._sector_disabled_warned_day != day:
-                        logger.warning("板块盘中资金流 %s 已达超时上限，当天停用不再投递", day)
-                        self._sector_disabled_warned_day = day
+                if self._sector_disabled_day.get(name) == day:
+                    if self._sector_disabled_warned_day.get(name) != day:
+                        logger.warning("板块 %s %s 已达超时上限，当天停用不再投递", name, day)
+                        self._sector_disabled_warned_day[name] = day
                     continue
                 if self._sector_running():
-                    logger.info("板块盘中资金流仍在拉取，本轮不重复启动")
+                    logger.info("板块 %s 仍在拉取，本轮不重复启动", name)
                     continue
                 self._mark_attempt(data_dir, name, now)
-                self._spawn_sector_intraday(
+                self._spawn_sector_snapshot(
                     data_dir, now, clients, trading=trading, known_days=known,
+                    task=name, snapshot="intraday" if name == "sector_intraday" else "close",
                 )
                 ran.append(name)
                 continue
@@ -745,7 +750,7 @@ class FundFlowWorker:
         return {
             "busy": busy,
             "elapsed_s": elapsed,
-            "abandoned": self._sector_abandoned,
+            "abandoned": self._sector_abandoned.get("sector_intraday", 0),
             "last_outcome": self._sector_last_outcome,
         }
 
@@ -755,6 +760,7 @@ class FundFlowWorker:
         now: datetime,
         outcome: str,
         *,
+        task: str = "sector_intraday",
         success: bool = False,
         error: str | None = None,
     ) -> None:
@@ -764,7 +770,7 @@ class FundFlowWorker:
             fields["last_success_at"] = now.isoformat(timespec="seconds")
         if error:
             fields["last_error"] = error[:300]
-        store.update_kind_state(data_dir, "sector_intraday", **fields)
+        store.update_kind_state(data_dir, task, **fields)
 
     def _reap_sector(self, data_dir: Path, now: datetime) -> None:
         """检查板块 worker：退出就清位；超过硬 deadline 只记一次 timeout。"""
@@ -786,37 +792,41 @@ class FundFlowWorker:
         # 让翻页在下一帧请求前自愿退出；同时作废旧世代，迟到的结果不再写状态。
         self._sector_cancel.set()
         self._sector_generation += 1
+        task = self._sector_task or "sector_intraday"
         day = now.date().isoformat()
-        if self._sector_abandoned_day != day:
-            self._sector_abandoned_day = day
-            self._sector_abandoned = 0
-        self._sector_abandoned += 1
+        if self._sector_abandoned_day.get(task) != day:
+            self._sector_abandoned_day[task] = day
+            self._sector_abandoned[task] = 0
+        self._sector_abandoned[task] = self._sector_abandoned.get(task, 0) + 1
+        count = self._sector_abandoned[task]
         self._sector_last_outcome = "timeout"
         fields: dict[str, object] = {
             "last_outcome": "timeout",
-            "abandoned_count": self._sector_abandoned,
+            "abandoned_count": count,
             "abandoned_date": day,
         }
-        if self._sector_abandoned >= SECTOR_MAX_ABANDONED:
-            self._sector_disabled_day = day
+        if count >= SECTOR_MAX_ABANDONED:
+            self._sector_disabled_day[task] = day
             fields["disabled_date"] = day
             logger.warning(
-                "板块盘中资金流今日已超时放弃 %d 次，达上限 %d，当天停用不再投递",
-                self._sector_abandoned,
+                "板块 %s 今日已超时放弃 %d 次，达上限 %d，当天停用不再投递",
+                task,
+                count,
                 SECTOR_MAX_ABANDONED,
             )
         else:
             logger.warning(
-                "板块盘中资金流运行 %.0f 秒超过硬 deadline %d 秒，记一次 abandoned（今日 %d/%d）；"
+                "板块 %s 运行 %.0f 秒超过硬 deadline %d 秒，记一次 abandoned（今日 %d/%d）；"
                 "孤儿线程退出前不再重启",
+                task,
                 elapsed,
                 SECTOR_DEADLINE_S,
-                self._sector_abandoned,
+                count,
                 SECTOR_MAX_ABANDONED,
             )
-        store.update_kind_state(data_dir, "sector_intraday", **fields)
+        store.update_kind_state(data_dir, task, **fields)
 
-    def _spawn_sector_intraday(
+    def _spawn_sector_snapshot(
         self,
         data_dir: Path,
         now: datetime,
@@ -824,15 +834,18 @@ class FundFlowWorker:
         *,
         trading: bool,
         known_days: list[date],
+        task: str,
+        snapshot: str,
     ) -> None:
         day = now.date().isoformat()
-        trade_day = task_day("sector_intraday", now, trading=trading, known_days=known_days)
+        trade_day = task_day(task, now, trading=trading, known_days=known_days)
         captured = f"{trade_day}T{now.strftime('%H:%M:%S')}"
         self._sector_generation += 1
         generation = self._sector_generation
         cancel = threading.Event()
         self._sector_cancel = cancel
         self._sector_timed_out = False
+        self._sector_task = task
 
         def current_generation() -> bool:
             return generation == self._sector_generation
@@ -840,49 +853,55 @@ class FundFlowWorker:
         def target() -> None:
             try:
                 try:
-                    result = RunResult(kind="sector_intraday")
+                    result = RunResult(kind=task)
                     for kind in ("industry", "concept"):
                         result = jobs.sync_sectors(
                             data_dir, clients, kind=kind, trade_date=trade_day,
-                            captured_at=captured, snapshot="intraday",
+                            captured_at=captured, snapshot=snapshot,
                             breaker=self.breakers["sector"], stop=cancel.is_set,
+                            is_current=current_generation,
                         )
                         if result.errors or result.skipped:
                             break
                 except Exception as exc:
-                    logger.exception("板块盘中资金流拉取失败")
+                    logger.exception("板块 %s 拉取失败", task)
                     if current_generation():
                         self._record_sector_outcome(
-                            data_dir, now, "error", error=str(exc),
+                            data_dir, now, "error", task=task, error=str(exc),
                         )
                     return
                 if not current_generation():
                     logger.warning(
-                        "板块盘中快照 gen=%d 已过期（当前 gen=%d），丢弃本次结果",
+                        "板块 %s gen=%d 已过期（当前 gen=%d），丢弃本次结果",
+                        task,
                         generation,
                         self._sector_generation,
                     )
                     return
                 if result.errors:
                     self._record_sector_outcome(
-                        data_dir, now, "error", error=result.errors[-1],
+                        data_dir, now, "error", task=task, error=result.errors[-1],
                     )
                     return
                 if result.skipped:
-                    self._record_sector_outcome(data_dir, now, result.skipped)
+                    self._record_sector_outcome(data_dir, now, result.skipped, task=task)
                     return
-                _mark_success(data_dir, "industry", day)
-                self._record_sector_outcome(data_dir, now, "ok", success=True)
+                _mark_success(
+                    data_dir,
+                    "sector_close" if task == "sector_close" else "industry",
+                    day,
+                )
+                self._record_sector_outcome(data_dir, now, "ok", task=task, success=True)
                 logger.info(
-                    "板块盘中快照已落盘 gen=%d captured=%s 写入=%s",
-                    generation, captured, result.wrote,
+                    "板块 %s 已落盘 gen=%d captured=%s 写入=%s",
+                    task, generation, captured, result.wrote,
                 )
             finally:
                 if current_generation():
                     try:
                         self._persist_breakers(data_dir)
                     except Exception:
-                        logger.exception("板块盘中资金流写回熔断状态失败")
+                        logger.exception("板块 %s 写回熔断状态失败", task)
 
         thread = threading.Thread(target=target, name="fund-flow-sector", daemon=True)
         self._sector_thread = thread

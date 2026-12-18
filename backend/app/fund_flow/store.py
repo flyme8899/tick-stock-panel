@@ -1013,7 +1013,15 @@ def set_heartbeat_clock(clock) -> None:
 
 def _now_stamp() -> str:
     clock = _heartbeat_clock
-    return (clock() if clock is not None else datetime.now()).isoformat(timespec="seconds")
+    # 默认必须用带时区的北京时间：容器宿主是 UTC 时裸 ``datetime.now()`` 会比
+    # 北京墙钟早 8 小时，health() 按北京时间解析会把活着的循环误判成停摆。
+    moment = clock() if clock is not None else cn_now()
+    moment = (
+        moment.replace(tzinfo=CN_TZ)
+        if moment.tzinfo is None
+        else moment.astimezone(CN_TZ)
+    )
+    return moment.isoformat(timespec="seconds")
 
 
 def update_kind_state(data_dir: Path, kind: str, **fields: object) -> dict:

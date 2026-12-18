@@ -744,7 +744,14 @@ def sync_sectors(
     sleeper: Sleeper | None = None,
     clock: Clock | None = None,
     stop: Callable[[], bool] | None = None,
+    is_current: Callable[[], bool] | None = None,
 ) -> RunResult:
+    """同步一份板块快照。
+
+    ``is_current`` 是给调用方（板块 worker）传的世代回调。本函数内部直接落盘，
+    所以过期判断必须在写之前做：超时作废的孤儿线程返回数据时不得覆盖分区或
+    改写 kind state。
+    """
     result = RunResult(kind=kind)
     if stop is not None and stop():
         result.skipped = "stopped"
@@ -765,7 +772,8 @@ def sync_sectors(
         # 超时也走这条：重试耗尽后吞掉，记进 errors，worker 接着跑下一项。
         # 不为了「重试到通」在这里无限等待。
         result.errors.append(str(exc))
-        store.update_kind_state(data_dir, kind, last_error=str(exc))
+        if not _stale_generation(is_current):
+            store.update_kind_state(data_dir, kind, last_error=str(exc))
         logger.warning(
             "板块资金流 %s（%s）本轮失败，已跳过: %s", kind, snapshot, exc,
         )
@@ -776,8 +784,12 @@ def sync_sectors(
     # 收盘快照覆盖同一天的上一份收盘；盘中按捕获时间留多份。
     if snapshot == "close":
         rows = [{**row, "captured_at": f"{trade_date}T15:00:00"} for row in rows]
+    if _stale_generation(is_current):
+        result.errors.append(STALE_GENERATION)
+        return result
     result.wrote = store.write_rows(data_dir, kind, trade_date, rows)
-    store.update_kind_state(data_dir, kind, last_error=None, last_snapshot=snapshot)
+    if not _stale_generation(is_current):
+        store.update_kind_state(data_dir, kind, last_error=None, last_snapshot=snapshot)
     return result
 
 

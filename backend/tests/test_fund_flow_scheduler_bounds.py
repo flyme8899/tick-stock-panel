@@ -185,6 +185,12 @@ def test_sector_hard_deadline_times_out_without_restarting(tmp_path, monkeypatch
         release.set()
         first_thread.join(5)
         assert not first_thread.is_alive()
+        # P3-1：超时作废的孤儿线程严禁在退出前写分区或改 kind state
+        assert not store.partition_file(tmp_path, "industry", "2026-10-09").exists()
+        assert not store.partition_file(tmp_path, "concept", "2026-10-09").exists()
+        stale_kinds = store.load_state(tmp_path)["kinds"]
+        assert "industry" not in stale_kinds
+        assert "concept" not in stale_kinds
         jobs.reset_sector_cache()
         ran_after = round_at(9, 1000.0 + 541.0)
         assert "sector_intraday" in ran_after
@@ -314,6 +320,187 @@ def test_sector_intraday_records_outcome_and_success_stamp(tmp_path, monkeypatch
     saved = store.load_state(tmp_path)["kinds"]["sector_intraday"]
     assert saved["last_outcome"] == "error"
     assert saved["last_success_at"] == _day(10, 0).isoformat(timespec="seconds")
+
+
+def test_sector_close_worker_does_not_block_main_loop(tmp_path, monkeypatch) -> None:
+    """P2-2：盘后板块收盘快照也要走硬 deadline 旁路，卡住时主循环继续推进。"""
+    _flags_env(monkeypatch, sector=True, margin=True)
+    jobs.reset_sector_cache()
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(scheduler, "time_time", lambda: clock["t"])
+    entered = threading.Event()
+    release = threading.Event()
+    margin_calls = {"n": 0}
+
+    def ak(name, **kwargs):
+        if name == "stock_fund_flow_industry":
+            entered.set()
+            release.wait(5)
+            return [{"行业": "银行", "净额": "1亿"}]
+        if name == "stock_fund_flow_concept":
+            return [{"概念": "白酒", "净额": "1亿"}]
+        raise AssertionError(name)
+
+    def fake_margin(*args, **kwargs):
+        margin_calls["n"] += 1
+        return RunResult(kind="margin")
+
+    monkeypatch.setattr(scheduler.jobs, "sync_margin", fake_margin)
+    worker = scheduler.FundFlowWorker()
+    clients = SourceClients(ak_call=ak)
+    try:
+        started = time.monotonic()
+        ran = worker.run_once(
+            now=_day(15, 5),
+            data_dir=tmp_path,
+            clients=clients,
+            symbols=[],
+            trading=True,
+            busy=False,
+            detach_intraday=True,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 3.0
+        assert "sector_close" in ran
+        assert "margin" in ran
+        assert margin_calls["n"] == 1
+        assert entered.wait(3), "sector_close worker 没有启动"
+        first_thread = worker._sector_thread
+        assert first_thread is not None and first_thread.is_alive()
+
+        # 超过硬 deadline：记 sector_close timeout，孤儿线程退出前不重启
+        clock["t"] = 1000.0 + scheduler.SECTOR_DEADLINE_S + 1
+        assert worker.run_once(
+            now=_day(15, 8),
+            data_dir=tmp_path,
+            clients=clients,
+            symbols=[],
+            trading=True,
+            busy=False,
+            detach_intraday=True,
+        ) == []
+        saved = store.load_state(tmp_path)["kinds"]["sector_close"]
+        assert saved["last_outcome"] == "timeout"
+        assert saved["abandoned_count"] == 1
+        assert worker._sector_thread is first_thread
+
+        # 释放孤儿线程：过期世代不得写分区或改状态
+        release.set()
+        first_thread.join(5)
+        assert not first_thread.is_alive()
+        assert not store.partition_file(tmp_path, "industry", "2026-10-09").exists()
+        assert not store.partition_file(tmp_path, "concept", "2026-10-09").exists()
+        assert worker.run_once(
+            now=_day(15, 9),
+            data_dir=tmp_path,
+            clients=clients,
+            symbols=[],
+            trading=True,
+            busy=False,
+            detach_intraday=True,
+        ) == []
+        assert not worker._sector_running()
+
+        # 冷却过后正常投递，并记录 close 成功结果
+        clock["t"] = 1000.0 + 300.0
+        jobs.reset_sector_cache()
+        ran_ok = worker.run_once(
+            now=_day(15, 36),
+            data_dir=tmp_path,
+            clients=clients,
+            symbols=[],
+            trading=True,
+            busy=False,
+            detach_intraday=True,
+        )
+        assert "sector_close" in ran_ok
+        worker.wait_sector(5)
+        final = store.load_state(tmp_path)["kinds"]["sector_close"]
+        assert final["last_outcome"] == "ok"
+        assert final["last_success_date"] == "2026-10-09"
+        assert final["last_success_at"] == _day(15, 36).isoformat(timespec="seconds")
+        for kind in ("industry", "concept"):
+            frame = store.read_partition(tmp_path, kind, "2026-10-09")
+            assert set(frame["snapshot"].to_list()) == {"close"}
+            assert set(frame["captured_at"].to_list()) == {"2026-10-09T15:00:00"}
+    finally:
+        release.set()
+        worker.wait_sector(5)
+        jobs.reset_sector_cache()
+
+
+def test_sector_close_records_error_outcome(tmp_path, monkeypatch) -> None:
+    _flags_env(monkeypatch, sector=True)
+    jobs.reset_sector_cache()
+
+    def fake_sync(*args, **kwargs):
+        return RunResult(kind=kwargs["kind"], errors=["sector close down"])
+
+    monkeypatch.setattr(scheduler.jobs, "sync_sectors", fake_sync)
+    worker = scheduler.FundFlowWorker()
+    try:
+        ran = worker.run_once(
+            now=_day(15, 5),
+            data_dir=tmp_path,
+            clients=SourceClients(ak_call=lambda *_a, **_k: []),
+            symbols=[],
+            trading=True,
+            busy=False,
+            detach_intraday=True,
+        )
+        assert "sector_close" in ran
+        worker.wait_sector(5)
+        saved = store.load_state(tmp_path)["kinds"]["sector_close"]
+        assert saved["last_outcome"] == "error"
+        assert saved["last_error"] == "sector close down"
+    finally:
+        worker.wait_sector(5)
+        jobs.reset_sector_cache()
+
+
+def test_sync_sectors_stale_generation_does_not_write_or_update_state(tmp_path) -> None:
+    jobs.reset_sector_cache()
+    store.update_kind_state(tmp_path, "industry", last_error="old-error")
+
+    def good_ak(name, **kwargs):
+        if name == "stock_fund_flow_industry":
+            return [{"行业": "银行", "净额": "1亿"}]
+        return [{"概念": "白酒", "净额": "1亿"}]
+
+    result = jobs.sync_sectors(
+        tmp_path,
+        SourceClients(ak_call=good_ak),
+        kind="industry",
+        trade_date="2026-10-09",
+        captured_at="2026-10-09T15:05:00",
+        snapshot="close",
+        breaker=CircuitBreaker("sector", clock=lambda: 0.0),
+        is_current=lambda: False,
+    )
+    assert jobs.STALE_GENERATION in result.errors
+    assert result.wrote == 0
+    assert not store.partition_file(tmp_path, "industry", "2026-10-09").exists()
+    assert store.load_state(tmp_path)["kinds"]["industry"]["last_error"] == "old-error"
+
+    jobs.reset_sector_cache()
+
+    def boom(name, **kwargs):
+        raise RuntimeError("sector boom")
+
+    failed = jobs.sync_sectors(
+        tmp_path,
+        SourceClients(ak_call=boom),
+        kind="industry",
+        trade_date="2026-10-09",
+        captured_at="2026-10-09T15:06:00",
+        snapshot="close",
+        breaker=CircuitBreaker("sector", clock=lambda: 0.0),
+        sleeper=lambda _s: None,
+        is_current=lambda: False,
+    )
+    assert failed.errors
+    assert store.load_state(tmp_path)["kinds"]["industry"]["last_error"] == "old-error"
+    jobs.reset_sector_cache()
 
 
 def test_sector_cache_key_includes_snapshot(tmp_path) -> None:
@@ -613,6 +800,41 @@ def test_health_exposes_scheduler_heartbeat_and_sector_status(tmp_path, monkeypa
     empty = tmp_path / "empty"
     empty.mkdir()
     assert query.health(empty)["scheduler"]["loop_stalled"] is True
+
+
+def test_health_after_real_heartbeat_is_fresh(tmp_path) -> None:
+    """真实 touch_heartbeat 写入带时区的心跳，health 不得误判停摆。"""
+    store.set_heartbeat_clock(None)
+    store.touch_heartbeat(tmp_path, deferred=None, last_round_s=0.2)
+    stamp = store.load_state(tmp_path)["kinds"]["_scheduler"]["updated_at"]
+    assert stamp.endswith("+08:00")
+    body = query.health(tmp_path)
+    assert body["scheduler"]["age_s"] is not None
+    assert 0.0 <= body["scheduler"]["age_s"] < 5.0
+    assert body["scheduler"]["loop_stalled"] is False
+
+
+def test_heartbeat_is_beijing_time_on_utc_host(tmp_path, monkeypatch) -> None:
+    """UTC 宿主上裸 datetime.now() 写出的心跳会早 8 小时 → 误判 loop_stalled。"""
+    from datetime import UTC
+    from datetime import datetime as real_datetime
+
+    class UtcHostDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return real_datetime.now(UTC).replace(tzinfo=None)
+            return real_datetime.now(tz)
+
+    monkeypatch.setattr(store, "datetime", UtcHostDatetime)
+    store.set_heartbeat_clock(None)
+    store.touch_heartbeat(tmp_path, deferred=None)
+    stamp = store.load_state(tmp_path)["kinds"]["_scheduler"]["updated_at"]
+    assert stamp.endswith("+08:00")
+    body = query.health(tmp_path)
+    assert body["scheduler"]["age_s"] is not None
+    assert 0.0 <= body["scheduler"]["age_s"] < 5.0
+    assert body["scheduler"]["loop_stalled"] is False
 
 
 def test_sync_stock_intraday_stale_generation_does_not_write_last_error(tmp_path, monkeypatch) -> None:
