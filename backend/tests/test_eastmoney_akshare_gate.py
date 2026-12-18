@@ -210,8 +210,8 @@ def test_default_interval_stays_one_second(monkeypatch: pytest.MonkeyPatch) -> N
     assert min_interval() == 1.0
 
 
-def test_ths_pages_share_the_eastmoney_interval_and_default_timeout() -> None:
-    """同花顺分页占用东财同一把间隔，并补上缺省超时。中证指数仍不进这把锁。"""
+def test_ths_pages_use_own_pacer_and_default_timeout() -> None:
+    """同花顺分页走独立 pacer（不占东财 limiter 的锁），并补上缺省超时。"""
     from app.selection_fields.timeouts import REQUEST_TIMEOUT
 
     sleeps: list[float] = []
@@ -252,7 +252,8 @@ def test_ths_pages_share_the_eastmoney_interval_and_default_timeout() -> None:
         session.get("http://data.10jqka.com.cn/funds/ggzjl/field/zdf/order/desc/ajax/2/free/1/")
         session.get("https://datacenter-web.eastmoney.com/api/data/v1/get", timeout=5)
         session.get("https://www.csindex.com.cn/csindex-home/indexInfo/index-constituents")
-        assert sleeps == [pytest.approx(1.0), pytest.approx(1.0)]
+        # 只有同花顺自己的第二页等了 1 秒；东财第一次请求不受同花顺 _next 影响。
+        assert sleeps == [pytest.approx(1.0)]
         assert seen[0][0].startswith("http://data.10jqka.com.cn/")
         assert seen[0][1] == REQUEST_TIMEOUT
         assert seen[1][1] == REQUEST_TIMEOUT
@@ -262,5 +263,115 @@ def test_ths_pages_share_the_eastmoney_interval_and_default_timeout() -> None:
         # 缺省超时对 opt-in 线程的所有主机都补上；中证不占用间隔，所以没有第三次 sleep。
         assert seen[3][1] == REQUEST_TIMEOUT
     finally:
+        reset_for_tests()
+        requests.sessions.Session.request = saved  # type: ignore[method-assign]
+
+
+def test_timeout_only_first_does_not_disable_concurrent_gated_limiter(monkeypatch) -> None:
+    """先进入的 timeout_only 线程不得把全局 limiter / 同花顺 pacer 置空。
+
+    旧实现里 ``_depth`` 1→2 的第二个线程跳过初始化，导致并发 gated 线程的
+    东财限流与同花顺翻页间隔全部失效。
+    """
+    from app.eastmoney import akshare_gate
+    from app.selection_fields.timeouts import REQUEST_TIMEOUT
+
+    sleeps: list[float] = []
+    limited_urls: list[str] = []
+    original_urls: list[tuple[str, object]] = []
+    clock = {"t": 0.0}
+
+    def sleeper(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock["t"] += seconds
+
+    def limited(url, **_kwargs):
+        limited_urls.append(url)
+        return SimpleNamespace(
+            status_code=200, url=url, content=b"{}", text="{}", headers={}, encoding="utf-8",
+        )
+
+    def original(self, method, url, *args, **kwargs):
+        original_urls.append((str(url), kwargs.get("timeout")))
+        return SimpleNamespace(status_code=200, url=url, content=b"ok", text="ok", headers={})
+
+    limiter = EastMoneyLimiter(
+        min_interval_s=1.0,
+        clock=lambda: clock["t"],
+        sleeper=sleeper,
+        request=limited,
+        jitter=lambda: 0.0,
+    )
+    get_limiter_calls = {"n": 0}
+
+    def fake_get_limiter():
+        get_limiter_calls["n"] += 1
+        return limiter
+
+    monkeypatch.setattr(akshare_gate, "get_limiter", fake_get_limiter)
+    saved = requests.sessions.Session.request
+    requests.sessions.Session.request = original  # type: ignore[method-assign]
+    reset_for_tests()
+    a_installed = threading.Event()
+    b_done = threading.Event()
+    failures: list[BaseException] = []
+
+    def thread_a() -> None:
+        try:
+            akshare_gate.install(timeout_only=True)
+            a_installed.set()
+            assert b_done.wait(5)
+            requests.Session().get("https://datacenter-web.eastmoney.com/api/data/v1/get")
+            requests.Session().get("http://data.10jqka.com.cn/funds/ggzjl/1/")
+        except BaseException as exc:  # noqa: BLE001
+            failures.append(exc)
+        finally:
+            akshare_gate.uninstall()
+
+    def thread_b() -> None:
+        try:
+            assert a_installed.wait(5)
+            akshare_gate.install(akshare_gate.get_limiter())
+            try:
+                session = requests.Session()
+                session.get("http://data.10jqka.com.cn/funds/ggzjl/1/", timeout=5)
+                session.get("http://data.10jqka.com.cn/funds/ggzjl/2/", timeout=5)
+                session.get("https://datacenter-web.eastmoney.com/api/data/v1/get", timeout=5)
+            finally:
+                akshare_gate.uninstall()
+        except BaseException as exc:  # noqa: BLE001
+            failures.append(exc)
+        finally:
+            b_done.set()
+
+    a = threading.Thread(target=thread_a)
+    b = threading.Thread(target=thread_b)
+    try:
+        a.start()
+        assert a_installed.wait(2)
+        b.start()
+        a.join(10)
+        b.join(10)
+        assert not a.is_alive() and not b.is_alive()
+        assert failures == []
+        # 线程 A 的 timeout_only 安装不查 get_limiter；只有线程 B 显式查一次
+        assert get_limiter_calls["n"] == 1
+        # 线程 B 仍走同花顺独立 pacer（第二页等 1 秒）与东财共用 limiter
+        assert sleeps == [pytest.approx(1.0)]
+        assert limited_urls == ["https://datacenter-web.eastmoney.com/api/data/v1/get"]
+        # 线程 A 的请求只补缺省超时，不进东财限流
+        assert (
+            "http://data.10jqka.com.cn/funds/ggzjl/1/",
+            REQUEST_TIMEOUT,
+        ) in original_urls
+        assert (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get",
+            REQUEST_TIMEOUT,
+        ) in original_urls
+    finally:
+        a_installed.set()
+        b_done.set()
+        a.join(5)
+        b.join(5)
         reset_for_tests()
         requests.sessions.Session.request = saved  # type: ignore[method-assign]

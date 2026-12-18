@@ -31,6 +31,12 @@ INTRADAY_THREAD_TIMEOUT_S = 12 * 60
 # 主循环看门狗：单轮 run_once 超过这个时长就记 WARNING。
 # 主循环是单线程，卡住一次会让之后所有任务（含收盘分区）全部停摆。
 LOOP_STALL_WARN_S = 5 * 60
+# 心跳停摆判据：超过这个秒数没有刷新 ``_scheduler.updated_at`` 即视为循环卡死。
+HEARTBEAT_STALL_S = LOOP_STALL_WARN_S
+# 板块盘中快照硬 deadline。超过即记 timeout + abandoned，且孤儿线程退出前不重启。
+SECTOR_DEADLINE_S = 180
+# 同一交易日允许超时的板块线程数上限。达到后当天停用，避免不停堆孤儿线程。
+SECTOR_MAX_ABANDONED = 2
 # 让路的轮数上限。30 秒一轮，120 轮约一小时 —— 重任务再慢也该出结果了。
 # 到点就强行放行一次，避免 ``tickflow_sync_busy`` 恒真导致全天不落盘。
 DEFER_MAX_STREAK = 120
@@ -157,7 +163,7 @@ def due_tasks(
         due.append("margin")
     if (
         flags.get("sector")
-        and "akshare" not in breakers_open
+        and "sector" not in breakers_open
         and dt_time(9, 30) <= clock <= dt_time(15, 0)
         and not _recent(kind_state("sector_intraday"), now, SECTOR_GAP_S)
     ):
@@ -171,7 +177,7 @@ def due_tasks(
         due.append("stock_intraday")
     if (
         flags.get("sector")
-        and "akshare" not in breakers_open
+        and "sector" not in breakers_open
         and clock >= dt_time(15, 5)
         and not _done_today(kind_state("sector_close"), day)
         and not _recent(kind_state("sector_close"), now, RETRY_GAP_S)
@@ -374,7 +380,7 @@ def catchup_tasks(
     close_day = task_day("sector_close", now, trading=trading, known_days=known_days)
     if (
         flags.get("sector")
-        and "akshare" not in breakers_open
+        and "sector" not in breakers_open
         and not cooled("sector_close")
         and _sector_close_missing(data_dir, close_day)
     ):
@@ -452,6 +458,8 @@ class FundFlowWorker:
             "efinance": CircuitBreaker("efinance", clock=time_time),
             "mx": CircuitBreaker("mx", clock=time_time),
             "akshare": CircuitBreaker("akshare", clock=time_time),
+            # 板块独立熔断：板块源失败不牵连 intraday / margin 共用的 akshare 熔断。
+            "sector": CircuitBreaker("sector", clock=time_time),
         }
         self.deferred_reason: str | None = None
         self._intraday_thread: threading.Thread | None = None
@@ -464,6 +472,18 @@ class FundFlowWorker:
         self._defer_since: float | None = None
         # 每次启动盘中拉取自增。线程杀不掉，只能靠世代号让旧结果自我作废。
         self._intraday_generation = 0
+        # 板块盘中快照：独立 daemon worker，单飞，不自动重启孤儿线程。
+        self._sector_thread: threading.Thread | None = None
+        self._sector_task: str | None = None
+        self._sector_started_at: float | None = None
+        self._sector_timed_out = False
+        self._sector_generation = 0
+        self._sector_cancel = threading.Event()
+        self._sector_abandoned: dict[str, int] = {}
+        self._sector_abandoned_day: dict[str, str] = {}
+        self._sector_disabled_day: dict[str, str] = {}
+        self._sector_disabled_warned_day: dict[str, str] = {}
+        self._sector_last_outcome: str | None = None
 
     def _defer_allowed(self, now: datetime) -> tuple[bool, str | None]:
         """这一轮是否还让路。返回 ``(是否让路, 原因说明)``。
@@ -566,10 +586,13 @@ class FundFlowWorker:
     ) -> list[str]:
         from app.config import settings
 
+        round_started = time_time()
         now = now or cn_now()
         if now.tzinfo is None:
             now = now.replace(tzinfo=CN_TZ)
         data_dir = Path(data_dir or settings.data_dir)
+        # 每轮先看一眼卡住的板块孤儿线程：超时只记一次，线程退掉才清位。
+        self._reap_sector(data_dir, now)
         self._restore_breakers(data_dir)
         flags = current_flags()
         if trading is None:
@@ -580,7 +603,10 @@ class FundFlowWorker:
         if busy and self._defer_allowed(now)[0]:
             self.deferred_reason = "tickflow_sync"
             # 心跳独立写：绝不因为让路而让「循环还活着」的信号倒退。
-            store.touch_heartbeat(data_dir, deferred="tickflow_sync")
+            store.touch_heartbeat(
+                data_dir, deferred="tickflow_sync",
+                last_round_s=round(time_time() - round_started, 3),
+            )
             return []
         self.deferred_reason = None
         self._defer_reset()
@@ -605,7 +631,10 @@ class FundFlowWorker:
             if name not in planned:
                 planned.append(name)
         if not planned:
-            store.touch_heartbeat(data_dir, deferred=None)
+            store.touch_heartbeat(
+                data_dir, deferred=None,
+                last_round_s=round(time_time() - round_started, 3),
+            )
             self._persist_breakers(data_dir)
             return []
         store.touch_heartbeat(data_dir, deferred=None)
@@ -615,9 +644,14 @@ class FundFlowWorker:
             clients = live_clients(data_dir)
         ran: list[str] = []
         ordered = list(planned)
-        if detach_intraday and "stock_intraday" in ordered:
-            # 先把慢任务丢出去，后面的板块快照不用等分页结束。
-            ordered = ["stock_intraday", *[name for name in ordered if name != "stock_intraday"]]
+        if detach_intraday:
+            # 先把慢任务丢出去，后面的通用任务不用等分页 / 板块结束。
+            detached = [
+                name for name in ("stock_intraday", "sector_intraday", "sector_close")
+                if name in ordered
+            ]
+            if detached:
+                ordered = [*detached, *[name for name in ordered if name not in detached]]
         for name in ordered:
             if self._stop.is_set():
                 break
@@ -631,6 +665,23 @@ class FundFlowWorker:
                 )
                 ran.append(name)
                 continue
+            if name in {"sector_intraday", "sector_close"} and detach_intraday:
+                day = now.date().isoformat()
+                if self._sector_disabled_day.get(name) == day:
+                    if self._sector_disabled_warned_day.get(name) != day:
+                        logger.warning("板块 %s %s 已达超时上限，当天停用不再投递", name, day)
+                        self._sector_disabled_warned_day[name] = day
+                    continue
+                if self._sector_running():
+                    logger.info("板块 %s 仍在拉取，本轮不重复启动", name)
+                    continue
+                self._mark_attempt(data_dir, name, now)
+                self._spawn_sector_snapshot(
+                    data_dir, now, clients, trading=trading, known_days=known,
+                    task=name, snapshot="intraday" if name == "sector_intraday" else "close",
+                )
+                ran.append(name)
+                continue
             self._mark_attempt(data_dir, name, now)
             self._execute(
                 data_dir, name, now, clients, symbols,
@@ -641,6 +692,9 @@ class FundFlowWorker:
                 self.deferred_reason = "tickflow_sync"
                 break
         self._persist_breakers(data_dir)
+        store.touch_heartbeat(
+            data_dir, last_round_s=round(time_time() - round_started, 3),
+        )
         return ran
 
     def _intraday_running(self) -> bool:
@@ -675,6 +729,184 @@ class FundFlowWorker:
         thread = self._intraday_thread
         if thread is not None:
             thread.join(timeout)
+
+    def _sector_running(self) -> bool:
+        thread = self._sector_thread
+        return thread is not None and thread.is_alive()
+
+    def wait_sector(self, timeout: float = 5) -> None:
+        """测试里等板块 worker 结束。生产循环不调用。"""
+        thread = self._sector_thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def sector_status(self) -> dict:
+        """给 health() 读的板块 worker 状态快照（不阻塞、不加锁）。"""
+        thread = self._sector_thread
+        busy = thread is not None and thread.is_alive()
+        elapsed: float | None = None
+        if busy and self._sector_started_at is not None:
+            elapsed = max(0.0, time_time() - self._sector_started_at)
+        return {
+            "busy": busy,
+            "elapsed_s": elapsed,
+            "abandoned": self._sector_abandoned.get("sector_intraday", 0),
+            "last_outcome": self._sector_last_outcome,
+        }
+
+    def _record_sector_outcome(
+        self,
+        data_dir: Path,
+        now: datetime,
+        outcome: str,
+        *,
+        task: str = "sector_intraday",
+        success: bool = False,
+        error: str | None = None,
+    ) -> None:
+        self._sector_last_outcome = outcome
+        fields: dict[str, object] = {"last_outcome": outcome}
+        if success:
+            fields["last_success_at"] = now.isoformat(timespec="seconds")
+        if error:
+            fields["last_error"] = error[:300]
+        store.update_kind_state(data_dir, task, **fields)
+
+    def _reap_sector(self, data_dir: Path, now: datetime) -> None:
+        """检查板块 worker：退出就清位；超过硬 deadline 只记一次 timeout。"""
+        thread = self._sector_thread
+        if thread is None:
+            return
+        if not thread.is_alive():
+            self._sector_thread = None
+            self._sector_started_at = None
+            self._sector_timed_out = False
+            self._sector_cancel.clear()
+            return
+        if self._sector_timed_out or self._sector_started_at is None:
+            return
+        elapsed = time_time() - self._sector_started_at
+        if elapsed < SECTOR_DEADLINE_S:
+            return
+        self._sector_timed_out = True
+        # 让翻页在下一帧请求前自愿退出；同时作废旧世代，迟到的结果不再写状态。
+        self._sector_cancel.set()
+        self._sector_generation += 1
+        task = self._sector_task or "sector_intraday"
+        day = now.date().isoformat()
+        if self._sector_abandoned_day.get(task) != day:
+            self._sector_abandoned_day[task] = day
+            self._sector_abandoned[task] = 0
+        self._sector_abandoned[task] = self._sector_abandoned.get(task, 0) + 1
+        count = self._sector_abandoned[task]
+        self._sector_last_outcome = "timeout"
+        fields: dict[str, object] = {
+            "last_outcome": "timeout",
+            "abandoned_count": count,
+            "abandoned_date": day,
+        }
+        if count >= SECTOR_MAX_ABANDONED:
+            self._sector_disabled_day[task] = day
+            fields["disabled_date"] = day
+            logger.warning(
+                "板块 %s 今日已超时放弃 %d 次，达上限 %d，当天停用不再投递",
+                task,
+                count,
+                SECTOR_MAX_ABANDONED,
+            )
+        else:
+            logger.warning(
+                "板块 %s 运行 %.0f 秒超过硬 deadline %d 秒，记一次 abandoned（今日 %d/%d）；"
+                "孤儿线程退出前不再重启",
+                task,
+                elapsed,
+                SECTOR_DEADLINE_S,
+                count,
+                SECTOR_MAX_ABANDONED,
+            )
+        store.update_kind_state(data_dir, task, **fields)
+
+    def _spawn_sector_snapshot(
+        self,
+        data_dir: Path,
+        now: datetime,
+        clients,
+        *,
+        trading: bool,
+        known_days: list[date],
+        task: str,
+        snapshot: str,
+    ) -> None:
+        day = now.date().isoformat()
+        trade_day = task_day(task, now, trading=trading, known_days=known_days)
+        captured = f"{trade_day}T{now.strftime('%H:%M:%S')}"
+        self._sector_generation += 1
+        generation = self._sector_generation
+        cancel = threading.Event()
+        self._sector_cancel = cancel
+        self._sector_timed_out = False
+        self._sector_task = task
+
+        def current_generation() -> bool:
+            return generation == self._sector_generation
+
+        def target() -> None:
+            try:
+                try:
+                    result = RunResult(kind=task)
+                    for kind in ("industry", "concept"):
+                        result = jobs.sync_sectors(
+                            data_dir, clients, kind=kind, trade_date=trade_day,
+                            captured_at=captured, snapshot=snapshot,
+                            breaker=self.breakers["sector"], stop=cancel.is_set,
+                            is_current=current_generation,
+                        )
+                        if result.errors or result.skipped:
+                            break
+                except Exception as exc:
+                    logger.exception("板块 %s 拉取失败", task)
+                    if current_generation():
+                        self._record_sector_outcome(
+                            data_dir, now, "error", task=task, error=str(exc),
+                        )
+                    return
+                if not current_generation():
+                    logger.warning(
+                        "板块 %s gen=%d 已过期（当前 gen=%d），丢弃本次结果",
+                        task,
+                        generation,
+                        self._sector_generation,
+                    )
+                    return
+                if result.errors:
+                    self._record_sector_outcome(
+                        data_dir, now, "error", task=task, error=result.errors[-1],
+                    )
+                    return
+                if result.skipped:
+                    self._record_sector_outcome(data_dir, now, result.skipped, task=task)
+                    return
+                _mark_success(
+                    data_dir,
+                    "sector_close" if task == "sector_close" else "industry",
+                    day,
+                )
+                self._record_sector_outcome(data_dir, now, "ok", task=task, success=True)
+                logger.info(
+                    "板块 %s 已落盘 gen=%d captured=%s 写入=%s",
+                    task, generation, captured, result.wrote,
+                )
+            finally:
+                if current_generation():
+                    try:
+                        self._persist_breakers(data_dir)
+                    except Exception:
+                        logger.exception("板块 %s 写回熔断状态失败", task)
+
+        thread = threading.Thread(target=target, name="fund-flow-sector", daemon=True)
+        self._sector_thread = thread
+        self._sector_started_at = time_time()
+        thread.start()
 
     def _spawn_stock_intraday(
         self,
@@ -787,20 +1019,29 @@ class FundFlowWorker:
                 )
             return result
         if name == "sector_intraday":
+            result = RunResult(kind="sector_intraday")
             for kind in ("industry", "concept"):
                 result = jobs.sync_sectors(
                     data_dir, clients, kind=kind, trade_date=trade_day,
-                    captured_at=captured, snapshot="intraday", breaker=ak,
+                    captured_at=captured, snapshot="intraday",
+                    breaker=self.breakers["sector"],
                 )
-                if result.errors:
-                    return result
-            _mark_success(data_dir, "industry", day)
+                if result.errors or result.skipped:
+                    break
+            if result.errors:
+                self._record_sector_outcome(data_dir, now, "error", error=result.errors[-1])
+            elif result.skipped:
+                self._record_sector_outcome(data_dir, now, result.skipped)
+            else:
+                _mark_success(data_dir, "industry", day)
+                self._record_sector_outcome(data_dir, now, "ok", success=True)
             return result
         if name == "sector_close":
             for kind in ("industry", "concept"):
                 result = jobs.sync_sectors(
                     data_dir, clients, kind=kind, trade_date=trade_day,
-                    captured_at=captured, snapshot="close", breaker=ak,
+                    captured_at=captured, snapshot="close",
+                    breaker=self.breakers["sector"],
                 )
                 if result.errors:
                     return result
@@ -862,8 +1103,11 @@ class FundFlowWorker:
         saved = (store.load_state(data_dir).get("sources") or {})
         # 旁路线程正在打东财时，磁盘上的熔断计数可能还是上一轮的。不要把它盖回去。
         intraday_busy = self._intraday_running()
+        sector_busy = self._sector_running()
         for name, breaker in self.breakers.items():
             if name == "akshare" and intraday_busy:
+                continue
+            if name == "sector" and sector_busy:
                 continue
             row = saved.get(name) or {}
             # 交给 breaker 自己解释: open_until 是 monotonic 基准的绝对时刻, 跨进程

@@ -144,7 +144,7 @@ def test_empty_report_and_truncation_and_bad_date() -> None:
         fetch_market_day("20261013", get=boom)
 
 
-def test_backfill_overwrites_ths_and_keeps_days_that_fail(tmp_path) -> None:
+def test_backfill_overwrites_ths_and_keeps_days_that_fail(tmp_path, monkeypatch) -> None:
     store.write_rows(
         tmp_path,
         "stock",
@@ -185,23 +185,30 @@ def test_backfill_overwrites_ths_and_keeps_days_that_fail(tmp_path) -> None:
         ],
     )
 
-    def fake(url, *, params=None, headers=None, timeout=None):
-        params = params or {}
-        if "2026-10-14" in params["filter"]:
+    full = _market_day_rows("2026-10-13")
+    full_by_code = {row["code"]: row for row in full}
+    full_by_code["600036"] = {
+        "symbol": "600036.SH", "code": "600036", "name": "招商银行",
+        "trade_date": "2026-10-13", "main_net": -564626000.0,
+        "large_net": -1000000.0, "super_net": -500000.0, "source": SOURCE,
+    }
+    full_by_code["600519"] = {
+        "symbol": "600519.SH", "code": "600519", "name": "贵州茅台",
+        "trade_date": "2026-10-13", "main_net": 50401248.0,
+        "large_net": 100000.0, "super_net": 200000.0, "source": SOURCE,
+    }
+    full = [row for row in full_by_code.values() if row["code"] != "000858"]
+
+    def fake_market_day(day, **_kwargs):
+        if day == "2026-10-14":
             raise RuntimeError("datacenter down")
-        return _response(
-            _page(
-                [
-                    _raw("600036", "SH", "招商银行", -56462.6, -100.0, -50.0),
-                    _raw("600519", "SH", "贵州茅台", 5040.1248, 10.0, 20.0),
-                ]
-            )
-        )
+        return full
+
+    monkeypatch.setattr("app.fund_flow.backfill.fetch_market_day", fake_market_day)
 
     result = backfill_dates(
         tmp_path,
         ["2026-10-13", "2026-10-14"],
-        get=fake,
         sleeper=lambda _seconds: None,
         concurrency=2,
         spacing_s=0,
@@ -629,10 +636,16 @@ def test_cli_backfill_command(tmp_path, monkeypatch, capsys) -> None:
         lambda _data_dir, **_kwargs: ["2026-10-13"],
     )
 
-    def fake(url, *, params=None, headers=None, timeout=None):
-        return _response(_page([_raw("600519", "SH", "贵州茅台", 5040.1248, 1, 2)]))
-
-    monkeypatch.setattr("app.eastmoney.client.em_get", fake)
+    rows = _market_day_rows("2026-10-13")
+    rows.append({
+        "symbol": "600519.SH", "code": "600519", "name": "贵州茅台",
+        "trade_date": "2026-10-13", "main_net": 50401248.0,
+        "large_net": 100000.0, "super_net": 200000.0, "source": SOURCE,
+    })
+    monkeypatch.setattr(
+        "app.fund_flow.backfill.fetch_market_day",
+        lambda day, **_kwargs: rows,
+    )
     code = main(
         [
             "--days",
@@ -650,8 +663,10 @@ def test_cli_backfill_command(tmp_path, monkeypatch, capsys) -> None:
     assert "2026-10-13 wrote=" in text
     assert "errors=0" in text
     frame = store.read_partition(tmp_path, "stock", "2026-10-13")
-    assert frame["symbol"][0] == "600519.SH"
-    assert frame["main_net"][0] == pytest.approx(50401248)
-    assert frame["source"][0] == SOURCE
+    assert frame.height >= store.FULL_MARKET_MIN
+    by_code = {row["code"]: row for row in frame.to_dicts()}
+    assert by_code["600519"]["symbol"] == "600519.SH"
+    assert by_code["600519"]["main_net"] == pytest.approx(50401248)
+    assert set(frame["source"].to_list()) == {SOURCE}
     monkeypatch.undo()
     assert main(["--data-dir", str(tmp_path)]) == 2

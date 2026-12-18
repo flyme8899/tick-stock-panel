@@ -125,6 +125,9 @@ def call_with_retry(
         except CircuitOpenError:
             raise
         except Exception as exc:
+            # 调用方主动停止（deadline / cancel）不是源站故障：不重试、不计熔断。
+            if getattr(exc, "stop_requested", False):
+                raise
             last = exc
             breaker.failure()
             if attempt >= MAX_RETRIES or not breaker.allow():

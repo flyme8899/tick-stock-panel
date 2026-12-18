@@ -640,18 +640,59 @@ def _warn_stock_range_anomalies(frame: pl.DataFrame) -> None:
             )
 
 
+def stock_null_ratio(frame: pl.DataFrame) -> float:
+    """非 B 股个股行里 ``large_net`` 或 ``super_net`` 为空的比例。
+
+    分母排除 ``b_share`` 桶（200/201/900）：上游本来就不保证覆盖 B 股，
+    把它们算进分母会把「只有 B 股空列」也误判成不纯。分母为 0（空表或全是
+    B 股）返回 0.0。只做纯计算，不读写磁盘。
+    """
+    if frame is None or frame.is_empty():
+        return 0.0
+    height = frame.height
+    if "code" in frame.columns:
+        codes = frame.get_column("code").to_list()
+        keep = [board_of(str(code or "")) != "b_share" for code in codes]
+    else:
+        keep = [True] * height
+    total = sum(1 for item in keep if item)
+    if total == 0:
+        return 0.0
+    if total != height:
+        frame = frame.filter(pl.Series("_non_b", keep, dtype=pl.Boolean))
+    nulls = pl.Series([False] * total, dtype=pl.Boolean)
+    for column in ("large_net", "super_net"):
+        if column in frame.columns:
+            column_nulls = frame.get_column(column).is_null()
+        else:
+            column_nulls = pl.Series([True] * total, dtype=pl.Boolean)
+        nulls = nulls | column_nulls
+    return int(nulls.sum()) / total
+
+
 def audit_stock_source_purity(
     data_dir: Path,
     last_n_days: int = 5,
     min_datacenter_ratio: float = 0.98,
     min_non_null_ratio: float = 0.99,
+    *,
+    start: str | None = None,
+    end: str | None = None,
 ) -> dict:
     """只读自检最近若干交易日的个股资金流源纯度。
 
     检查最近 ``last_n_days`` 个有数据的 ``stock`` 分区：东财数据中心行占比和
-    ``large_net`` / ``super_net`` 非空率。返回结构化结果供运维巡检或单测复用。"""
+    ``large_net`` / ``super_net`` 非空率。传了 ``start`` / ``end`` 时按日期
+    范围过滤（含两端），不再用 ``last_n_days`` 截断。返回结构化结果供运维巡检
+    或单测复用。"""
     all_days = list_dates(data_dir, "stock")
-    picked = all_days[-last_n_days:] if last_n_days > 0 else []
+    if start is not None or end is not None:
+        picked = [
+            day for day in all_days
+            if (start is None or day >= start) and (end is None or day <= end)
+        ]
+    else:
+        picked = all_days[-last_n_days:] if last_n_days > 0 else []
     issues: list[str] = []
     daily: list[dict] = []
     if not picked:
@@ -972,7 +1013,15 @@ def set_heartbeat_clock(clock) -> None:
 
 def _now_stamp() -> str:
     clock = _heartbeat_clock
-    return (clock() if clock is not None else datetime.now()).isoformat(timespec="seconds")
+    # 默认必须用带时区的北京时间：容器宿主是 UTC 时裸 ``datetime.now()`` 会比
+    # 北京墙钟早 8 小时，health() 按北京时间解析会把活着的循环误判成停摆。
+    moment = clock() if clock is not None else cn_now()
+    moment = (
+        moment.replace(tzinfo=CN_TZ)
+        if moment.tzinfo is None
+        else moment.astimezone(CN_TZ)
+    )
+    return moment.isoformat(timespec="seconds")
 
 
 def update_kind_state(data_dir: Path, kind: str, **fields: object) -> dict:
