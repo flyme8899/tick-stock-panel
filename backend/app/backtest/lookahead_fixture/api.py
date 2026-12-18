@@ -39,14 +39,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
-from .entries import replay_t_rounds_offline
+from .entries import replay_t_rounds_offline, replay_t_rounds_offline_bar
 from .errors import KeySpecError, LookaheadInvariantError
-from .invariant import KeySpec, assert_invariant as _assert_invariant
+from .invariant import KeySpec
+from .invariant import assert_invariant as _assert_invariant
 from .registry import (
     ENTRY_T_ROUNDS_OFFLINE,
+    ENTRY_T_ROUNDS_OFFLINE_BAR,
+    T_ROUNDS_OFFLINE_BAR_COMPARE,
     T_ROUNDS_OFFLINE_COMPARE,
     T_ROUNDS_OFFLINE_IDENTITY,
     EntrySpec,
@@ -54,15 +58,15 @@ from .registry import (
     list_entries,
     register_entry,
 )
-from .truncate import T_KIND_DATE
+from .truncate import T_KIND_DATE, T_KIND_TIMESTAMP
 
 __all__ = [
     "ReplayResult",
-    "run_truncated_replay",
-    "build_baseline",
-    "assert_invariant",
     "assert_causal_order",
+    "assert_invariant",
+    "build_baseline",
     "ensure_default_entries_registered",
+    "run_truncated_replay",
 ]
 
 
@@ -92,7 +96,7 @@ def ensure_default_entries_registered() -> None:
     """
     try:
         get_entry(ENTRY_T_ROUNDS_OFFLINE)
-    except Exception:  # 未注册 → 装上；已注册 → 保持原样（幂等）
+    except Exception:  # noqa: BLE001 - 未注册 → 装上；已注册 → 保持原样（幂等）
         register_entry(
             EntrySpec(
                 entry_id=ENTRY_T_ROUNDS_OFFLINE,
@@ -104,6 +108,23 @@ def ensure_default_entries_registered() -> None:
                 ),
                 replay=replay_t_rounds_offline,
                 note="做 T 离线纸面回测（run_mode_a_backtest），t 为交易日",
+            ),
+            replace=True,
+        )
+    try:
+        get_entry(ENTRY_T_ROUNDS_OFFLINE_BAR)
+    except Exception:  # noqa: BLE001 - 未注册 → 装上；已注册 → 保持原样（幂等）
+        register_entry(
+            EntrySpec(
+                entry_id=ENTRY_T_ROUNDS_OFFLINE_BAR,
+                t_kind=T_KIND_TIMESTAMP,
+                key_spec=KeySpec(
+                    identity=T_ROUNDS_OFFLINE_IDENTITY,
+                    compare=T_ROUNDS_OFFLINE_BAR_COMPARE,
+                    t_field="leg1_ts",
+                ),
+                replay=replay_t_rounds_offline_bar,
+                note="做 T 离线回测的 bar 级时间戳截断入口（从原始分钟帧按盘中 t 重算特征）",
             ),
             replace=True,
         )
@@ -205,7 +226,7 @@ def assert_invariant(
                 "裸记录列表无法反查比对键，而'猜一套键'正是假绿的来源。"
             )
         ensure_default_entries_registered()
-        key_spec = get_entry(getattr(replayed, "entry_id")).key_spec
+        key_spec = get_entry(replayed.entry_id).key_spec
     _assert_invariant(
         baseline,
         replayed,

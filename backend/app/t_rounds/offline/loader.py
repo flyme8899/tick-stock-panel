@@ -56,7 +56,7 @@ from __future__ import annotations
 
 import gzip
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -415,6 +415,160 @@ def load_minute_export(
     )
 
 
+def _prepare_minute_frame(frame: pl.DataFrame) -> pl.DataFrame:
+    """规范化 + 去重 + 排序一份分钟帧（parquet 直读与内存审计共用）。"""
+    missing = [c for c in MINUTE_COLUMNS if c not in frame.columns]
+    if missing:
+        raise ValueError(f"分钟帧缺列 {missing}; 需要 {list(MINUTE_COLUMNS)}")
+    out = _normalize(frame)
+    for extra in ("date", "trade_date"):
+        if extra in out.columns:
+            out = out.drop(extra)
+    out = out.sort(["symbol", "datetime"])
+    return out.unique(subset=["symbol", "datetime"], keep="first", maintain_order=True)
+
+
+def prepare_loaded_minutes(
+    frame: pl.DataFrame,
+    *,
+    align_hint: Mapping[str, Any] | None = None,
+    inputs: tuple[str, ...] = (),
+    skipped: tuple[str, ...] = (),
+) -> LoadedMinutes:
+    """把一份**内存里的原始分钟帧**变成已判同尺 / 已对齐的 `LoadedMinutes`.
+
+    与 `load_minute_export` / `load_minute_parquet` 共用同一套规范、同尺判定与
+    对齐逻辑 —— 审计夹具不能另起一套（否则截断重放会因入口不同而假绿）。
+    缺必需列直接抛错，不返回空帧。
+    """
+    if frame is None or frame.is_empty():
+        raise ValueError("分钟帧为空; 无法做同尺判定")
+    merged = _prepare_minute_frame(frame)
+    caliber = assess_caliber(merged)
+    aligned_frame, did_align = align_minute_frame(merged, align_hint=align_hint)
+    return LoadedMinutes(
+        frame=aligned_frame,
+        caliber=caliber,
+        inputs=tuple(inputs),
+        skipped=tuple(skipped),
+        aligned=did_align,
+    )
+
+
+def _partition_files(path: Path) -> list[Path]:
+    """一个分区目录下的 parquet 文件（`part.parquet` 优先，否则全部 *.parquet）。"""
+    direct = path / "part.parquet"
+    if direct.is_file():
+        return [direct]
+    files = sorted(p for p in path.glob("*.parquet") if p.is_file())
+    if files:
+        return files
+    # 也允许直接给 kline_minute 根目录：展开 date=* 子分区
+    out: list[Path] = []
+    for child in sorted(path.iterdir()):
+        if child.is_dir() and child.name.startswith("date="):
+            out.extend(_partition_files(child))
+    return out
+
+
+def load_minute_parquet(
+    paths: Iterable[Path | str],
+    *,
+    align_hint: Mapping[str, Any] | None = None,
+    research_start: date | None = None,
+    symbols: Iterable[str] | None = None,
+    columns: Sequence[str] | None = None,
+) -> LoadedMinutes:
+    """直接读 `kline_minute/date=YYYY-MM-DD/part.parquet` 分区 → `LoadedMinutes`.
+
+    参数:
+      paths: 分区目录（如 `.../date=2026-12-08`）或单个 parquet 文件路径。
+             缺目录/空分区/缺列都进 `skipped` 写明原因，**不回退邻日**。
+      align_hint: 混尺时的对齐引子（与 `load_minute_export` 同语义）。
+      research_start: 研究窗起点，默认 `constants.RESEARCH_WINDOW_START`。
+      symbols: 只要这些标的；None = 全要。
+      columns: 投影列；必须含 `MINUTE_COLUMNS`，否则仍按缺列跳过。
+
+    行列规范化、午休结构断言、同尺判定与对齐**全部复用既有实现**：
+    `assess_caliber` / `align_minute_frame` / `assert_end_of_bar_lunch_gap`
+    是调用方（`features.build_offline_feature_frame` 内含午休断言）的同一口径。
+    """
+    start = research_start or C.RESEARCH_WINDOW_START
+    wanted = {str(s) for s in symbols} if symbols is not None else None
+    projection = list(columns) if columns is not None else list(MINUTE_COLUMNS)
+    if "datetime" not in projection:
+        projection.append("datetime")
+    if "symbol" not in projection:
+        projection.append("symbol")
+
+    frames: list[pl.DataFrame] = []
+    inputs: list[str] = []
+    skipped: list[str] = []
+
+    for raw in paths:
+        path = Path(raw)
+        if not path.exists():
+            skipped.append(f"{path.name}: 分区路径不存在(不回退邻日)")
+            continue
+        try:
+            files = [path] if path.is_file() else _partition_files(path)
+            if not files:
+                skipped.append(f"{path.name}: 分区内没有 parquet 文件")
+                continue
+            frames_in: list[pl.DataFrame] = []
+            for f in files:
+                read_cols = [c for c in projection if c in pl.read_parquet_schema(f)]
+                missing_proj = [c for c in MINUTE_COLUMNS if c not in read_cols]
+                if missing_proj:
+                    raise ValueError(f"缺列 {missing_proj}")
+                frames_in.append(pl.read_parquet(f, columns=read_cols))
+            frame = pl.concat(frames_in, how="vertical")
+        except Exception as exc:  # noqa: BLE001 - 坏分区不该让整批挂掉
+            skipped.append(f"{path.name}: 读取失败 {type(exc).__name__}: {exc}")
+            continue
+        missing = [c for c in MINUTE_COLUMNS if c not in frame.columns]
+        if missing:
+            skipped.append(f"{path.name}: 缺列 {missing}")
+            continue
+        if frame.is_empty():
+            skipped.append(f"{path.name}: 空分区")
+            continue
+
+        frame = _normalize(frame)
+        frame = frame.filter(pl.col("datetime").dt.date() >= start)
+        if wanted is not None:
+            frame = frame.filter(pl.col("symbol").is_in(sorted(wanted)))
+        if frame.is_empty():
+            skipped.append(f"{path.name}: 全部早于研究窗(<{start.isoformat()}), 无数据")
+            continue
+        frames.append(frame)
+        inputs.append(str(path))
+
+    if not frames:
+        return LoadedMinutes(
+            frame=pl.DataFrame(),
+            caliber=CaliberReport(days=()),
+            inputs=(),
+            skipped=tuple(skipped),
+        )
+
+    merged = pl.concat(frames, how="vertical").sort(["symbol", "datetime"])
+    before = merged.height
+    merged = merged.unique(subset=["symbol", "datetime"], keep="first", maintain_order=True)
+    if merged.height != before:
+        skipped.append(f"合并后去重: 丢弃 {before - merged.height} 行重复 (symbol, datetime)")
+
+    caliber = assess_caliber(merged)
+    aligned_frame, did_align = align_minute_frame(merged, align_hint=align_hint)
+    return LoadedMinutes(
+        frame=aligned_frame,
+        caliber=caliber,
+        inputs=tuple(inputs),
+        skipped=tuple(skipped),
+        aligned=did_align,
+    )
+
+
 def assert_no_market_open_impersonation(frame: pl.DataFrame) -> None:
     """断言帧里没有被改标成 09:25 的竞价 bar。
 
@@ -561,5 +715,7 @@ __all__ = [
     "assert_no_market_open_impersonation",
     "assess_caliber",
     "load_minute_export",
+    "load_minute_parquet",
+    "prepare_loaded_minutes",
     "shift_within_day",
 ]

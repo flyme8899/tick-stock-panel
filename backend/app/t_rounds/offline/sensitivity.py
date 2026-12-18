@@ -56,10 +56,10 @@ n_rounds_opened = completed + unreverted_at_cutoff + data_truncated + limit_lock
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
-from .. import constants as C
 from ..models import TRoundRecord
 from . import costs as costs_mod
 from .backtest import (
@@ -248,7 +248,8 @@ def build_cost_sensitivity(summary: BacktestSummary) -> tuple[CostSensitivityRow
     """
     records = summary.records
     completed = [r for r in records if r.round_status == "completed"]
-    mtm_total = sum(float(r.mtm_pnl) for r in records if r.mtm_pnl is not None)
+    mtm_records = [r for r in records if r.mtm_pnl is not None]
+    mtm_total = sum(float(r.mtm_pnl) for r in mtm_records)
     n_rounds = sum(g.counts.rounds for g in summary.groups)
     n_completed = sum(g.counts.completed for g in summary.groups)
     gross_net_sum = sum(
@@ -258,11 +259,18 @@ def build_cost_sensitivity(summary: BacktestSummary) -> tuple[CostSensitivityRow
     rows: list[CostSensitivityRow] = []
     for tier in costs_mod.COST_TIERS_SENSITIVITY:
         net_sum = 0.0
+        mtm_net_sum = 0.0
         amount_sum = 0.0
         for rec in completed:
             net, amount = _replay_completed_net(rec, tier)
             net_sum += net
             amount_sum += amount
+        # 未回摆轮与 limit_locked 的盯市核算同样要扣一整轮平仓成本（旧实现
+        # mtm_total 按 0 成本加回，是乐观偏差）。0bp 档成本为 0，与旧口径一致。
+        for rec in mtm_records:
+            mtm_cost = _mtm_cost_for_tier(rec, tier)
+            mtm_net_sum += float(rec.mtm_pnl) - mtm_cost
+            amount_sum += mtm_cost
         # 毛期望值: 与 `GroupSummary.expectancy` **同一个式子**
         # (Σcompleted净 + Σ盯市) / 分母。0bp 档的净期望值必然与它相等 —— 这条
         # 恒等式是跑表正确性的第一道自检(单测直接断言), 因为 0bp 扣的是 0。
@@ -276,12 +284,10 @@ def build_cost_sensitivity(summary: BacktestSummary) -> tuple[CostSensitivityRow
                 cost_amount_sum=amount_sum,
                 # 毛期望值每档相同 —— 它就是主报告那个数, 不随成本假设变。
                 expectancy_gross=gross_expectancy,
-                # 净期望值: 分子换成该档扣过成本的 completed 净价差之和, **盯市部分
-                # 原样搬运**(mtm 不扣成本, 见 _settle docstring); 分母 n_rounds 与
-                # 主口径逐字一致。写成一整段的 Σ 而不是传列表, 是因为这里把
-                # completed 的净价差先逐轮加总了, 避免再分配一个等长列表。
+                # 净期望值: 分子 = 该档扣过成本的 completed 净价差 + 同步扣减
+                # 平仓成本后的盯市净额(mtm_net_sum); 分母 n_rounds 与主口径逐字一致。
                 expectancy_net=(
-                    (net_sum + mtm_total) / n_rounds if n_rounds else None
+                    (net_sum + mtm_net_sum) / n_rounds if n_rounds else None
                 ),
                 n_rounds_opened=n_rounds,
                 completed_rate=(n_completed / n_rounds) if n_rounds else None,
@@ -290,60 +296,327 @@ def build_cost_sensitivity(summary: BacktestSummary) -> tuple[CostSensitivityRow
     return tuple(rows)
 
 
-def build_regime_report() -> RegimeReport:
-    """Regime 附报。本拍两个分组键都**没有数据来源**，整组 `data_pending`。
-
-    `cells` 仍然按「分组键 × 分桶 × 五档」铺满 —— 结构先立住。将来接上日收益与
-    涨跌停价，只需填 `expectancy_net` / `n_rounds` 并把 `regime_source` 换成实际来源
-    标签，报告结构与消费方都不用改。
-    """
-    cells: list[RegimeCell] = []
-    for key, buckets in (
-        (REGIME_KEY_DAY, REGIME_DAY_BUCKETS),
-        (REGIME_KEY_NEAR_LIMIT, REGIME_NEAR_LIMIT_BUCKETS),
-    ):
-        del key
-        for bucket in buckets:
-            for tier in costs_mod.COST_TIERS_SENSITIVITY:
-                cells.append(
-                    RegimeCell(
-                        bucket=bucket,
-                        cost_bp_tier=tier,
-                        expectancy_net=None,
-                        n_rounds=0,
-                    )
-                )
-    return RegimeReport(
-        regime_day_source=REGIME_SOURCE_DAY,
-        near_limit_source=REGIME_SOURCE_NEAR_LIMIT,
-        cells=tuple(cells),
-        note=(
-            "Regime 附报结构已建, 但本拍两个分组键都没有数据来源: "
-            "regime_day 需要前收盘价(特征表只有日内分钟数据), "
-            "near_limit 需要涨跌停价(继承 LIMIT_LOCK_SOURCE_PENDING)。"
-            "整组标 data_pending, 计数 0, 不编造; 不挡主跑表, 也不删列。"
-        ),
+def _mtm_cost_for_tier(record: TRoundRecord, tier: str) -> float:
+    """未回摆/锁死轮按盯市价平仓的一轮成本金额（严格档位公式）。"""
+    if record.mtm_price is None or record.leg1_price is None or record.leg1_qty is None:
+        raise ValueError(
+            f"mtm 记录缺 leg1_price/mtm_price/leg1_qty: {record.t_round_id}"
+        )
+    return costs_mod.cost_amount_for_tier(
+        tier,
+        leg1_price=float(record.leg1_price),
+        leg2_price=float(record.mtm_price),
+        qty=int(record.leg1_qty),
     )
 
 
-def build_sensitivity_payload(summary: BacktestSummary) -> dict[str, Any]:
+# ---------------------------------------------------------------- 真实成本核算（bp of notional）
+
+
+@dataclass(frozen=True, slots=True)
+class RealCostAccounting:
+    """按真实 A 股成本模型折算的 bp-of-notional 期望值核算。"""
+
+    model: Any
+    n_rounds: int
+    n_costed_rounds: int
+    expectancy_gross_bp: float | None
+    expectancy_net_bp: float | None
+    cost_bp_mean: float | None
+    break_even_half_spread_bp: float | None
+    scenario_expectancy_net_bp: dict[str, float | None] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "model": {
+                "notional_cny": self.model.notional_cny,
+                "commission_bp": self.model.commission_bp,
+                "min_commission_cny": self.model.min_commission_cny,
+                "stamp_bp": self.model.stamp_bp,
+                "transfer_bp": self.model.transfer_bp,
+                "half_spread_bp": self.model.half_spread_bp,
+            },
+            "n_rounds": self.n_rounds,
+            "n_costed_rounds": self.n_costed_rounds,
+            "expectancy_gross_bp": self.expectancy_gross_bp,
+            "expectancy_net_bp": self.expectancy_net_bp,
+            "cost_bp_mean": self.cost_bp_mean,
+            "break_even_half_spread_bp": self.break_even_half_spread_bp,
+            "scenario_expectancy_net_bp": dict(self.scenario_expectancy_net_bp),
+        }
+
+
+def _record_gross_cost_bp(
+    record: TRoundRecord, exit_price: float, model: costs_mod.CostModel
+) -> tuple[float, float]:
+    """返回该轮 `(gross_bp, cost_bp)`（均为 bp of notional）。"""
+    if record.leg1_price is None:
+        raise ValueError(f"记录缺 leg1_price: {record.t_round_id}")
+    leg1 = float(record.leg1_price)
+    exit_px = float(exit_price)
+    if record.leg1_side == "sell":
+        sell_px, buy_px = leg1, exit_px
+    else:
+        buy_px, sell_px = leg1, exit_px
+    avg_px = costs_mod.notional_avg_legs(sell_px, buy_px, 1.0)
+    if avg_px <= 0:
+        raise ValueError(f"记录均价非法: {record.t_round_id}")
+    gross_bp = (sell_px - buy_px) / avg_px * 10_000.0
+    qty = costs_mod.qty_for_notional(leg1, model.notional_cny)
+    breakdown = costs_mod.real_cost_breakdown(
+        leg1, exit_px, qty, leg1_side=record.leg1_side, model=model
+    )
+    return gross_bp, breakdown.total_bp_of_notional
+
+
+def _account_bp(
+    records: tuple[TRoundRecord, ...],
+    *,
+    n_rounds: int,
+    model: costs_mod.CostModel,
+) -> tuple[float | None, float | None, int]:
+    gross_sum = 0.0
+    net_sum = 0.0
+    costed = 0
+    for rec in records:
+        exit_price: float | None = None
+        if rec.round_status == "completed" and rec.leg2_price is not None:
+            exit_price = float(rec.leg2_price)
+        elif rec.mtm_pnl is not None and rec.mtm_price is not None:
+            exit_price = float(rec.mtm_price)
+        if exit_price is None or rec.leg1_price is None:
+            continue
+        gross_bp, cost_bp = _record_gross_cost_bp(rec, exit_price, model)
+        gross_sum += gross_bp
+        net_sum += gross_bp - cost_bp
+        costed += 1
+    if n_rounds <= 0:
+        return None, None, costed
+    return gross_sum / n_rounds, net_sum / n_rounds, costed
+
+
+def build_real_cost_accounting(
+    summary: BacktestSummary,
+    *,
+    model: costs_mod.CostModel = costs_mod.DEFAULT_COST_MODEL,
+) -> RealCostAccounting:
+    """真实成本模型下的 bp-of-notional 毛/净期望、成本与 break-even 半价差。"""
+    records = summary.records
+    n_rounds = sum(g.counts.rounds for g in summary.groups)
+    gross_bp, net_bp, costed = _account_bp(records, n_rounds=n_rounds, model=model)
+    fee_only_model = replace(model, half_spread_bp=0.0)
+    _, fee_only_net_bp, _ = _account_bp(
+        records, n_rounds=n_rounds, model=fee_only_model
+    )
+    break_even = (
+        costs_mod.break_even_half_spread_bp(fee_only_net_bp)
+        if fee_only_net_bp is not None
+        else None
+    )
+    scenarios: dict[str, float | None] = {}
+    for name, half_bp in costs_mod.SPREAD_SCENARIO_HALF_SPREAD_BP.items():
+        scen_model = replace(model, half_spread_bp=half_bp)
+        _, scen_net, _ = _account_bp(records, n_rounds=n_rounds, model=scen_model)
+        scenarios[name] = scen_net
+    return RealCostAccounting(
+        model=model,
+        n_rounds=n_rounds,
+        n_costed_rounds=costed,
+        expectancy_gross_bp=gross_bp,
+        expectancy_net_bp=net_bp,
+        cost_bp_mean=(
+            (gross_bp - net_bp) if gross_bp is not None and net_bp is not None else None
+        ),
+        break_even_half_spread_bp=break_even,
+        scenario_expectancy_net_bp=scenarios,
+    )
+
+
+REGIME_SOURCE_EXTERNAL_DAY: Final = "external_index_daily_regime"
+REGIME_SOURCE_EXTERNAL_NEAR: Final = "external_near_limit_labels"
+REGIME_DAY_LABEL_TO_BUCKET: Final = {"up": "up", "down": "down", "neutral": "flat"}
+
+
+def _bucket_expectancy_net(
+    records: list[TRoundRecord], tier: str
+) -> tuple[float | None, int]:
+    """按该档成本重放一组记录的净期望（与主口径同分母：包含未回摆/锁死/截断）。"""
+    if not records:
+        return None, 0
+    total = 0.0
+    for rec in records:
+        if rec.round_status == "completed" and rec.gross_spread is not None:
+            cost = costs_mod.cost_amount_for_tier(
+                tier,
+                leg1_price=float(rec.leg1_price),
+                leg2_price=float(rec.leg2_price),
+                qty=int(rec.leg1_qty),
+            )
+            total += float(rec.gross_spread) - cost
+        elif rec.mtm_pnl is not None and rec.mtm_price is not None:
+            cost = _mtm_cost_for_tier(rec, tier)
+            total += float(rec.mtm_pnl) - cost
+        # data_truncated 等不可标价轮次进分母但不进分子（保守）
+    return total / len(records), len(records)
+
+
+def _validate_regime_labels(
+    summary: BacktestSummary, labels: dict[Any, str], *, allowed: dict[str, str] | tuple[str, ...]
+) -> None:
+    record_dates = {r.trade_date for r in summary.records}
+    missing = sorted(d for d in record_dates if d not in labels)
+    if missing:
+        raise ValueError(f"regime 标签未覆盖交易日: {missing[:5]}...")
+    valid = set(allowed.keys()) if isinstance(allowed, dict) else set(allowed)
+    bad = sorted({str(v) for v in labels.values() if v not in valid})
+    if bad:
+        raise ValueError(f"regime 标签含未知值 {bad}; 合法值: {sorted(valid)}")
+
+
+def build_regime_report(
+    summary: BacktestSummary | None = None,
+    *,
+    regime_labels: Mapping[Any, str] | None = None,
+    near_limit_labels: Mapping[Any, str] | None = None,
+    cost_bp_tier: str | None = None,
+) -> RegimeReport:
+    """Regime 附报。
+
+    不传 `regime_labels` / `near_limit_labels` 时保持旧行为：两个分组键都标
+    `data_pending`、计数 0。传入外部日线指数 regime 标签（`date -> up/down/neutral`）
+    与 `summary` 后，按分桶重放五档成本并填真实的 `n_rounds` / `expectancy_net`；
+    `neutral` 归入 `flat` 桶（预注册映射）。
+    """
+    tiers = (
+        (cost_bp_tier,)
+        if cost_bp_tier is not None
+        else costs_mod.COST_TIERS_SENSITIVITY
+    )
+    for tier in tiers:
+        if tier not in costs_mod.COST_TIERS_SENSITIVITY:
+            raise ValueError(f"未知成本档位 {tier!r}")
+
+    if regime_labels is not None and summary is None:
+        raise ValueError("传入 regime_labels 时必须同时传 summary，否则无记录可分组")
+    if near_limit_labels is not None and summary is None:
+        raise ValueError("传入 near_limit_labels 时必须同时传 summary")
+
+    day_src = REGIME_SOURCE_DAY
+    near_src = REGIME_SOURCE_NEAR_LIMIT
+    day_bucket_records: dict[str, list[TRoundRecord]] | None = None
+    near_bucket_records: dict[str, list[TRoundRecord]] | None = None
+
+    if regime_labels is not None and summary is not None:
+        labels = {k: str(v) for k, v in regime_labels.items()}
+        _validate_regime_labels(summary, labels, allowed=REGIME_DAY_LABEL_TO_BUCKET)
+        day_src = REGIME_SOURCE_EXTERNAL_DAY
+        day_bucket_records = {b: [] for b in REGIME_DAY_BUCKETS}
+        for rec in summary.records:
+            bucket = REGIME_DAY_LABEL_TO_BUCKET[labels[rec.trade_date]]
+            day_bucket_records[bucket].append(rec)
+
+    if near_limit_labels is not None and summary is not None:
+        labels = {k: str(v) for k, v in near_limit_labels.items()}
+        _validate_regime_labels(summary, labels, allowed=REGIME_NEAR_LIMIT_BUCKETS)
+        near_src = REGIME_SOURCE_EXTERNAL_NEAR
+        near_bucket_records = {b: [] for b in REGIME_NEAR_LIMIT_BUCKETS}
+        for rec in summary.records:
+            near_bucket_records[labels[rec.trade_date]].append(rec)
+
+    cells: list[RegimeCell] = []
+    for key, buckets, bucket_records in (
+        (REGIME_KEY_DAY, REGIME_DAY_BUCKETS, day_bucket_records),
+        (REGIME_KEY_NEAR_LIMIT, REGIME_NEAR_LIMIT_BUCKETS, near_bucket_records),
+    ):
+        del key
+        for bucket in buckets:
+            for tier in tiers:
+                if bucket_records is None:
+                    cells.append(
+                        RegimeCell(bucket=bucket, cost_bp_tier=tier, expectancy_net=None, n_rounds=0)
+                    )
+                else:
+                    exp, n = _bucket_expectancy_net(bucket_records[bucket], tier)
+                    cells.append(
+                        RegimeCell(
+                            bucket=bucket,
+                            cost_bp_tier=tier,
+                            expectancy_net=exp,
+                            n_rounds=n,
+                        )
+                    )
+
+    if day_bucket_records is not None or near_bucket_records is not None:
+        note = (
+            f"Regime 附报: regime_day 来源={day_src}; near_limit 来源={near_src}; "
+            f"每日标签由调用方传入 (day 规则: 预注册 10% 摆动, neutral 归 flat 桶); "
+            f"每组按 {list(tiers)} 重放, 未回摆/limit_locked 盯市同步扣成本; "
+            "不改变主表分母。"
+        )
+    else:
+        note = (
+            "Regime 附报结构已建, 但本拍两个分组键都没有数据来源: "
+            "regime_day 需要外部日线指数 regime 标签, "
+            "near_limit 需要外部涨跌停邻近标签(或 price_limits)。"
+            "整组标 data_pending, 计数 0, 不编造; 不挡主跑表, 也不删列。"
+        )
+    return RegimeReport(
+        regime_day_source=day_src,
+        near_limit_source=near_src,
+        cells=tuple(cells),
+        note=note,
+    )
+
+
+def build_sensitivity_payload(
+    summary: BacktestSummary,
+    *,
+    regime_labels: Mapping[Any, str] | None = None,
+    near_limit_labels: Mapping[Any, str] | None = None,
+    cost_bp_tier: str | None = None,
+) -> dict[str, Any]:
     """组进报告 JSON 的 `cost_sensitivity` 段（跑表 + Regime + 口径声明）。"""
     rows = build_cost_sensitivity(summary)
-    regime = build_regime_report()
+    regime = build_regime_report(
+        summary,
+        regime_labels=regime_labels,
+        near_limit_labels=near_limit_labels,
+        cost_bp_tier=cost_bp_tier,
+    )
+    accounting = build_real_cost_accounting(summary)
     return {
         "rows": [r.as_row() for r in rows],
         "columns": list(SENSITIVITY_COLUMNS),
         "regime": regime.as_dict(),
         "retail_assumption_tiers": list(costs_mod.RETAIL_ASSUMPTION_TIERS),
         "footnote_retail_assumption": costs_mod.FOOTNOTE_RETAIL_ASSUMPTION,
+        "real_cost_model": {
+            "notional_cny": costs_mod.DEFAULT_NOTIONAL_CNY,
+            "commission_bp": costs_mod.DEFAULT_COMMISSION_BP,
+            "min_commission_cny": costs_mod.DEFAULT_MIN_COMMISSION_CNY,
+            "stamp_bp": costs_mod.DEFAULT_STAMP_BP,
+            "transfer_bp": costs_mod.DEFAULT_TRANSFER_BP,
+            "half_spread_bp": costs_mod.DEFAULT_COST_MODEL.half_spread_bp,
+            "spread_scenarios_half_bp": dict(costs_mod.SPREAD_SCENARIO_HALF_SPREAD_BP),
+            "spread_scenario_note": costs_mod.SPREAD_SCENARIO_NOTE,
+            "expectancy_gross_bp": accounting.expectancy_gross_bp,
+            "expectancy_net_bp": accounting.expectancy_net_bp,
+            "cost_bp_mean": accounting.cost_bp_mean,
+            "break_even_half_spread_bp": accounting.break_even_half_spread_bp,
+            "scenario_expectancy_net_bp": dict(accounting.scenario_expectancy_net_bp),
+            "mtm_cost_deducted": True,
+        },
+        "break_even_half_spread_bp": accounting.break_even_half_spread_bp,
+        "real_cost_accounting": accounting.as_dict(),
         "notional_definition": (
             "notional = ((leg1_price + leg2_price) / 2.0) * qty; "
             "cost_amount = (cost_rate_pct / 100.0) * notional"
         ),
         "cost_design_pending_tier": COST_DESIGN_PENDING,
         "applied_to": (
-            "只对 completed 轮扣减(有已实现价差); unreverted_at_cutoff 的盯市盈亏 "
-            f"mtm_pnl 不扣成本(那不是一次真实平仓); {COST_DESIGN_PENDING} 为"
+            "completed 轮按该档成本扣减(有已实现价差); "
+            "unreverted_at_cutoff 与 limit_locked 的盯市核算同步扣减一整轮平仓成本; "
+            f"{COST_DESIGN_PENDING} 为"
             "不扣成本的对照口径, 非本表行"
         ),
     }
@@ -367,9 +640,11 @@ __all__ = [
     "SUMMARY_COL_RATE",
     "SUMMARY_COL_TIER",
     "CostSensitivityRow",
+    "RealCostAccounting",
     "RegimeCell",
     "RegimeReport",
     "build_cost_sensitivity",
+    "build_real_cost_accounting",
     "build_regime_report",
     "build_sensitivity_payload",
 ]

@@ -51,7 +51,12 @@ from .api import (
     ensure_default_entries_registered,
     run_truncated_replay,
 )
-from .entries import build_run_config, record_to_row, records_to_rows
+from .entries import (
+    build_bar_run_config,
+    build_run_config,
+    record_to_row,
+    records_to_rows,
+)
 from .errors import (
     KeySpecError,
     LookaheadFixtureError,
@@ -68,6 +73,8 @@ from .gate import (
 from .invariant import KeySpec, normalize_records, normalize_value
 from .registry import (
     ENTRY_T_ROUNDS_OFFLINE,
+    ENTRY_T_ROUNDS_OFFLINE_BAR,
+    T_ROUNDS_OFFLINE_BAR_COMPARE,
     T_ROUNDS_OFFLINE_COMPARE,
     T_ROUNDS_OFFLINE_IDENTITY,
     EntrySpec,
@@ -85,8 +92,11 @@ from .truncate import (
 
 __all__ = [
     "ENTRY_T_ROUNDS_OFFLINE",
+    "ENTRY_T_ROUNDS_OFFLINE_BAR",
     "GATE_STATUS_PENDING",
+    "T_KIND_DATE",
     "T_KIND_TIMESTAMP",
+    "T_ROUNDS_OFFLINE_BAR_COMPARE",
     "T_ROUNDS_OFFLINE_COMPARE",
     "T_ROUNDS_OFFLINE_IDENTITY",
     "EntrySpec",
@@ -101,6 +111,7 @@ __all__ = [
     "assert_causal_order",
     "assert_invariant",
     "assert_truncated",
+    "build_bar_run_config",
     "build_baseline",
     "build_run_config",
     "clear_registry_for_tests",

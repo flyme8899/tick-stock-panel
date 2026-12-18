@@ -75,8 +75,8 @@ from .backtest import (
     VIRTUAL_LOT_ASSUMPTION,
     BacktestSummary,
 )
-from .loader import CaliberReport
 from .costs import FOOTNOTE_RETAIL_ASSUMPTION
+from .loader import CaliberReport
 from .sensitivity import build_sensitivity_payload
 
 FEATURES_PARQUET: Final = "features.parquet"
@@ -171,7 +171,7 @@ def build_report_meta(
             "涨跌停锁死平不掉的轮次留在期望值分母里, 不计盯市, 也不算数据问题"
             "(那是流动性问题, 数据本身是完整的)"
         ),
-        "limit_lock_source": C.LIMIT_LOCK_SOURCE_PENDING,
+        "limit_lock_source": summary.limit_lock_source,
         "cost_gate_scope": (
             "5b 契约: cost_bp_tier 白名单 = design_pending ∪ {0bp,5bp,10bp,15bp,20bp}, "
             "非零档位必须配 cost_amount>0 (禁 silent 0)。"
@@ -180,16 +180,21 @@ def build_report_meta(
             "((leg1_price + leg2_price) / 2.0) * qty, cost_amount = (cost_rate_pct/100)*notional。"
             "主摘要 groups/expectancy 仍为 design_pending + 0 = 未扣任何成本的对照口径, "
             "与 cost_sensitivity 的 expectancy_net 不可混用。"
-            "成本只对 completed 轮扣减(有已实现价差); 未回摆轮的盯市盈亏 mtm_pnl 不扣成本。"
-            "精确拆分费率表(佣金/印花税/滑点, G1)仍为 design_pending: "
-            "本表是「若双边成本为 X」的敏感性曲线, 不是「真实成本为 X」的断言; "
+            "成本对 completed 轮扣减(有已实现价差), 未回摆轮与 limit_locked 的盯市核算"
+            "同步扣减一整轮平仓成本(修复旧实现 mtm_total 扣 0 的乐观偏差)。"
+            "cost_sensitivity.real_cost_model 为固定名义 50,000 元 + 佣金 2.5bp/边(最低 5 元/边) "
+            "+ 印花税 5bp 仅卖出 + 过户费 0.1bp/边 + 可接半价差情景档的拆解成本, "
+            "以 bp of notional 报告净期望与 break_even_half_spread_bp; "
+            "这些费率与半价差情景档是假设口径而非唯一真实成本; "
             + FOOTNOTE_RETAIL_ASSUMPTION
             + "。仍禁止据此宣称信号可做 / ε 最优 / 可交易。"
         ),
         "cost_sensitivity": build_sensitivity_payload(summary),
         "not_claimed_verified": (
             "本报告仅为离线同尺特征回测; ε 门禁、可卖老股实盘、分档成本、正式推送闸均未测通; "
-            "涨跌停(limit_locked)缺数据来源, 涨跌停锁死的轮次尚未识别; "
+            "未传 prev_close_map 时涨跌停(limit_locked)来源仍为 data_pending, "
+            "传入后按 app.price_limits 精确规则识别(仍需人工确认); "
+            "真实成本参数与半价差情景档为假设口径, 未与实盘成交回单核对; "
             "修完路径前视之后 A/B 的盈亏差仍不能当成信号优劣的结论"
         ),
         "disclaimer": DISCLAIMER_TEXT,

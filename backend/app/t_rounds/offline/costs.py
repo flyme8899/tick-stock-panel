@@ -65,6 +65,8 @@ cost_amount   = (cost_rate_pct / 100.0) * notional
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass, replace
 from typing import Final
 
 from .. import constants as C
@@ -180,12 +182,180 @@ def cost_amount_for_tier(
     return (rate_pct / 100.0) * notional_avg_legs(leg1_price, leg2_price, qty)
 
 
+# ---------------------------------------------------------------- 真实 A 股成本模型
+
+DEFAULT_NOTIONAL_CNY: Final = 50_000.0
+"""固定每轮名义金额（元）。整手股数由它换算，让高低价股的成本拖累可比。"""
+
+DEFAULT_COMMISSION_BP: Final = 2.5
+"""券商佣金默认 2.5bp/边（双边各收）。"""
+
+DEFAULT_MIN_COMMISSION_CNY: Final = 5.0
+"""单边最低佣金 5 元。"""
+
+DEFAULT_STAMP_BP: Final = 5.0
+"""印花税 5bp，**仅卖出单边**。"""
+
+DEFAULT_TRANSFER_BP: Final = 0.1
+"""过户费 0.1bp/边。"""
+
+SPREAD_SCENARIO_HALF_SPREAD_BP: Final[dict[str, float]] = {
+    "p50": 2.21,
+    "p75": 3.90,
+    "p90": 7.36,
+}
+"""半价差情景档（bp，单边）。来源：Item 22 生产只读盘点 depth5_intraday
+2026-10-16..2026-12-18 十五只固定做 T 池 1,992,572 条有效盘口的相对价差
+分位（p50 4.41 / p75 7.80 / p90 14.72 全价差 → 半价差 ≈ 上述值）。
+这是**样本池假设**，不代表全市场；只在报告里作情景敏感性，不宣称实测结论。
+"""
+
+SPREAD_SCENARIO_NOTE: Final = (
+    "半价差情景档来自 depth5_intraday 2026-10-16..2026-12-18 十五只固定做 T 池"
+    " 1,992,572 条有效盘口的相对价差分位（p50/p75/p90），仅为样本池情景假设，"
+    "不代表全市场成本；双边合计 = 2 × half_spread_bp"
+)
+
+SPREAD_SCENARIO_SLOPE_BP: Final = 2.0
+"""每 1bp 单边半价差对应的一轮双边成本 bp 数（买、卖各跨一次）。"""
+
+
+@dataclass(frozen=True, slots=True)
+class CostModel:
+    """真实 A 股成本参数（固定名义 + 最低佣金 + 印花税/过户费 + 可接半价差）。"""
+
+    notional_cny: float = DEFAULT_NOTIONAL_CNY
+    commission_bp: float = DEFAULT_COMMISSION_BP
+    min_commission_cny: float = DEFAULT_MIN_COMMISSION_CNY
+    stamp_bp: float = DEFAULT_STAMP_BP
+    transfer_bp: float = DEFAULT_TRANSFER_BP
+    half_spread_bp: float = 0.0
+
+
+DEFAULT_COST_MODEL: Final = CostModel()
+
+
+@dataclass(frozen=True, slots=True)
+class CostBreakdown:
+    """一轮（买入腿 + 卖出腿）的成本拆解（绝对额与 bp of notional）。"""
+
+    buy_price: float
+    sell_price: float
+    qty: int
+    buy_notional: float
+    sell_notional: float
+    notional: float
+    commission: float
+    stamp: float
+    transfer: float
+    spread: float
+    total: float
+    total_bp_of_notional: float
+
+
+def qty_for_notional(price: float, notional_cny: float = DEFAULT_NOTIONAL_CNY) -> int:
+    """固定名义 → 整手股数：`max(100, int(notional // (price*100)) * 100)`。"""
+    price_f = float(price)
+    notional_f = float(notional_cny)
+    if not math.isfinite(price_f) or price_f <= 0:
+        raise ValueError(f"price 必须为正的有限数, 收到 {price!r}")
+    if not math.isfinite(notional_f) or notional_f <= 0:
+        raise ValueError(f"notional_cny 必须为正的有限数, 收到 {notional_cny!r}")
+    lots = int(notional_f // (price_f * 100.0))
+    return max(100, lots * 100)
+
+
+def cost_model_for_spread_scenario(
+    scenario: str, *, base: CostModel = DEFAULT_COST_MODEL
+) -> CostModel:
+    """按情景档名（`p50`/`p75`/`p90`）生成带半价差的成本模型。"""
+    if scenario not in SPREAD_SCENARIO_HALF_SPREAD_BP:
+        raise KeyError(
+            f"未知半价差情景 {scenario!r}; 可用: {sorted(SPREAD_SCENARIO_HALF_SPREAD_BP)}"
+        )
+    return replace(base, half_spread_bp=SPREAD_SCENARIO_HALF_SPREAD_BP[scenario])
+
+
+def real_cost_breakdown(
+    leg1_price: float,
+    leg2_price: float,
+    qty: int,
+    *,
+    leg1_side: str = "sell",
+    model: CostModel = DEFAULT_COST_MODEL,
+) -> CostBreakdown:
+    """按真实 A 股结构拆解一轮成本（佣金最低 5 元/边 + 卖出印花税 + 过户费 + 半价差）。"""
+    if leg1_side not in ("sell", "buy"):
+        raise ValueError(f"leg1_side 只能是 'sell'/'buy', 收到 {leg1_side!r}")
+    if int(qty) <= 0:
+        raise ValueError(f"qty 必须为正整数, 收到 {qty!r}")
+    qty_i = int(qty)
+    p1, p2 = float(leg1_price), float(leg2_price)
+    if not (math.isfinite(p1) and p1 > 0 and math.isfinite(p2) and p2 > 0):
+        raise ValueError(f"腿价必须为正的有限数, 收到 {leg1_price!r}/{leg2_price!r}")
+    if leg1_side == "sell":
+        sell_price, buy_price = p1, p2
+    else:
+        buy_price, sell_price = p1, p2
+    buy_notional = buy_price * qty_i
+    sell_notional = sell_price * qty_i
+    notional = notional_avg_legs(buy_price, sell_price, qty_i)
+    commission = max(
+        model.min_commission_cny, buy_notional * model.commission_bp / 10_000.0
+    ) + max(model.min_commission_cny, sell_notional * model.commission_bp / 10_000.0)
+    stamp = sell_notional * model.stamp_bp / 10_000.0
+    transfer = (buy_notional + sell_notional) * model.transfer_bp / 10_000.0
+    spread = (buy_notional + sell_notional) * model.half_spread_bp / 10_000.0
+    total = commission + stamp + transfer + spread
+    return CostBreakdown(
+        buy_price=buy_price,
+        sell_price=sell_price,
+        qty=qty_i,
+        buy_notional=buy_notional,
+        sell_notional=sell_notional,
+        notional=notional,
+        commission=commission,
+        stamp=stamp,
+        transfer=transfer,
+        spread=spread,
+        total=total,
+        total_bp_of_notional=(total / notional * 10_000.0) if notional > 0 else 0.0,
+    )
+
+
+def break_even_half_spread_bp(
+    fee_only_expectancy_bp: float,
+    *,
+    spread_slope_bp: float = SPREAD_SCENARIO_SLOPE_BP,
+) -> float:
+    """净期望转负的临界单边半价差（bp）：`fee_only_expectancy_bp / 2`。"""
+    slope = float(spread_slope_bp)
+    if not math.isfinite(slope) or slope <= 0:
+        raise ValueError(f"spread_slope_bp 必须为正, 收到 {spread_slope_bp!r}")
+    return float(fee_only_expectancy_bp) / slope
+
+
 __all__ = [
     "COST_RATE_PCT_BY_TIER",
     "COST_TIERS_SENSITIVITY",
+    "DEFAULT_COMMISSION_BP",
+    "DEFAULT_COST_MODEL",
+    "DEFAULT_MIN_COMMISSION_CNY",
+    "DEFAULT_NOTIONAL_CNY",
+    "DEFAULT_STAMP_BP",
+    "DEFAULT_TRANSFER_BP",
     "FOOTNOTE_RETAIL_ASSUMPTION",
     "RETAIL_ASSUMPTION_TIERS",
+    "SPREAD_SCENARIO_HALF_SPREAD_BP",
+    "SPREAD_SCENARIO_NOTE",
+    "SPREAD_SCENARIO_SLOPE_BP",
+    "CostBreakdown",
+    "CostModel",
     "assert_grid_matches_whitelist",
+    "break_even_half_spread_bp",
     "cost_amount_for_tier",
+    "cost_model_for_spread_scenario",
     "notional_avg_legs",
+    "qty_for_notional",
+    "real_cost_breakdown",
 ]

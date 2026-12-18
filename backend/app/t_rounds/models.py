@@ -165,6 +165,12 @@ class TRoundRecord:
     """计 mtm 用的价格(14:57 前最后一根 `price`)。没有可靠价格时为 None。"""
     mtm_ts: datetime | None = None
     """计 mtm 用的那根 bar 的时刻。"""
+    mtm_unattainable: bool = False
+    """盯市价是否落在不可成交方向的涨跌停价（买回遇涨停 / 卖出遇跌停）。
+
+    True 表示 14:57 的盯市价按行情存在，但那个价位没有对手盘，真实平仓不可得；
+    `mtm_pnl` 仍作为纸面盯市值单列，但不得被读成可实现盈亏。
+    """
     liquidity_tier: str | None = None
     threshold_mult_start: float = 2.0
     """设计起点倍率 2.0。这是一个**设计假设**, 不是实测结论。"""
@@ -389,6 +395,7 @@ class TRoundRecord:
             "mtm_pnl": self.mtm_pnl,
             "mtm_price": self.mtm_price,
             "mtm_ts": _iso(self.mtm_ts),
+            "mtm_unattainable": self.mtm_unattainable,
             "liquidity_tier": self.liquidity_tier,
             "threshold_mult_start": self.threshold_mult_start,
             "threshold_bp_locked": self.threshold_bp_locked,

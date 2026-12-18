@@ -153,12 +153,15 @@ expectancy = (Σ completed 的净价差 + Σ 可盯市的未回摆轮盯市盈�
 """
 from __future__ import annotations
 
+import math
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Any, Final
 
 import polars as pl
 
+from app import price_limits
 from app.market_time import CN_TZ
 
 from .. import constants as C
@@ -241,6 +244,13 @@ class BucketCounts:
     这个桶涨起来，而真正的数据缺失反而被埋掉。
     """
 
+    no_fill_limit: int = 0
+    """第一腿（开仓）在成交 bar 遇到对应方向涨跌停（买不到 / 卖不出）而未成交。
+
+    同样**不是**一轮 T、不进分母；与 `no_fill_bar` 的区别是原因（流动性 vs
+    没有下一根可成交）。
+    """
+
     skipped_quota: int = 0
     """同一世界（模式, 路径）同日多候选时，超出 `MAX_ROUNDS_PER_DAY` 被拒的候选数。
 
@@ -309,6 +319,12 @@ class GroupSummary:
     mtm_avg_net_spread: float | None = None
     """未回摆轮的平均盯市盈亏。`mtm_rounds=0` → None。"""
 
+    mtm_unattainable_rounds: int = 0
+    """盯市价落在不可成交涨跌停价（涨停买不回 / 跌停卖不出）的轮数。"""
+
+    mtm_unattainable_ratio: float | None = None
+    """`mtm_unattainable_rounds / counts.rounds`；`rounds=0` → None。"""
+
     @property
     def kpi_realized_only_completed(self) -> bool:
         """写死 True 并进摘要：提醒读者「已实现」这一栏只有 completed。"""
@@ -351,6 +367,9 @@ class BacktestSummary:
     不同时，要能一眼看出差别来自这个开关，而不是去猜两条路径是不是两个独立策略。
     """
 
+    limit_lock_source: str = C.LIMIT_LOCK_SOURCE_PENDING
+    """涨跌停价来源。传了 `prev_close_map` 时为 `price_limits` 实测口径。"""
+
     def group(self, mode: str, path: str) -> GroupSummary:
         for item in self.groups:
             if item.mode == mode and item.path == path:
@@ -379,6 +398,7 @@ class BacktestSummary:
                     "limit_locked": g.counts.limit_locked,
                     "skipped_quota": g.counts.skipped_quota,
                     "no_fill_bar": g.counts.no_fill_bar,
+                    "no_fill_limit": g.counts.no_fill_limit,
                     # 实际开出的轮次数 = 期望值分母（含 limit_locked，不含 skipped_quota）
                     "rounds": g.counts.rounds,
                     "data_problem": g.counts.data_problem,
@@ -393,6 +413,8 @@ class BacktestSummary:
                     "mtm_rounds": g.mtm_rounds,
                     "mtm_net_spread": g.mtm_net_spread,
                     "mtm_avg_net_spread": g.mtm_avg_net_spread,
+                    "mtm_unattainable_rounds": g.mtm_unattainable_rounds,
+                    "mtm_unattainable_ratio": g.mtm_unattainable_ratio,
                     # 期望值: 上面两栏合起来除以 rounds
                     "expectancy": g.expectancy,
                 }
@@ -403,7 +425,7 @@ class BacktestSummary:
             "max_rounds_per_day": C.MAX_ROUNDS_PER_DAY,
             "rounds_count_field": C.ROUNDS_CONSUMED_FIELD,
             "cost_bp_tier": COST_DESIGN_PENDING,
-            "limit_lock_source": C.LIMIT_LOCK_SOURCE_PENDING,
+            "limit_lock_source": self.limit_lock_source,
         }
 
 
@@ -573,12 +595,120 @@ def _make_record(symbol: str, trade_date: date, mode: str, path: str, tag: str) 
         position_qty=LOT_SIZE,
         sellable_old_qty=LOT_SIZE,
         tag_reason="离线虚拟底仓(纸面)",
-        metadata={"offline": True, "gate_path": path, "epsilon_pct": C.EPSILON_VALUE_PCT},
+        metadata={
+            "offline": True,
+            "gate_path": path,
+            "epsilon_pct": C.EPSILON_VALUE_PCT,
+            "confirm_ts": tag,
+        },
     )
 
 
 def _as_cn(dt: datetime) -> datetime:
     return dt.replace(tzinfo=CN_TZ) if dt.tzinfo is None else dt
+
+
+def _exchange_limit_price(prev_close: float, limit_pct: float, *, up: bool) -> float:
+    """与 `app.price_limits.polars_limit_price` 同口径的交易所涨跌停价（四舍五入到分）。"""
+    sign = 1 if up else -1
+    numerator = math.floor((1.0 + sign * limit_pct) * 100.0 + 0.5)
+    cents = math.floor(prev_close * 100.0 + 0.5)
+    return ((cents * numerator + 50) // 100) / 100.0
+
+
+def resolve_price_limits(
+    symbol: str,
+    trade_date: date,
+    *,
+    prev_close_map: Mapping[tuple[str, date], float],
+    name_map: Mapping[str, str] | None = None,
+    st_lookup: Callable[[str, date], bool]
+    | Mapping[tuple[str, date], bool]
+    | None = None,
+    listing_date_map: Mapping[str, date] | None = None,
+) -> tuple[float | None, float | None]:
+    """算出 `(limit_up, limit_down)`；无涨跌幅限制窗口返回 `(None, None)`。
+
+    涨跌幅比例与风险警示/板块划断全部走 `app.price_limits`（同一条规则源）：
+    `price_limit_pct(symbol, trade_date, is_risk_warning=...)` +
+    `is_no_limit_day(symbol, listing_date, trade_date)`；价格取与
+    `polars_limit_price` 一致的半分向上整数分算法。
+    """
+    key = (symbol, trade_date)
+    if key not in prev_close_map:
+        raise KeyError(
+            f"prev_close_map 缺 ({symbol}, {trade_date.isoformat()}) —— "
+            "传了 prev_close_map 即严格生效，缺失不静默跳过涨跌停检查"
+        )
+    prev_close = float(prev_close_map[key])
+    if not math.isfinite(prev_close) or prev_close <= 0:
+        raise ValueError(f"prev_close_map[{key!r}] 非法: {prev_close!r}")
+
+    if listing_date_map is not None:
+        listing = listing_date_map.get(symbol)
+        if listing is not None and price_limits.is_no_limit_day(
+            symbol, listing, trade_date
+        ):
+            return None, None
+
+    is_st = False
+    if st_lookup is not None:
+        if callable(st_lookup):
+            is_st = bool(st_lookup(symbol, trade_date))
+        else:
+            is_st = bool(st_lookup.get(key, False))
+    if not is_st and name_map is not None:
+        is_st = price_limits.is_risk_warning_name(name_map.get(symbol))
+    pct = price_limits.price_limit_pct(symbol, trade_date, is_risk_warning=is_st)
+    return (
+        _exchange_limit_price(prev_close, pct, up=True),
+        _exchange_limit_price(prev_close, pct, up=False),
+    )
+
+
+def _limit_block_reason(
+    price: float,
+    side: str,
+    *,
+    limit_up: float | None,
+    limit_down: float | None,
+) -> str | None:
+    """该方向在该价位是否被涨跌停封死（买入遇涨停 / 卖出遇跌停）。"""
+    if side == "buy" and limit_up is not None and price >= limit_up - 1e-9:
+        return "limit_up"
+    if side == "sell" and limit_down is not None and price <= limit_down + 1e-9:
+        return "limit_down"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class SimOutcome:
+    """一次模拟的完整产出（含 bar 索引轨迹，供因果审计核对）。
+
+    `confirm_idx` / `fill_idx` / `exit_trigger_idx` / `exit_idx` / `mtm_idx`
+    都是**当日按 datetime 排序后的行号**。把它们作为记录 metadata 的 `sim_trace`
+    留下，是为了让 `lookahead_audit.assert_intraday_causal_order` 能验证：
+
+      - 入场成交严格落在确认 bar 的下一根（`fill_idx == confirm_idx + 1`）；
+      - 出场搜索起点严格晚于成交 bar（`exit_trigger_idx > fill_idx`）；
+      - 出场成交按 `exit_delay_bars` 落在触发 bar 之后（默认下一根）。
+    """
+
+    outcome: str
+    fill_px: float | None = None
+    fill_ts: datetime | None = None
+    exit_px: float | None = None
+    exit_ts: datetime | None = None
+    mtm_px: float | None = None
+    mtm_ts: datetime | None = None
+    confirm_idx: int | None = None
+    fill_idx: int | None = None
+    exit_trigger_idx: int | None = None
+    exit_idx: int | None = None
+    mtm_idx: int | None = None
+    mtm_unattainable: bool = False
+    limit_locked_reason: str | None = None
+    no_fill_reason: str | None = None
 
 
 def _simulate_one(
@@ -587,7 +717,10 @@ def _simulate_one(
     mode: str,
     path: str,
     confirm_ts: datetime,
-) -> tuple[str, float | None, datetime | None, float | None, datetime | None, float | None, datetime | None]:
+    exit_delay_bars: int = 1,
+    limit_up: float | None = None,
+    limit_down: float | None = None,
+) -> SimOutcome:
     """在**当日全量已排序** bar 上模拟一轮。
 
     返回 `(结局, 成交价, 成交时刻, 出场价, 出场时刻, 盯市价, 盯市时刻)`。
@@ -628,6 +761,10 @@ def _simulate_one(
     代码却把"时段走完"标成 `abandoned`。以代码实际行为为准修名，
     而不是以 docstring 为准 —— 否则改完名字，盯市就会算在数据截断的桶上。
     """
+    if not isinstance(exit_delay_bars, int) or isinstance(exit_delay_bars, bool):
+        raise TypeError(f"exit_delay_bars 必须是整数, 收到 {type(exit_delay_bars).__name__}")
+    if exit_delay_bars < 0:
+        raise ValueError(f"exit_delay_bars 不得为负: {exit_delay_bars}")
     ordered = bars.sort("datetime")
     ts_col = ordered["datetime"].to_list()
     try:
@@ -638,13 +775,27 @@ def _simulate_one(
     # ---- 1/2: 成交在确认 bar 的**下一根**
     fill_idx = confirm_idx + 1
     if fill_idx >= len(ts_col):
-        return "no_fill", None, None, None, None, None, None
+        return SimOutcome("no_fill", confirm_idx=confirm_idx, no_fill_reason="no_next_bar")
     fill_row = ordered.row(fill_idx, named=True)
     fill_ts = fill_row["datetime"]
     fill_px = float(fill_row["price"])
+    leg1_side = "sell" if mode == C.SELL_FIRST else "buy"
+    entry_block = _limit_block_reason(
+        fill_px, leg1_side, limit_up=limit_up, limit_down=limit_down
+    )
+    if entry_block is not None:
+        return SimOutcome(
+            "no_fill",
+            confirm_idx=confirm_idx,
+            fill_idx=fill_idx,
+            no_fill_reason=f"entry_{leg1_side}_at_{entry_block}",
+        )
 
     # ---- 出场只在成交之后找
     side = entry_side(mode, path)
+    exit_side = "buy" if mode == C.SELL_FIRST else "sell"
+    saw_limit_locked = False
+    limit_locked_reason: str | None = None
     for idx in range(fill_idx + 1, len(ts_col)):
         row = ordered.row(idx, named=True)
         ts = row["datetime"]
@@ -662,20 +813,85 @@ def _simulate_one(
         # (+0.1%) 就已经变号了，那还不算回到另一侧。
         crossed = offset <= 0.0 if side == "up" else offset >= 0.0
         if crossed:
-            return "completed", fill_px, fill_ts, float(px), ts, None, None
+            # 出场与入场对称：越侧 bar 自己只是**确认** bar，成交在其后
+            # `exit_delay_bars` 根（默认 1 = 下一根）。默认 0 只作为显式对照。
+            exit_idx = idx + exit_delay_bars
+            if exit_idx >= len(ts_col):
+                break
+            exit_ts = ts_col[exit_idx]
+            if exit_ts.time() > _EXIT_CUTOFF:
+                break
+            exit_row = ordered.row(exit_idx, named=True)
+            exit_px = exit_row["price"]
+            if exit_px is None:
+                break
+            block = _limit_block_reason(
+                float(exit_px), exit_side, limit_up=limit_up, limit_down=limit_down
+            )
+            if block is not None:
+                saw_limit_locked = True
+                limit_locked_reason = f"exit_{exit_side}_at_{block}"
+                continue
+            return SimOutcome(
+                "completed",
+                fill_px=fill_px,
+                fill_ts=fill_ts,
+                exit_px=float(exit_px),
+                exit_ts=exit_ts,
+                confirm_idx=confirm_idx,
+                fill_idx=fill_idx,
+                exit_trigger_idx=idx,
+                exit_idx=exit_idx,
+            )
 
     # ---- 3: 没回摆 —— 分「走完了」和「断了」
     last_ts = ts_col[-1]
-    if last_ts.time() > _EXIT_CUTOFF:
+    if last_ts.time() >= _EXIT_CUTOFF:
         # 时段走完：按 ts<=14:57:00 的最后一根盯市
-        mtm_ts, mtm_px = _mark_price(ordered, ts_col)
-        return "unreverted_at_cutoff", fill_px, fill_ts, None, None, mtm_px, mtm_ts
-    return "data_truncated", fill_px, fill_ts, None, None, None, None
+        mtm_idx, mtm_ts, mtm_px = _mark_price(ordered, ts_col)
+        if saw_limit_locked:
+            return SimOutcome(
+                "limit_locked",
+                fill_px=fill_px,
+                fill_ts=fill_ts,
+                mtm_px=mtm_px,
+                mtm_ts=mtm_ts,
+                confirm_idx=confirm_idx,
+                fill_idx=fill_idx,
+                mtm_idx=mtm_idx,
+                mtm_unattainable=True,
+                limit_locked_reason=limit_locked_reason,
+            )
+        mtm_block = (
+            _limit_block_reason(
+                float(mtm_px), exit_side, limit_up=limit_up, limit_down=limit_down
+            )
+            if mtm_px is not None
+            else None
+        )
+        return SimOutcome(
+            "unreverted_at_cutoff",
+            fill_px=fill_px,
+            fill_ts=fill_ts,
+            mtm_px=mtm_px,
+            mtm_ts=mtm_ts,
+            confirm_idx=confirm_idx,
+            fill_idx=fill_idx,
+            mtm_idx=mtm_idx,
+            mtm_unattainable=mtm_block is not None,
+        )
+    return SimOutcome(
+        "data_truncated",
+        fill_px=fill_px,
+        fill_ts=fill_ts,
+        confirm_idx=confirm_idx,
+        fill_idx=fill_idx,
+    )
 
 
 def _mark_price(
     ordered: pl.DataFrame, ts_col: list[datetime]
-) -> tuple[datetime | None, float | None]:
+) -> tuple[int | None, datetime | None, float | None]:
     """盯市用的 `(时刻, 价格)`：`ts <= _EXIT_CUTOFF` 的**最后一根**。
 
     为什么是最后一根而不是收盘价：14:57 之后是集合竞价前的三分钟，那个价格不可信，
@@ -690,9 +906,9 @@ def _mark_price(
             row = ordered.row(idx, named=True)
             px = row["price"]
             if px is None:
-                return None, None
-            return ts_col[idx], float(px)
-    return None, None
+                return None, None, None
+            return idx, ts_col[idx], float(px)
+    return None, None, None
 
 
 def _settle(
@@ -705,6 +921,9 @@ def _settle(
     exit_ts: datetime | None,
     mtm_px: float | None = None,
     mtm_ts: datetime | None = None,
+    qty: int = LOT_SIZE,
+    mtm_unattainable: bool = False,
+    limit_locked_reason: str | None = None,
     cost_bp_tier: str = COST_DESIGN_PENDING,
 ) -> TRoundRecord:
     """把一轮推到终态。`completed` 一律经 `complete_round()`，不绕过。
@@ -722,20 +941,21 @@ def _settle(
     silent 0 正是闸门拦下的那个），而"只改报告数字"的假扣成本比不扣更糟 ——
     它看起来像扣过。
 
-    `unreverted_at_cutoff` / `data_truncated` 两个终态**不受**档位影响：它们没有
-    实现净价差（`net_spread` 为 None），没有已实现盈亏可扣。未回摆轮的盯市盈亏
-    `mtm_pnl` 是"如果按 14:57 价格平掉"的假设值，也**不扣**成本 —— 它不是一次
-    真实平仓，扣了会把"假设平仓"和"真实平仓"的成本口径混在一起。这一点在报告的
-    `cost_gate_scope` 里明写，别让读者以为 mtm 也扣了。
+    `unreverted_at_cutoff` / `data_truncated` 两个终态在主摘要里没有已实现净价差
+    （`net_spread` 为 None）。未回摆轮 / `limit_locked` 的盯市盈亏 `mtm_pnl` 仍按
+    毛值落盘；按档位的成本敏感性重放会**同步扣减一整轮平仓成本**（修复旧实现
+    `mtm_total` 扣 0 的乐观偏差），见 `sensitivity.build_cost_sensitivity`。
     """
     if fill_px is None:
         raise ValueError("_settle 不接受无成交的轮次: no_fill 不该建记录(见 _simulate_one docstring)")
     opened = record.with_fields(
         leg1_status="filled",
         leg1_price=fill_px,
-        leg1_qty=LOT_SIZE,
+        leg1_qty=qty,
         leg1_source_lot="old_lot",
         leg1_ts=_as_cn(fill_ts) if fill_ts is not None else None,
+        position_qty=qty,
+        sellable_old_qty=qty,
     )
 
     if outcome == "completed" and exit_px is not None:
@@ -744,7 +964,7 @@ def _settle(
             "open_leg2",
             leg2_status="filled",
             leg2_source_lot="old_lot",
-        ).with_fields(leg2_price=exit_px, leg2_qty=LOT_SIZE)
+        ).with_fields(leg2_price=exit_px, leg2_qty=qty)
         # 成本金额: pending 对照走 0.0(旧口径), 敏感性档走费率×名义。
         # 两种情况都**必须**经 complete_round 登记, 由 5b 闸门复核。
         if cost_bp_tier == COST_DESIGN_PENDING:
@@ -752,7 +972,7 @@ def _settle(
         else:
             cost = RoundCost(
                 cost_amount=costs_mod.cost_amount_for_tier(
-                    cost_bp_tier, leg1_price=fill_px, leg2_price=exit_px, qty=LOT_SIZE
+                    cost_bp_tier, leg1_price=fill_px, leg2_price=exit_px, qty=qty
                 ),
                 cost_bp_tier=cost_bp_tier,
             )
@@ -760,7 +980,7 @@ def _settle(
             leg2_ok,
             leg1_price=fill_px,
             leg2_price=exit_px,
-            qty=LOT_SIZE,
+            qty=qty,
             # 两条腿都显式传 `old_lot`: `sell_first` 的卖出腿是 leg1, 只传 leg2 等于
             # 卖腿来源留白 —— 那是实盘上根本不可能成立的纸面记录。批次
             # 20261025gtrounds_patch ③ 之后, 漏传会被 complete_round 直接拒绝。
@@ -783,16 +1003,38 @@ def _settle(
         if mtm_px is None:
             # 找不到 14:57 内的价格 → 这一轮不可盯市。**不改状态**（它确实没回摆），
             # 只是 mtm 三个字段留空，摘要里也不会把它算进 mtm。
-            return settled
+            return settled.with_fields(mtm_unattainable=mtm_unattainable)
         # 盯市盈亏 = (卖出腿 − 买入腿) × qty，与 complete_round 的方向同一个式子。
         sell_px, buy_px = (
             (fill_px, mtm_px) if record.leg1_side == "sell" else (mtm_px, fill_px)
         )
         return settled.with_fields(
-            mtm_pnl=(sell_px - buy_px) * LOT_SIZE,
+            mtm_pnl=(sell_px - buy_px) * qty,
             mtm_price=mtm_px,
             mtm_ts=_as_cn(mtm_ts) if mtm_ts is not None else None,
+            mtm_unattainable=mtm_unattainable,
         )
+
+    if outcome == "limit_locked":
+        pending = transition(
+            opened, "open_leg2", leg2_status="unfilled", leg2_source_lot="old_lot"
+        )
+        settled = transition(
+            pending,
+            "limit_locked",
+            note=limit_locked_reason or "涨跌停锁死平不掉",
+        )
+        fields: dict[str, Any] = {"mtm_unattainable": True}
+        if mtm_px is not None:
+            sell_px, buy_px = (
+                (fill_px, mtm_px) if record.leg1_side == "sell" else (mtm_px, fill_px)
+            )
+            fields.update(
+                mtm_pnl=(sell_px - buy_px) * qty,
+                mtm_price=mtm_px,
+                mtm_ts=_as_cn(mtm_ts) if mtm_ts is not None else None,
+            )
+        return settled.with_fields(**fields)
 
     # `data_truncated`: 14:57 之前数据就断了。**不计 mtm** —— 拿不到截点价格，
     # 用断点那根硬算等于把"数据缺失"当成"行情如此"。
@@ -825,6 +1067,14 @@ def run_mode_a_backtest(
     *,
     with_sensitivity: bool = False,
     require_prior_cross: bool = True,
+    exit_delay_bars: int = 1,
+    notional_cny: float | None = None,
+    prev_close_map: Mapping[tuple[str, date], float] | None = None,
+    name_map: Mapping[str, str] | None = None,
+    st_lookup: Callable[[str, date], bool]
+    | Mapping[tuple[str, date], bool]
+    | None = None,
+    listing_date_map: Mapping[str, date] | None = None,
 ) -> BacktestSummary:
     """在特征表上跑模式 A，返回分列摘要。**纯函数，无 IO、无落盘、无推送。**
 
@@ -838,6 +1088,23 @@ def run_mode_a_backtest(
         前视已经由成交价取下一根修掉了，与这个参数无关。
     """
     del with_sensitivity  # 敏感性不进主摘要 —— 见 gates 模块 docstring
+    if not isinstance(exit_delay_bars, int) or isinstance(exit_delay_bars, bool):
+        raise TypeError(f"exit_delay_bars 必须是整数, 收到 {type(exit_delay_bars).__name__}")
+    if exit_delay_bars < 0:
+        raise ValueError(f"exit_delay_bars 不得为负: {exit_delay_bars}")
+    if notional_cny is not None:
+        if (
+            isinstance(notional_cny, bool)
+            or not isinstance(notional_cny, (int, float))
+            or not math.isfinite(float(notional_cny))
+            or float(notional_cny) <= 0
+        ):
+            raise ValueError(f"notional_cny 必须为正的有限数, 收到 {notional_cny!r}")
+    limit_source = (
+        C.LIMIT_LOCK_SOURCE_PENDING
+        if prev_close_map is None
+        else "app.price_limits.price_limit_pct+is_no_limit_day"
+    )
     if feature_frame is None or feature_frame.is_empty():
         return BacktestSummary(
             version=C.design_version(),
@@ -845,11 +1112,14 @@ def run_mode_a_backtest(
             dates=(),
             groups=tuple(_empty_group(m, p) for m in _MODE_ITER for p in PATHS),
             require_prior_cross=require_prior_cross,
+            limit_lock_source=limit_source,
         )
 
     records: list[TRoundRecord] = []
     counters: dict[tuple[str, str], dict[str, int]] = {
-        (m, p): dict.fromkeys((*_COUNTED_STATUSES, "skipped_quota", "no_fill_bar"), 0)
+        (m, p): dict.fromkeys(
+            (*_COUNTED_STATUSES, "skipped_quota", "no_fill_bar", "no_fill_limit"), 0
+        )
         for m in _MODE_ITER
         for p in PATHS
     }
@@ -861,6 +1131,9 @@ def run_mode_a_backtest(
     }
     mtm: dict[tuple[str, str], list[float]] = {
         (m, p): [] for m in _MODE_ITER for p in PATHS
+    }
+    unattainable: dict[tuple[str, str], int] = {
+        (m, p): 0 for m in _MODE_ITER for p in PATHS
     }
 
     # 配额（`MAX_ROUNDS_PER_DAY = 1`）按 (模式, 路径, symbol, 交易日) 计数 ——
@@ -881,6 +1154,17 @@ def run_mode_a_backtest(
         if not isinstance(trade_date, date):
             raise TypeError(f"date 列必须是 pl.Date, 收到 {type(trade_date)!r}")
         day_sorted = day.sort("datetime")
+        if prev_close_map is None:
+            limit_up, limit_down = None, None
+        else:
+            limit_up, limit_down = resolve_price_limits(
+                symbol,
+                trade_date,
+                prev_close_map=prev_close_map,
+                name_map=name_map,
+                st_lookup=st_lookup,
+                listing_date_map=listing_date_map,
+            )
         for mode in _MODE_ITER:
             for path in PATHS:
                 col = _band_column(mode, path)
@@ -908,25 +1192,58 @@ def run_mode_a_backtest(
                 for confirm_ts in taken:
                     used[world] = used.get(world, 0) + 1
                     record = _make_record(symbol, trade_date, mode, path, str(confirm_ts))
-                    (outcome, fill_px, fill_ts, exit_px, exit_ts,
-                     mtm_px, mtm_ts) = _simulate_one(
-                        day_sorted, mode=mode, path=path, confirm_ts=confirm_ts
+                    sim = _simulate_one(
+                        day_sorted,
+                        mode=mode,
+                        path=path,
+                        confirm_ts=confirm_ts,
+                        exit_delay_bars=exit_delay_bars,
+                        limit_up=limit_up,
+                        limit_down=limit_down,
                     )
-                    if fill_px is None:
+                    if sim.fill_px is None:
                         # 确认 bar 在最后一根 → 没有下一根可成交。这一轮**不建记录**:
                         # 没有持仓就没有轮次, 也不进期望值分母。只计数, 让报告能解释
                         # "为什么今天的信号数比轮次数多"。
-                        counters[(mode, path)]["no_fill_bar"] += 1
+                        if (sim.no_fill_reason or "").startswith("entry_"):
+                            counters[(mode, path)]["no_fill_limit"] += 1
+                        else:
+                            counters[(mode, path)]["no_fill_bar"] += 1
                         continue
+                    round_qty = (
+                        LOT_SIZE
+                        if notional_cny is None
+                        else costs_mod.qty_for_notional(
+                            float(sim.fill_px), float(notional_cny)
+                        )
+                    )
+                    record = record.with_fields(
+                        metadata={
+                            **record.metadata,
+                            "sim_trace": {
+                                "confirm_idx": sim.confirm_idx,
+                                "fill_idx": sim.fill_idx,
+                                "exit_trigger_idx": sim.exit_trigger_idx,
+                                "exit_idx": sim.exit_idx,
+                                "mtm_idx": sim.mtm_idx,
+                                "exit_delay_bars": exit_delay_bars,
+                            },
+                        },
+                        position_qty=round_qty,
+                        sellable_old_qty=round_qty,
+                    )
                     settled = _settle(
                         record,
-                        outcome=outcome,
-                        fill_px=fill_px,
-                        exit_px=exit_px,
-                        fill_ts=fill_ts,
-                        exit_ts=exit_ts,
-                        mtm_px=mtm_px,
-                        mtm_ts=mtm_ts,
+                        outcome=sim.outcome,
+                        fill_px=sim.fill_px,
+                        exit_px=sim.exit_px,
+                        fill_ts=sim.fill_ts,
+                        exit_ts=sim.exit_ts,
+                        mtm_px=sim.mtm_px,
+                        mtm_ts=sim.mtm_ts,
+                        qty=round_qty,
+                        mtm_unattainable=sim.mtm_unattainable,
+                        limit_locked_reason=sim.limit_locked_reason,
                     )
                     records.append(settled)
                     counters[(mode, path)][settled.round_status] += 1
@@ -935,6 +1252,8 @@ def run_mode_a_backtest(
                         realized_gross[(mode, path)] += float(settled.gross_spread or 0.0)
                     if settled.mtm_pnl is not None:
                         mtm[(mode, path)].append(float(settled.mtm_pnl))
+                    if settled.mtm_unattainable:
+                        unattainable[(mode, path)] += 1
 
     groups: list[GroupSummary] = []
     for mode in _MODE_ITER:
@@ -954,6 +1273,7 @@ def run_mode_a_backtest(
                         limit_locked=counts["limit_locked"],
                         skipped_quota=counts["skipped_quota"],
                         no_fill_bar=counts["no_fill_bar"],
+                        no_fill_limit=counts["no_fill_limit"],
                     ),
                     realized_gross_spread=realized_gross[key],
                     realized_net_spread=sum(nets),
@@ -962,6 +1282,12 @@ def run_mode_a_backtest(
                     mtm_net_spread=sum(mtms),
                     mtm_rounds=len(mtms),
                     mtm_avg_net_spread=(sum(mtms) / len(mtms)) if mtms else None,
+                    mtm_unattainable_rounds=unattainable[key],
+                    mtm_unattainable_ratio=(
+                        unattainable[key] / sum(counts[s] for s in _COUNTED_STATUSES)
+                        if sum(counts[s] for s in _COUNTED_STATUSES)
+                        else None
+                    ),
                 )
             )
 
@@ -973,6 +1299,7 @@ def run_mode_a_backtest(
         groups=tuple(groups),
         records=tuple(records),
         require_prior_cross=require_prior_cross,
+        limit_lock_source=limit_source,
     )
 
 
@@ -988,6 +1315,8 @@ def _empty_group(mode: str, path: str) -> GroupSummary:
         mtm_net_spread=0.0,
         mtm_rounds=0,
         mtm_avg_net_spread=None,
+        mtm_unattainable_rounds=0,
+        mtm_unattainable_ratio=None,
     )
 
 
@@ -1010,4 +1339,5 @@ __all__ = [
     "build_cost_sensitivity",
     "build_regime_report",
     "run_mode_a_backtest",
+    "resolve_price_limits",
 ]
