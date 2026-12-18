@@ -268,10 +268,25 @@ def _extend_stock(
                  f"除权因子同步失败: {len(adj_failed_chunks)} 个分块失败")
             raise RuntimeError(err)
         if universe:
-            try:
-                kline_sync.write_adj_sync_watermark(repo.store.data_dir, today)
-            except OSError as e:
-                logger.warning("extend_history: 写入除权同步水位失败: %s", e)
+            # P2 二轮: 仅实际同步的全市场标的数达到下限才推进全市场水位;
+            # 上游 5 只/无缓存回退 10 只 DEMO 等小池边缘路径只告警不推进。
+            synced_count = len({
+                str(item).strip().upper()
+                for item in universe
+                if item is not None and str(item).strip()
+            })
+            from app.tickflow.pools import FULL_MARKET_POOL_MIN_SIZE
+            if synced_count >= FULL_MARKET_POOL_MIN_SIZE:
+                try:
+                    kline_sync.write_adj_sync_watermark(repo.store.data_dir, today)
+                except OSError as e:
+                    logger.warning("extend_history: 写入除权同步水位失败: %s", e)
+            else:
+                logger.warning(
+                    "extend_history: 实际同步标的仅 %d 只 (< 全市场下限 %d), "
+                    "不推进全市场除权同步水位",
+                    synced_count, FULL_MARKET_POOL_MIN_SIZE,
+                )
         emit("extend_history", 60, f"除权因子完成,{written_adj} 行")
         logger.info("extend_history: adj_factor done, %d rows", written_adj)
         _refresh_single_view(repo, "adj_factor")

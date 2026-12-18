@@ -205,12 +205,12 @@ def test_resolve_adj_sync_start_prefers_watermark_over_local_max(tmp_path):
         repo, daily_range_start=date(2026, 10, 1), adj_end=adj_end,
     ) == datetime(2026, 10, 1, 0, 0)
 
-    # 损坏水位 → 忽略并回退本地 max+1 (12-19), 起点落回 base_start (15 天兜底)。
+    # 损坏水位 → 无有效水位且本地非空 → 固定 365 天安全回溯 (不回退本地 max+1)。
     _write_adj_store(tmp_path, [date(2026, 11, 23)])
     _watermark_file(tmp_path).write_text("{not-json", encoding="utf-8")
     assert daily_pipeline._resolve_adj_sync_start(
         repo, daily_range_start=None, adj_end=adj_end,
-    ) == datetime(2026, 11, 24, 0, 0)
+    ) == adj_end - timedelta(days=365)
 
 
 def test_standalone_adj_sync_failure_explicit_and_success_advances_watermark(
@@ -676,3 +676,166 @@ def test_extend_stock_adj_chunk_failure_is_explicit_and_keeps_watermark(
     assert captured["adj"]["failed_out"] == ["600001.SH"]
     assert captured["adj"]["errors_out"] == ["chunk 2/2: HTTP 503 Service Unavailable"]
     assert not _watermark_file(tmp_path).exists()
+
+
+# ── 二轮收口: 无水位冷启动 365 天固定回溯 ─────────────────────────────────
+
+
+def test_adj_cold_start_without_watermark_uses_fixed_365d_lookback(
+    monkeypatch, tmp_path,
+):
+    """P1 二轮: 无水位冷启动遇部分分块失败不得回退本地 max+1 造成跨轮漏补。
+
+    首轮 chunk1 写 12-18、chunk2 在 11-25 遇 503 失败 (不写水位); 次轮仍无水位,
+    起点仍走固定 365 天安全回溯 (而非本地 max=12-18 推回 12-03), 补回 11-25
+    并全成功落盘水位 12-18; 第 3 轮有水位后回到 15 天兜底不再回溯 365 天。
+    """
+    # 空库 (无 adj_factor/all.parquet) 维持既有 base (15 天兜底) 逻辑。
+    empty_repo = KlineRepository(DataStore(tmp_path / "empty"))
+    adj_end = datetime(2026, 12, 18, 15, 35)
+    assert daily_pipeline._resolve_adj_sync_start(
+        empty_repo, daily_range_start=None, adj_end=adj_end,
+    ) == adj_end - timedelta(days=15)
+
+    _write_adj_store(tmp_path, [date(2026, 11, 23)])
+    assert not _watermark_file(tmp_path).exists()
+    calls: list[dict] = []
+
+    def fake_sync(
+        symbols, repo, capset, start_time=None, end_time=None, on_chunk_done=None,
+        failed_out=None, failed_chunks_out=None, errors_out=None,
+    ):
+        calls.append({"start": start_time, "end": end_time})
+        if len(calls) == 1:
+            _append_adj_store(tmp_path, [date(2026, 12, 18)])
+            failed_out.extend([symbols[-1]])
+            failed_chunks_out.append(2)
+            errors_out.append("chunk 2/2: HTTP 503 Service Unavailable (trade_date 2026-11-25)")
+            return 1, [symbols[0]]
+        if len(calls) == 2:
+            _append_adj_store(tmp_path, [date(2026, 11, 25), date(2026, 12, 18)])
+            return 2, [symbols[-1]]
+        return 0, []
+
+    round1 = datetime(2026, 12, 18, 15, 35, tzinfo=CN_TZ)
+    cold_start = round1.replace(tzinfo=None) - timedelta(days=365)
+    with pytest.raises(daily_pipeline.PipelineStageError) as exc_info:
+        _run_adj_pipeline(monkeypatch, tmp_path, fake_sync, now=round1)
+    assert "503" in "; ".join(exc_info.value.errors)
+    assert calls[0]["start"] == cold_start
+    # 失败不落盘水位; 本地 max 已被 chunk1 拉高到 12-18。
+    assert not _watermark_file(tmp_path).exists()
+    assert pl.read_parquet(tmp_path / "adj_factor" / "all.parquet")["trade_date"].max() == date(2026, 12, 18)
+
+    # 第 2 轮: 仍无水位 → 仍按固定 365 天回溯 (不会从 12-03 起步漏掉 11-25)。
+    _run_adj_pipeline(monkeypatch, tmp_path, fake_sync, now=round1)
+    assert calls[1]["start"] == cold_start
+    assert _read_watermark_day(tmp_path) == date(2026, 12, 18)
+    stored_days = pl.read_parquet(tmp_path / "adj_factor" / "all.parquet")["trade_date"].to_list()
+    assert date(2026, 11, 25) in stored_days
+
+    # 第 3 轮: 已有水位 12-18 → 回到 15 天兜底, 不再回溯 365 天。
+    round3 = datetime(2026, 12, 19, 15, 35, tzinfo=CN_TZ)
+    _run_adj_pipeline(monkeypatch, tmp_path, fake_sync, now=round3)
+    assert calls[2]["start"] == round3.replace(tzinfo=None) - timedelta(days=15)
+
+
+# ── 二轮收口: extend_history 小池回退不推进全市场水位 ──────────────────────
+
+
+def test_extend_history_demo_fallback_does_not_advance_full_market_watermark(
+    monkeypatch, tmp_path,
+):
+    """P2 二轮: 上游池 5 只 + 无缓存无 instruments 回退 10 只 DEMO 同步,
+    绝不推进全市场 .sync_watermark.json; 达到全市场下限才推进。"""
+    from app.config import settings as app_settings
+
+    monkeypatch.setattr(pools, "settings", SimpleNamespace(data_dir=tmp_path))
+    monkeypatch.setattr(app_settings, "data_dir", tmp_path)
+    monkeypatch.setattr(pools, "_fetch_pool", lambda _pool_id: _symbols(5))
+
+    captured: dict = {}
+
+    def fake_daily(universe, repo, capset, **kwargs):
+        captured["universe"] = list(universe)
+        return 1
+
+    def fake_adj(symbols, repo, capset, **kwargs):
+        return 0, []
+
+    monkeypatch.setattr(extend_history, "cn_today", lambda: date(2026, 3, 10))
+    monkeypatch.setattr(extend_history, "invalidate_data_cache", lambda *_a, **_k: None)
+    monkeypatch.setattr(extend_history, "_refresh_single_view", lambda *_a, **_k: None)
+    monkeypatch.setattr(kline_sync, "sync_and_persist_daily_batch", fake_daily)
+    monkeypatch.setattr(kline_sync, "sync_adj_factor", fake_adj)
+    monkeypatch.setattr("app.indicators.pipeline.run_pipeline", lambda *_a, **_k: 0)
+    monkeypatch.setattr(preferences, "load", lambda: {"adj_factor_provider": "tickflow"})
+
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        earliest_daily_date_for=lambda _asset_type: date(2026, 3, 2),
+    )
+    capset = SimpleNamespace(has=lambda _cap: True)
+
+    result = extend_history.run_extend_history(repo, capset, value=1, unit="month")
+
+    assert result["universe_size"] == len(pools.DEMO_SYMBOLS)
+    assert sorted(captured["universe"]) == sorted(pools.DEMO_SYMBOLS)
+    assert result["universe_size"] < pools.FULL_MARKET_POOL_MIN_SIZE
+    assert not _watermark_file(tmp_path).exists()
+
+    # 达到全市场下限的正常扩展仍需推进水位 (守卫不得一刀切)。
+    monkeypatch.setattr(extend_history, "_resolve_universe", lambda *_a, **_k: _symbols(1000))
+    result = extend_history.run_extend_history(repo, capset, value=1, unit="month")
+    assert result["universe_size"] == 1000
+    assert _read_watermark_day(tmp_path) == date(2026, 3, 10)
+
+
+# ── 二轮收口: 坏水位非 UTF-8 字节优雅降级 ─────────────────────────────────
+
+
+def test_watermark_readers_degrade_on_invalid_utf8_bytes(tmp_path, caplog):
+    """P3 二轮: 水位文件含非法字节 (b'\\xff\\xfe\\x00') 返回 None 且不抛异常。"""
+    adj_path = _watermark_file(tmp_path)
+    adj_path.parent.mkdir(parents=True, exist_ok=True)
+    adj_path.write_bytes(b"\xff\xfe\x00")
+    st_path = _st_watermark_file(tmp_path)
+    st_path.parent.mkdir(parents=True, exist_ok=True)
+    st_path.write_bytes(b"\xff\xfe\x00")
+
+    with caplog.at_level(logging.WARNING):
+        assert kline_sync.read_adj_sync_watermark(tmp_path) is None
+        assert st_history_sync.read_incremental_watermark(tmp_path) is None
+
+    assert any("adj_factor" in r.getMessage() for r in caplog.records)
+    assert any("ST 增量水位" in r.getMessage() for r in caplog.records)
+
+    # 坏水位等价于无水位: 本地非空 → 固定 365 天回溯, 不崩。
+    _write_adj_store(tmp_path, [date(2026, 11, 23)])
+    repo = KlineRepository(DataStore(tmp_path))
+    adj_end = datetime(2026, 12, 19, 15, 35)
+    assert daily_pipeline._resolve_adj_sync_start(
+        repo, daily_range_start=None, adj_end=adj_end,
+    ) == adj_end - timedelta(days=365)
+
+
+# ── 二轮收口: ST 增量传 symbols 子集不推进全局水位 ─────────────────────────
+
+
+def test_st_history_incremental_symbol_subset_does_not_advance_watermark(tmp_path):
+    """P3 二轮: 显式 symbols 子集同步成功不得推进全局增量水位。"""
+    _write_st_instruments(tmp_path, ["600000.SH", "600001.SH"])
+    seen: list[str] = []
+
+    def fetch(code, start, end):
+        seen.append(code)
+        return [(date(2026, 12, 1), True), (date(2026, 12, 2), False)]
+
+    written = st_history_sync.sync_st_history_incremental(
+        tmp_path, days=30, end=date(2026, 12, 20),
+        symbols=["600000.SH"], fetch_flags=fetch,
+    )
+
+    assert len(seen) == 1
+    assert written == 1
+    assert not _st_watermark_file(tmp_path).exists()

@@ -306,6 +306,7 @@ def _write_adj_store(data_dir, days: list[date]) -> None:
 def test_resolve_adj_sync_start_aligns_gap_and_clamps_lookback(tmp_path):
     repo = KlineRepository(DataStore(tmp_path))
     adj_end = datetime(2026, 12, 19, 15, 35)
+    # 空库 (无 adj_factor/all.parquet): 维持既有 base 逻辑。
     assert daily_pipeline._resolve_adj_sync_start(
         repo, daily_range_start=date(2026, 12, 18), adj_end=adj_end,
     ) == datetime(2026, 12, 18, 0, 0)
@@ -313,15 +314,17 @@ def test_resolve_adj_sync_start_aligns_gap_and_clamps_lookback(tmp_path):
         repo, daily_range_start=None, adj_end=adj_end,
     ) == adj_end - timedelta(days=15)
 
+    # 二轮 P1: 无水位 + 本地已有数据 → 固定 365 天安全回溯 (不回退本地 max+1)。
     _write_adj_store(tmp_path, [date(2026, 11, 23)])
     assert daily_pipeline._resolve_adj_sync_start(
         repo, daily_range_start=date(2026, 12, 18), adj_end=adj_end,
-    ) == datetime(2026, 11, 24, 0, 0)
+    ) == adj_end - timedelta(days=365)
     assert daily_pipeline._resolve_adj_sync_start(
         repo, daily_range_start=None, adj_end=adj_end,
-    ) == datetime(2026, 11, 24, 0, 0)
+    ) == adj_end - timedelta(days=365)
 
-    _write_adj_store(tmp_path, [date(2020, 1, 2)])
+    # 有效水位但过旧 → 仍受 365 天安全上限钳制。
+    kline_sync.write_adj_sync_watermark(tmp_path, date(2024, 1, 2))
     assert daily_pipeline._resolve_adj_sync_start(
         repo, daily_range_start=date(2026, 12, 18), adj_end=adj_end,
     ) == adj_end - timedelta(days=365)
@@ -386,7 +389,8 @@ def test_pipeline_adj_start_fills_local_gap(monkeypatch, tmp_path):
         monkeypatch, tmp_path, fake_sync, now=datetime(2026, 12, 19, 15, 35, tzinfo=CN_TZ),
     )
 
-    assert captured["start_time"] == datetime(2026, 11, 24, 0, 0)
+    # 二轮 P1: 无水位冷启动且本地已有数据 → 固定 365 天安全回溯, 覆盖 11-24.. 缺口。
+    assert captured["start_time"] == datetime(2025, 12, 19, 15, 35)
     assert result["stage_errors"] == []
 
 
@@ -423,7 +427,7 @@ def test_pipeline_all_adj_chunks_failed_is_stage_error_not_success(
     assert "除权因子同步不完整" in joined
     assert "30 个分块" in joined and "30 只标的" in joined
     assert "403" in joined
-    assert captured["start_time"] == datetime(2026, 11, 24, 0, 0)
+    assert captured["start_time"] == datetime(2025, 12, 19, 15, 35)
     assert not any("no new factors" in record.getMessage() for record in caplog.records)
     assert not any("无新增" in msg for _stage, _pct, msg in events)
     assert any(record.levelno >= logging.ERROR for record in caplog.records)

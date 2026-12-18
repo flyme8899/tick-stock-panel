@@ -97,7 +97,7 @@ def read_incremental_watermark(data_dir: Path) -> date | None:
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         logger.warning("ST 增量水位读取失败, 忽略: %s (%s)", path, exc)
         return None
     raw = payload.get(_INCREMENTAL_WATERMARK_KEY) if isinstance(payload, dict) else None
@@ -848,7 +848,8 @@ def sync_st_history_incremental(
     ST 的区段追加。默认窗口起点为 ``min(end - days, 上次成功水位)``,
     并受 180 天安全回溯上限约束 (超过时告警建议执行全量 CLI);
     每只标的不早于其上市日。拉取失败的标的保留既有历史区间并记入
-    ``failed_out``, 且不推进成功水位。
+    ``failed_out``, 且不推进成功水位; 显式传 ``symbols`` 的子集同步
+    (与全量同步 ``symbols is None`` 对齐) 同样不推进全局成功水位。
     返回合并后总区间行数。
     """
     data_dir = Path(data_dir)
@@ -949,7 +950,7 @@ def sync_st_history_incremental(
         )
     if merged_rows or path.exists():
         _write_intervals(data_dir, merged_rows)
-    if not failures:
+    if not failures and symbols is None:
         try:
             _write_incremental_watermark(data_dir, end_day)
         except OSError as exc:

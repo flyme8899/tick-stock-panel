@@ -421,28 +421,30 @@ def _resolve_adj_sync_start(
 
     P1: 若有有效 ``.sync_watermark``, 用 ``watermark + 1 day`` (优先于本地
     ``max(trade_date)``, 避免部分分块写入把 max 拉高后永久漏掉旧除权事件,
-    安静期也按成功水位前移而非反复回溯旧区间); 无水位 (首次升级兼容) 回退本地
-    ``max(trade_date) + 1 day``; 空库维持既有 base 逻辑。候选起点受
-    ``adj_end`` 向前 365 天安全上限与 base_start 约束。
+    安静期也按成功水位前移而非反复回溯旧区间)。
+    P1 二轮: 无有效水位 (冷启动/升级/坏水位) 且本地已有除权数据时, 不再回退
+    本地 ``max(trade_date) + 1 day`` —— 首轮 chunk 1 写入新事件而 chunk 2 失败
+    (不写水位) 会把 max 拉高, 次轮起点随之跳走导致缺口永久漏补; 改取固定安全
+    回溯窗口 ``adj_end - 365 天`` (与 base 取较早者), 直到首次 0 失败成功落盘
+    水位后再切回水位增量。空库 (无文件或 0 行) 维持既有 base 逻辑。
+    候选起点受 ``adj_end`` 向前 365 天安全上限与 base_start 约束。
     """
     if daily_range_start is not None:
         base = datetime.combine(daily_range_start, datetime.min.time())
     else:
         base = adj_end - timedelta(days=15)
     data_dir = Path(repo.store.data_dir)
+    earliest = adj_end - timedelta(days=ADJ_GAP_MAX_LOOKBACK_DAYS)
     watermark = kline_sync.read_adj_sync_watermark(data_dir)
     if watermark is not None:
-        anchor = watermark + timedelta(days=1)
-    else:
-        max_adj = _local_adj_factor_max_date(data_dir)
-        if max_adj is None:
-            return base
-        anchor = max_adj + timedelta(days=1)
-    gap_start = datetime.combine(anchor, datetime.min.time())
-    earliest = adj_end - timedelta(days=ADJ_GAP_MAX_LOOKBACK_DAYS)
-    if gap_start < earliest:
-        gap_start = earliest
-    return min(base, gap_start)
+        gap_start = datetime.combine(watermark + timedelta(days=1), datetime.min.time())
+        if gap_start < earliest:
+            gap_start = earliest
+        return min(base, gap_start)
+    # 无有效水位且本地已有除权数据: 固定 365 天安全回溯, 不读本地 max+1。
+    if _local_adj_factor_max_date(data_dir) is None:
+        return base
+    return min(base, earliest)
 
 
 def run_now(

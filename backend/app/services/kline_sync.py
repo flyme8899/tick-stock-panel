@@ -241,7 +241,7 @@ def read_adj_sync_watermark(data_dir: Path | str) -> date | None:
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         logger.warning("adj_factor 同步水位读取失败, 忽略: %s (%s)", path, exc)
         return None
     raw = payload.get(ADJ_SYNC_WATERMARK_KEY) if isinstance(payload, dict) else None
