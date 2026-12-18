@@ -3,8 +3,8 @@
 背景: monitor.evaluate() 同轮多条告警共享同一毫秒 ts; 旧实现 alert_store.delete_one
 与 DELETE /api/alerts/{ts} 只按 ts 删第一条, 前端也按 confirmTs === ev.ts 高亮确认态,
 导致同批误删/整批串行确认。修复后:
-  - append/append_many 落盘前为每条无 uid 事件分配全局唯一 uid (ts-seq);
-  - delete_one 优先按 uid 精确删除, 兼容旧记录按整数 ts 回退删第一条;
+  - append/append_many 落盘前为每条无 uid 事件分配全局唯一 uid (ts-boot_id-seq);
+  - delete_one 优先按 uid 精确删除, 兼容旧记录按整数 ts 回退删第一条无 uid 记录;
   - DELETE /api/alerts/{alert_id} 接受 str, uid 与旧 ts 都可用;
   - quote_service SSE strategy_alert payload 携带与落盘一致的 uid。
 """
@@ -57,6 +57,26 @@ def test_append_many_assigns_unique_uid_for_same_ms_batch(tmp_path):
     assert [ev.get("uid") for ev in events] == uids
 
 
+def test_uid_unique_across_process_restart_same_ms(tmp_path, monkeypatch):
+    """跨进程重启 (boot 标识切换 + 序号归零) 后同毫秒写入不得复用旧 uid。"""
+    ts = int(time.time() * 1000)
+    monkeypatch.setattr(alert_store, "_uid_seq", 0)
+    first = {"ts": ts, "rule_id": "r_before", "source": "monitor", "type": "price"}
+    alert_store.append(tmp_path, first)
+    old_uid = first["uid"]
+    assert isinstance(getattr(alert_store, "_BOOT_ID", None), str)
+    assert alert_store._BOOT_ID
+
+    # 模拟进程重启: 新启动标识 + 同一毫秒 ts 的序号从 0 重新开始。
+    monkeypatch.setattr(alert_store, "_uid_seq", 0)
+    monkeypatch.setattr(alert_store, "_BOOT_ID", "restart")
+    second = {"ts": ts, "rule_id": "r_after", "source": "monitor", "type": "price"}
+    alert_store.append(tmp_path, second)
+
+    assert second["uid"] != old_uid
+    assert len({ev["uid"] for ev in _read_raw(tmp_path)}) == 2
+
+
 def test_delete_one_by_uid_removes_only_that_record(tmp_path):
     ts = int(time.time() * 1000)
     events = [
@@ -89,6 +109,25 @@ def test_delete_one_falls_back_to_ts_for_legacy_records(tmp_path):
     assert alert_store.delete_one(tmp_path, str(ts)) is True
     assert _read_raw(tmp_path) == []
     assert alert_store.delete_one(tmp_path, ts) is False
+
+
+def test_delete_one_bare_ts_never_removes_uid_record(tmp_path):
+    """裸 ts 回退只用于无 uid 的历史记录, 不得误删同毫秒已有 uid 的新记录。"""
+    ts = 1700000000456
+    p = tmp_path / "user_data" / "alerts.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        {"ts": ts, "rule_id": "new_with_uid", "source": "monitor", "type": "price",
+         "uid": f"{ts}-bootid-1"},
+        {"ts": ts, "rule_id": "legacy_no_uid", "source": "monitor", "type": "price"},
+    ]
+    p.write_text("\n".join(json.dumps(ev) for ev in records) + "\n", encoding="utf-8")
+
+    assert alert_store.delete_one(tmp_path, ts) is True
+    assert [ev["rule_id"] for ev in _read_raw(tmp_path)] == ["new_with_uid"]
+    # 只剩带 uid 的新记录时, 裸 ts 不得命中
+    assert alert_store.delete_one(tmp_path, ts) is False
+    assert [ev["rule_id"] for ev in _read_raw(tmp_path)] == ["new_with_uid"]
 
 
 def test_delete_api_accepts_uid_and_legacy_ts(tmp_path):

@@ -1,8 +1,8 @@
 import type { AlertEvent } from '@/lib/api'
 
-/** 告警删除标识: 优先 uid (同毫秒多条告警互不干扰), 老记录缺 uid 回退 ts 字符串。 */
+/** 告警删除标识: 优先 uid (同毫秒多条告警互不干扰), 老记录缺 uid/空串时回退 ts 字符串。 */
 export function alertDeleteId(ev: Pick<AlertEvent, 'uid' | 'ts'>): string {
-  return ev.uid ?? String(ev.ts)
+  return (ev.uid && ev.uid.trim()) || String(ev.ts)
 }
 
 /** 告警列表行 key: 优先 uid, 老记录回退 ts + symbol + rule_name。 */

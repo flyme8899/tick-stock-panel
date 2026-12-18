@@ -283,6 +283,7 @@ def build_sse_alert(payload: dict[str, Any]) -> dict[str, Any]:
         "display_name",
         "status",
         "push_gate",
+        "uid",
         "schema_version",
         "namespace",
         "family",
@@ -430,14 +431,15 @@ def try_push(
     inbox_sent = False
     sse_sent = False
     dingtalk_sent = False
+    alert_payload = dict(payload)
     try:
         if data_dir is not None:
             from app.services import alert_store  # 局部 import: 本模块被 main 的 lifespan 调用
 
-            alert_store.append_many(Path(data_dir), [dict(payload)])
+            alert_store.append_many(Path(data_dir), [alert_payload])
             inbox_sent = True
         if quote_service is not None:
-            quote_service.push_alerts([build_sse_alert(payload)])
+            quote_service.push_alerts([build_sse_alert(alert_payload)])
             sse_sent = True
     except Exception as exc:  # noqa: BLE001
         logger.warning(

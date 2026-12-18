@@ -1298,11 +1298,12 @@ class QuoteService:
                         rule_events = engine.evaluate(eval_df, asset_type="stock")
                         if engine.consume_strategy_result_updates():
                             self.notify_strategy_results_updated()
-                    # 板块轮同样需要当日快照 (stock_ready): 未就绪时指数缓存可能仍是
-                    # 昨日收盘价, 评估会发出 bar_state=intraday_forming 的虚假告警。
-                    if engine.has_rule_type("sector") and stock_ready:
+                    # 板块轮只在交易日评估; 股票快照未就绪时传空表, 依赖个股帧的
+                    # concept/industry/all_a 自然不触发; index 规则只消费指数行情,
+                    # 其陈旧缓存由 get_index_quotes() 的 _index_quotes_date 当日守卫拦截。
+                    if engine.has_rule_type("sector") and trading_open:
                         rule_events += engine.evaluate_sectors(
-                            enriched_today,
+                            enriched_today if stock_ready else pl.DataFrame(),
                             self.get_index_quotes(),
                         )
                     # 异动边缘规则轮: 快照 (enriched 偏离列 + 实时叠加) 由

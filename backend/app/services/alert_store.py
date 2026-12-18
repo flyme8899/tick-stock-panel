@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,9 @@ PRUNE_EVERY = 20
 
 _lock = threading.Lock()
 _write_count = 0
-# 告警 uid 单调序号 (受 _lock 保护): 与 ts 组合为 f"{ts}-{seq}", 同毫秒多条也不碰撞。
+# 进程启动标识: 与 ts + 单调序号组合为 uid, 进程重启后序号归零也不会与旧记录碰撞。
+_BOOT_ID = uuid.uuid4().hex[:6]
+# 告警 uid 单调序号 (受 _lock 保护): 与 ts/boot_id 组合, 同毫秒多条也不碰撞。
 _uid_seq = 0
 
 
@@ -36,7 +39,7 @@ def _assign_uid_locked(event: dict) -> None:
     global _uid_seq
     if not event.get("uid"):
         _uid_seq += 1
-        event["uid"] = f"{event.get('ts', 0)}-{_uid_seq}"
+        event["uid"] = f"{event.get('ts', 0)}-{_BOOT_ID}-{_uid_seq}"
 
 
 def _path(data_dir: Path) -> Path:
@@ -154,7 +157,7 @@ def delete_one(data_dir: Path, alert_id: str | int) -> bool:
 
     标识优先级: 先按 `uid` 精确匹配 (同毫秒多条告警互不干扰);
     未命中且 alert_id 为纯数字 (兼容无 uid 的历史记录 / 旧调用方) 时,
-    回退按 `ts` 毫秒时间戳删第一条。
+    回退按 `ts` 毫秒时间戳删第一条无 uid 的历史记录。
     """
     uid: str | None = None
     ts: int | None = None
@@ -198,7 +201,7 @@ def delete_one(data_dir: Path, alert_id: str | int) -> bool:
                     break
         if target_idx is None and ts is not None:
             for i, ev in enumerate(records):
-                if ev.get("ts") == ts:
+                if ev.get("ts") == ts and not ev.get("uid"):
                     target_idx = i
                     break
         if target_idx is None:

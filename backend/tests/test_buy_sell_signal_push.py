@@ -216,6 +216,20 @@ def test_push_payload_has_disclaimer_and_event_type(push_on, tmp_path):
     assert inbox_payload["ts"] > 1_600_000_000_000
 
 
+def test_push_sse_payload_carries_persisted_uid(push_on, tmp_path):
+    """站内落盘写入 uid 后, SSE 载荷必须携带同一 uid (两通道一致)。"""
+    bus = FakeBus()
+    rec = _published()
+
+    result = try_push(rec, quote_service=bus, data_dir=tmp_path)
+
+    assert result.ok is True, result.reason
+    sse_payload = bus.flat[0]
+    inbox_payload = _read_alerts(tmp_path)[0]
+    assert inbox_payload.get("uid")
+    assert sse_payload.get("uid") == inbox_payload["uid"]
+
+
 def test_push_without_quote_service_still_writes_inbox(push_on, tmp_path):
     """只给 data_dir 也允许推: 站内是真实通道, 不能因为缺 SSE 就整条不推。"""
     rec = _published()

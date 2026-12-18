@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import polars as pl
 
+from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField
 from app.services.quote_service import QuoteService
 from app.services.sector_monitor import SectorMonitorService
 from app.strategy.monitor import MonitorRuleEngine
@@ -155,14 +156,14 @@ def test_holiday_gate_blocks_realtime_sector_and_abnormal_keeps_date(tmp_path):
     assert rule_ids == {"r_date"}
 
 
-def test_stale_snapshot_blocks_sector_and_abnormal_on_trading_day(tmp_path):
-    """正常交易日但 stock_ready=False (昨日陈旧快照): 板块轮/异动轮不得 emit。"""
+def test_stale_snapshot_blocks_stock_and_abnormal_but_allows_index_sector(tmp_path):
+    """正常交易日但 stock_ready=False (昨日陈旧快照): 股票/异动轮不得 emit;
+    指数板块轮只用新鲜指数快照, 与 stock_ready 解耦后仍应评估。"""
     alerts = _run_two_rounds(tmp_path, trading_verdict=True, snapshot_date=YESTERDAY)
     rule_ids = {ev["rule_id"] for ev in alerts}
     assert "r_price" not in rule_ids
-    assert "r_sector" not in rule_ids
     assert "r_abnormal" not in rule_ids
-    assert rule_ids == {"r_date"}
+    assert rule_ids == {"r_sector", "r_date"}
 
 
 def test_trading_day_with_fresh_snapshot_still_triggers_sector_and_abnormal(tmp_path):
@@ -221,3 +222,89 @@ def test_stale_index_quotes_cache_blocks_sector_with_fresh_stock(tmp_path):
             svc._evaluate_monitors(stock_df, None)
     assert [ev for ev in broadcast if ev["rule_id"] == "r_sector"] == []
     assert svc.get_index_quotes().is_empty()
+
+
+def test_index_sector_fires_without_stock_snapshot_but_concept_does_not(tmp_path):
+    """交易日 stock_ready=False: 新鲜指数快照驱动 index 规则触发, concept 规则不触发。"""
+    config = ExtConfig(
+        id="concept_test",
+        label="概念测试",
+        mode="snapshot",
+        fields=[
+            ExtField("symbol", "string", "标的代码"),
+            ExtField("concept", "string", "所属概念"),
+        ],
+    )
+    ExtConfigStore(tmp_path).upsert(config)
+    pl.DataFrame({
+        "symbol": ["A", "B", "C", "D", "E"],
+        "concept": ["人工智能"] * 5,
+    }).write_parquet(tmp_path / "ext_data" / config.id / "part.parquet")
+
+    repo = _Repo(tmp_path)
+    service = SectorMonitorService(repo)
+    concept_target = next(
+        t for t in service.list_targets()["concept"] if t["name"] == "人工智能"
+    )
+    concept_rule = {
+        "id": "r_concept", "name": "概念监控", "type": "sector", "enabled": True,
+        "scope": "all", "sector_kind": "concept", "sector_targets": [concept_target],
+        "sector_trigger": "change_pct", "direction": "up", "threshold_pct": 1.0,
+        "window_minutes": 5, "cooldown_seconds": 0, "severity": "info",
+    }
+    engine = MonitorRuleEngine()
+    engine.set_sector_monitor_service(service)
+    engine.set_rules([_sector_rule(), concept_rule])
+
+    svc = QuoteService()
+    svc._repo = repo
+    svc._app_state = SimpleNamespace(monitor_engine=engine, repo=repo)
+    svc._abnormal_last_eval = 0.0
+    svc._holiday_active = False
+
+    def _index_quotes(pct: float) -> pl.DataFrame:
+        return pl.DataFrame({
+            "symbol": ["000001.SH"], "name": ["上证指数"],
+            "close": [3000.0], "change_pct": [pct],
+        })
+
+    def _stock_frame(pct: float) -> pl.DataFrame:
+        return pl.DataFrame({
+            "symbol": ["A", "B", "C", "D", "E"],
+            "name": ["甲", "乙", "丙", "丁", "戊"],
+            "close": [10.0] * 5,
+            "change_pct": [pct] * 5,
+        })
+
+    svc._index_quotes_cache = _index_quotes(0.5)
+    svc._index_quotes_date = TODAY
+    svc._index_symbol_count = 1
+    broadcast: list[dict] = []
+    state = {"round": 0}
+
+    def _enriched_today():
+        return _stock_frame(0.005 if state["round"] == 0 else 0.02), YESTERDAY
+
+    with (
+        patch.object(QuoteService, "_is_continuous_trading", return_value=True),
+        patch("app.services.trading_day.is_trading_day", return_value=True),
+        patch.object(QuoteService, "get_enriched_today", side_effect=_enriched_today),
+        patch.object(QuoteService, "_inject_intraday_signals", side_effect=lambda df, e, at: df),
+        patch.object(QuoteService, "_enrich_alerts_ext", lambda self, alerts: None),
+        patch.object(QuoteService, "_broadcast_alerts", lambda self, alerts: broadcast.extend(alerts)),
+        patch.object(QuoteService, "_maybe_send_system_notifications", lambda self, alerts: None),
+        patch.object(QuoteService, "_maybe_send_webhook", lambda self, events, engine: None),
+        patch("app.services.alert_store.append_many", lambda *a, **k: None),
+        patch("app.services.quote_service.cn_today", return_value=TODAY),
+        patch("app.strategy.monitor.cn_today", return_value=TODAY),
+    ):
+        for i in range(2):
+            state["round"] = i
+            if i == 1:
+                svc._index_quotes_cache = _index_quotes(1.2)
+                svc._index_quotes_date = TODAY
+            svc._evaluate_monitors(_stock_frame(0.005), None)
+
+    rule_ids = {ev["rule_id"] for ev in broadcast}
+    assert rule_ids == {"r_sector"}
+    assert all(ev["sector_kind"] == "index" for ev in broadcast)

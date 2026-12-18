@@ -30,3 +30,10 @@ it('缺少 uid 的历史记录自动回退到 ts 字符串', () => {
   expect(isAlertConfirming('1700000000000', legacy)).toBe(true)
   expect(isAlertConfirming('1700000000000-1', legacy)).toBe(false)
 })
+
+it('空串或纯空白 uid 安全回退到 ts 字符串', () => {
+  const blank = { ts: 1700000000000, uid: '', symbol: '600000.SH', rule_name: '规则A' }
+  expect(alertDeleteId(blank)).toBe('1700000000000')
+  expect(isAlertConfirming('1700000000000', blank)).toBe(true)
+  expect(alertDeleteId({ ...blank, uid: '   ' })).toBe('1700000000000')
+})
