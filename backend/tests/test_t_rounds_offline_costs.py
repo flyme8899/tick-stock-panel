@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import ast
 import inspect
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
 import pytest
 
 from app.t_rounds import constants as C
+from app.t_rounds.models import TRoundRecord, TRoundValidationError
 from app.t_rounds.offline import (
     COST_RATE_PCT_BY_TIER,
     COST_TIERS_SENSITIVITY,
@@ -40,7 +41,6 @@ from app.t_rounds.offline import backtest as backtest_mod
 from app.t_rounds.offline import costs as costs_mod
 from app.t_rounds.offline import sensitivity as sens_mod
 from app.t_rounds.state_machine import RoundCost, complete_round, transition
-from app.t_rounds.models import TRoundRecord, TRoundValidationError
 
 PKG_DIR = Path(__file__).resolve().parents[1] / "app" / "t_rounds" / "offline"
 SYMBOL = "600000.SH"
@@ -155,10 +155,11 @@ def _completed_frame():
     正 T 的 B 路径（`sell_first`）卖出腿是 leg1，成交价 10.10 卖、9.90 买回：
     毛价差 = (10.10 - 9.90) × 100 = 20.0（正数，符合"卖高买低才赚"）。
     """
+    # 出场与入场对称：9.90 越侧，成交在其下一根（同为 9.90）
     return _day(
-        [10.10, 10.10, 9.90],
+        [10.10, 10.10, 9.90, 9.90],
         vwap=10.0,
-        up_band=[True, False, False],
+        up_band=[True, False, False, False],
     )
 
 
@@ -412,9 +413,9 @@ def test_silent_zero_still_rejected_after_5c(tier):
 
 def test_whitelist_membership_unchanged_after_5c():
     """`COST_BP_TIERS` 成员集合本拍**未改**（5b 已钉死）。"""
-    assert C.COST_BP_TIERS == frozenset(
+    assert frozenset(
         {"design_pending", "0bp", "5bp", "10bp", "15bp", "20bp"}
-    )
+    ) == C.COST_BP_TIERS
 
 
 # ============================================== ③ 五档跑表
@@ -514,7 +515,7 @@ def test_n_rounds_excludes_skipped_and_includes_unreverted():
 
 
 def test_mtm_part_is_carried_into_net_expectancy():
-    """未回摆轮的盯市盈亏必须**留在**净期望值的分子里（只是不扣成本）。
+    """未回摆轮的盯市盈亏必须**留在**净期望值的分子里（0bp 档扣 0 成本）。
 
     只用一条 completed 轮的帧测不出这条：那种帧 `mtm_total == 0`，漏掉 mtm 与带上
     mtm 结果相同。所以这里必须有**真的 mtm 非零**的轮次。
@@ -571,10 +572,10 @@ def test_replay_rejects_incomplete_record():
         sens_mod._replay_completed_net(broken, "10bp")
 
 
-def test_replay_does_not_touch_mtm():
-    """未回摆轮的盯市盈亏**不扣**成本 —— 它不是一次真实平仓。
+def test_replay_deducts_cost_from_mtm():
+    """未回摆轮的盯市盈亏**同步扣减**一整轮平仓成本（修复旧实现扣 0 的乐观偏差）。
 
-    做法：造一个只含未回摆轮的摘要，五档的净期望值应**全部相等**且等于毛值。
+    0bp 档成本为 0 → 与毛值相等；非零档必须逐档扣减，净期望不再全部相等。
     """
     frame = _day([10.10, 10.10, 10.20], vwap=10.0, up_band=[True, False, False])
     # 价格一路没跌回均价下方 → unreverted_at_cutoff（数据到 09:32 就断 → data_truncated）
@@ -587,10 +588,23 @@ def test_replay_does_not_touch_mtm():
     ).sort(["symbol", "datetime"])
     summary = run_mode_a_backtest(frame)
     rows = build_cost_sensitivity(summary)
+    rec = next(r for r in summary.records if r.mtm_pnl is not None)
     for r in rows:
-        assert r.cost_amount_sum == 0.0, "没有 completed 就不该扣任何成本"
-    nets = {r.expectancy_net for r in rows}
-    assert len(nets) == 1, f"mtm 不该被扣成本, 各档净期望值应相同, 实际 {nets}"
+        expected_cost = cost_amount_for_tier(
+            r.cost_bp_tier,
+            leg1_price=rec.leg1_price,
+            leg2_price=rec.mtm_price,
+            qty=rec.leg1_qty,
+        )
+        assert r.cost_amount_sum == pytest.approx(expected_cost)
+        if r.cost_bp_tier == "0bp":
+            assert expected_cost == 0.0
+            assert r.expectancy_net == pytest.approx(r.expectancy_gross)
+        else:
+            assert expected_cost > 0.0
+            assert r.expectancy_net < r.expectancy_gross
+    nets = [r.expectancy_net for r in rows]
+    assert nets == sorted(nets, reverse=True), "档位越高净期望越低"
 
 
 # ============================================== ④ Regime 附报
@@ -675,12 +689,12 @@ def test_cost_gate_scope_states_5c_is_wired(tmp_path):
         "每档经 complete_round 真扣": "真扣",
         "((leg1_price + leg2_price) / 2.0) * qty": "名义口径",
         "未扣任何成本的对照口径": "主口径边界",
-        "成本只对 completed 轮扣减": "扣减范围",
-        "mtm_pnl 不扣成本": "mtm 不扣",
-        # G1 这句必须**整句**匹配。第一版只断言 "仍为 design_pending" 就绿了，
-        # 因为 scope 里 `design_pending` 出现三次（白名单前缀 / 主摘要口径 / G1），
-        # 把 G1 那半句改成"已实装"仍能在别处匹配到 —— 那是假测试。
-        "精确拆分费率表(佣金/印花税/滑点, G1)仍为 design_pending": "G1 仍 pending",
+        "成本对 completed 轮扣减(有已实现价差)": "扣减范围",
+        "未回摆轮与 limit_locked 的盯市核算同步扣减一整轮平仓成本": "mtm 同步扣成本",
+        "mtm_total 扣 0 的乐观偏差": "修复旧乐观偏差",
+        "cost_sensitivity.real_cost_model": "真实成本模型段",
+        "break_even_half_spread_bp": "临界半价差",
+        "费率与半价差情景档是假设口径而非唯一真实成本": "成本假设声明",
         "散户 0.1–0.15% 为假设口径，非唯一真实成本": "散户假设",
         "仍禁止据此宣称信号可做": "禁令本身",
     }

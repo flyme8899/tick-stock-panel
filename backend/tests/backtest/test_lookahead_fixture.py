@@ -485,7 +485,7 @@ def test_t4b_empty_registry_is_fail_closed() -> None:
     with pytest.raises(UnregisteredEntryError):
         run_truncated_replay("some.unknown.entry", build_run_config(_two_day_frame()), D1)
     # 已知 id 走完整路径 → 自动装回后可用（这是刻意的便利，见 docstring）
-    assert list_entries() == (ENTRY_T_ROUNDS_OFFLINE,)
+    assert set(list_entries()) == {ENTRY_T_ROUNDS_OFFLINE, F.ENTRY_T_ROUNDS_OFFLINE_BAR}
 
 
 def test_t4c_missing_key_raises_instead_of_skipping() -> None:

@@ -20,26 +20,37 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any
 
 from .errors import UnregisteredEntryError
 from .invariant import KeySpec
 from .truncate import T_KIND_DATE, T_KIND_TIMESTAMP
 
 __all__ = [
-    "EntrySpec",
     "ENTRY_T_ROUNDS_OFFLINE",
-    "T_ROUNDS_OFFLINE_IDENTITY",
+    "ENTRY_T_ROUNDS_OFFLINE_BAR",
+    "T_ROUNDS_OFFLINE_BAR_COMPARE",
     "T_ROUNDS_OFFLINE_COMPARE",
-    "register_entry",
+    "T_ROUNDS_OFFLINE_IDENTITY",
+    "EntrySpec",
+    "clear_registry_for_tests",
     "get_entry",
     "list_entries",
-    "clear_registry_for_tests",
+    "register_entry",
 ]
 
 ENTRY_T_ROUNDS_OFFLINE = "t_rounds.offline"
 """本拍唯一注册的入口：做 T 的离线纸面回测（`run_mode_a_backtest`）。"""
+
+ENTRY_T_ROUNDS_OFFLINE_BAR = "t_rounds.offline.bar"
+"""做 T 离线回测的 **bar 级时间戳截断**入口（`lookahead_audit.assert_bar_level_lookahead`）。
+
+原 `t_rounds.offline` 入口按 `date` 截断，对按日模拟是数学恒等式；本入口按
+带时区的盘中时间戳截断原始分钟帧后重算特征并重跑，只比对入场字段
+（`leg1_ts` / `leg1_price`）—— 出场字段依赖截点后行情，不属于 t 时点已知产出。
+"""
 
 T_ROUNDS_OFFLINE_IDENTITY: tuple[str, ...] = ("symbol", "trade_date", "mode", "path")
 """定位一轮的最小集合。`path` 取自记录的 `metadata.gate_path`。
@@ -58,6 +69,14 @@ T_ROUNDS_OFFLINE_COMPARE: tuple[str, ...] = (
     "gross_spread",
     "net_spread",
 )
+
+T_ROUNDS_OFFLINE_BAR_COMPARE: tuple[str, ...] = ("leg1_ts", "leg1_price")
+"""bar 级入口只比对 t 时点已确定的入场字段。
+
+`round_status` / `leg2_*` 依赖截点之后才走完的行情（回摆或未回摆），把它们放进
+bar 级不变性集合会把"截断导致未来数据不可见"误报为前视。入场字段才是 bar 级
+截断必须逐位一致的部分；出场由 `assert_intraday_causal_order` 单独守因果。
+"""
 """要比的语义字段（不限于"最小集"，只多不少）。
 
 | 字段 | 为什么要比 |

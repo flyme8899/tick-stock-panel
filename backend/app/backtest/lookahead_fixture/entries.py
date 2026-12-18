@@ -27,17 +27,20 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from app.t_rounds.models import TRoundRecord
 
 from .errors import KeySpecError
 
 __all__ = [
+    "build_bar_run_config",
+    "build_run_config",
     "record_to_row",
     "records_to_rows",
-    "build_run_config",
     "replay_t_rounds_offline",
+    "replay_t_rounds_offline_bar",
 ]
 
 _PATH_FALLBACK_PREFIX = "offline/"
@@ -145,6 +148,44 @@ def replay_t_rounds_offline(run_config: Mapping[str, Any], t: Any) -> list[dict[
 
     summary = run_mode_a_backtest(truncated, **params)
     rows = records_to_rows(summary.records)
+    return sorted(
+        rows,
+        key=lambda r: (str(r["path"]), str(r["mode"]), str(r["leg1_ts"]), str(r["symbol"])),
+    )
+
+
+def build_bar_run_config(raw_minute_frame: Any) -> dict[str, Any]:
+    """冻结 bar 级截断入口的入参（原始分钟帧 + 默认出场延迟）。"""
+    return {"minute_frame": raw_minute_frame, "params": {"exit_delay_bars": 1}}
+
+
+def replay_t_rounds_offline_bar(
+    run_config: Mapping[str, Any], t: Any
+) -> list[dict[str, Any]]:
+    """bar 级入口：按带时区的盘中时刻截断原始分钟帧后重放。
+
+    入口只接受带时区的 `datetime`；naive 时间戳跨时区比较会静默偏 8 小时，
+    这里直接拒绝（fail-closed）。
+    """
+    import datetime as _dt
+
+    from .errors import TruncationNotAppliedError
+
+    if not isinstance(t, _dt.datetime) or t.tzinfo is None:
+        raise TruncationNotAppliedError(
+            f"bar 级入口的 t 必须是带时区 datetime，收到 {t!r}；naive 会静默偏 8 小时"
+        )
+    if not isinstance(run_config, Mapping) or "minute_frame" not in run_config:
+        raise KeySpecError(
+            "bar 级 run_config 缺 'minute_frame'；用 build_bar_run_config() 构造"
+        )
+    params = dict(run_config.get("params") or {})
+    exit_delay = int(params.get("exit_delay_bars", 1))
+    from app.t_rounds.offline.lookahead_audit import build_bar_replay_rows
+
+    rows = build_bar_replay_rows(
+        run_config["minute_frame"], t, exit_delay_bars=exit_delay
+    )
     return sorted(
         rows,
         key=lambda r: (str(r["path"]), str(r["mode"]), str(r["leg1_ts"]), str(r["symbol"])),

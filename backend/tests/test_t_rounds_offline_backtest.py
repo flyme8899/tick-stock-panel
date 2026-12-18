@@ -158,17 +158,18 @@ def test_group_and_path_are_orthogonal() -> None:
 def test_completion_lands_in_completed_bucket() -> None:
     """冲高回落：上带卖出 → 跌破均价买回 → `completed`，净价差可手算。
 
-    价格 10.00 → 10.02 → 10.06 → 10.05 → 10.01 → 9.98，均价恒 10.00。
+    价格 10.00 → 10.02 → 10.06 → 10.05 → 10.01 → 9.98 → 9.98，均价恒 10.00。
     路径 B：首次进上带在 10.06（索引 2）—— 那是**确认 bar**。成交发生在它的
     **下一根**（索引 3，价 10.05）—— 不能用 10.06，那是"看到收盘价就当成交"。
-    之后第一根跌到均价及以下的是 9.98（索引 5）。
+    之后第一根跌到均价及以下的是 9.98（索引 5）；出场与入场对称，成交在其
+    **下一根**（索引 6，价 9.98）。
     毛价差**按金额算**：(10.05 − 9.98) × 100 股 = 7.00 元。
     本批次成本口径是 `design_pending`（`cost_amount=0.0`），所以净 = 毛。
     """
     frame = _day(
-        [10.00, 10.02, 10.06, 10.05, 10.01, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 10.01, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False, False],
+        up_band=[False, False, True, False, False, False, False],
     )
     summary = run_mode_a_backtest(frame)
     g = _group(summary, "sell_first", PATH_B)
@@ -223,9 +224,9 @@ def test_only_completed_counts_in_realized_kpi() -> None:
     """
     # 一天完成、一天没完成
     d1 = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
+        up_band=[False, False, True, False, False, False],
         trade_date=date(2026, 1, 5),
         start=datetime(2026, 1, 5, 9, 30),
         symbol="AAA",
@@ -262,9 +263,9 @@ def test_only_completed_counts_in_realized_kpi() -> None:
 def test_net_spread_matches_gross_minus_cost() -> None:
     """净价差 = 毛价差 − 成本（成本按 `RoundCost` 的设计口径）。"""
     frame = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
+        up_band=[False, False, True, False, False, False],
     )
     summary = run_mode_a_backtest(frame)
     rec = summary.records[0]
@@ -297,9 +298,9 @@ def test_realized_aggregate_excludes_incomplete_rounds() -> None:
     若汇总把 unreverted 也算进「已实现」，数字就会偏离 7.00。
     """
     done = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
+        up_band=[False, False, True, False, False, False],
         trade_date=date(2026, 1, 5),
         start=datetime(2026, 1, 5, 9, 30),
     )
@@ -438,9 +439,9 @@ def test_expectancy_includes_unreverted_losses() -> None:
       expectancy   = (7 − 15) / 2 = −4.00  ← 实际是亏的
     """
     done = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
+        up_band=[False, False, True, False, False, False],
         trade_date=date(2026, 1, 5),
         start=datetime(2026, 1, 5, 9, 30),
         close_at=datetime(2026, 1, 5, 15, 0),
@@ -489,9 +490,9 @@ def test_expectancy_denominator_excludes_skipped_quota() -> None:
     prices = [10.00]
     bands, cross = [False], [False]
     for _ in range(3):
-        prices += [10.02, 10.06, 10.30, 9.90]
-        bands += [False, True, False, False]
-        cross += [True, False, False, False]
+        prices += [10.02, 10.06, 10.30, 9.90, 9.90]
+        bands += [False, True, False, False, False]
+        cross += [True, False, False, False, False]
     frame = _day(
         prices,
         vwap=10.0,
@@ -579,10 +580,10 @@ def test_disabling_prior_cross_makes_a_behave_like_b() -> None:
     两个格子的成轮数就会不同。
     """
     frame = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
-        up_cross=[False, True, False, False, False],
+        up_band=[False, False, True, False, False, False],
+        up_cross=[False, True, False, False, False, False],
     )
     off = run_mode_a_backtest(frame, require_prior_cross=False)
     a_off = _group(off, "sell_first", PATH_A)
@@ -639,9 +640,9 @@ def test_sell_first_sell_leg_source_lot_is_old_lot() -> None:
     非 `old_lot` 的值，记录根本构造不出来。
     """
     frame = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
+        up_band=[False, False, True, False, False, False],
     )
     summary = run_mode_a_backtest(frame)
     rec = summary.records[0]
@@ -836,10 +837,10 @@ def test_completed_round_cannot_use_a_bar_before_it_filled() -> None:
     `leg2_ts`(09:35) > `leg1_ts`(09:33)。
     """
     frame = _day(
-        [10.00, 10.02, 10.05, 9.99, 10.04, 9.98],
+        [10.00, 10.02, 10.05, 9.99, 10.04, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False, False],
-        up_cross=[False, True, False, False, False, False],
+        up_band=[False, False, True, False, False, False, False],
+        up_cross=[False, True, False, False, False, False, False],
     )
     # 索引: 0 09:30 · 1 09:31 上穿 · 2 09:32 确认进带 · 3 09:33 成交
     #       4 09:34 仍在均价上方 · 5 09:35 跌破 → 唯一合法出场
@@ -862,8 +863,8 @@ def test_completed_round_cannot_use_a_bar_before_it_filled() -> None:
     assert rec.leg2_ts > rec.leg1_ts, (
         f"出场 {rec.leg2_ts} 不晚于成交 {rec.leg1_ts} —— 出场搜索起点早于成交"
     )
-    assert rec.leg2_ts.hour == 9 and rec.leg2_ts.minute == 35, (
-        f"出场应落在 09:35 那根真回摆，实际 {rec.leg2_ts}"
+    assert rec.leg2_ts.hour == 9 and rec.leg2_ts.minute == 36, (
+        f"出场应落在 09:35 真回摆的下一根(09:36)，实际 {rec.leg2_ts}"
     )
 
 
@@ -936,10 +937,10 @@ def test_path_a_band_before_cross_does_not_confirm() -> None:
 def test_path_a_produces_rounds() -> None:
     """路径 A **必须能真的产出轮次**，不能是空架子。"""
     frame = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
-        up_cross=[False, True, False, False, False],
+        up_band=[False, False, True, False, False, False],
+        up_cross=[False, True, False, False, False, False],
     )
     summary = run_mode_a_backtest(frame)
     g = _group(summary, "sell_first", PATH_A)
@@ -962,10 +963,10 @@ def test_groups_do_not_compete_for_the_same_slot() -> None:
     旧实现下只有一个格子的 `rounds == 1`；现在 A 与 B 各有一个。
     """
     frame = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
-        up_cross=[False, True, False, False, False],
+        up_band=[False, False, True, False, False, False],
+        up_cross=[False, True, False, False, False, False],
     )
     summary = run_mode_a_backtest(frame)
 
@@ -1053,7 +1054,8 @@ def test_buy_first_buys_below_and_sells_above() -> None:
     summary = run_mode_a_backtest(frame)
     g = _group(summary, "buy_first", PATH_B)
     assert g.counts.completed == 1
-    assert g.realized_gross_spread == pytest.approx((10.02 - 9.92) * LOT_SIZE, abs=1e-9)
+    # 出场对称：10.02 越侧，成交在其下一根 10.05
+    assert g.realized_gross_spread == pytest.approx((10.05 - 9.92) * LOT_SIZE, abs=1e-9)
     assert g.realized_net_spread > 0
 
 
@@ -1072,9 +1074,9 @@ def test_cost_is_marked_design_pending() -> None:
     """成本口径尚未实测 → 必须显式标 `design_pending`，不能假装是实测值。"""
     assert COST_DESIGN_PENDING == "design_pending"
     frame = _day(
-        [10.00, 10.02, 10.06, 10.05, 9.98],
+        [10.00, 10.02, 10.06, 10.05, 9.98, 9.98],
         vwap=10.0,
-        up_band=[False, False, True, False, False],
+        up_band=[False, False, True, False, False, False],
     )
     summary = run_mode_a_backtest(frame)
     rec = summary.records[0]
@@ -1132,6 +1134,9 @@ def test_report_contains_required_metadata(tmp_path: Path) -> None:
     assert "未扣" in scope, "必须说清本报告净价差仍是未扣成本口径"
     assert meta["limit_lock_source"] == "data_pending"
     assert meta["limit_locked_policy"]
+    assert "不计盯市" not in meta["limit_locked_policy"]
+    assert "14:57" in meta["limit_locked_policy"]
+    assert "mtm_unattainable" in meta["limit_locked_policy"]
     assert meta["footnote"]
     # 不许出现「剔除」这类会让人以为轮次被排除的措辞
     assert "剔除" not in json.dumps(meta, ensure_ascii=False)
