@@ -362,7 +362,11 @@ def _get_previous_closes(
     if daily is None or daily.is_empty() or "date" not in daily.columns or "close" not in daily.columns:
         return {trade_date: None for trade_date in trade_dates}
 
-    reads_adjusted = minute_reads_are_adjusted(repo_data_dir(repo))
+    data_dir = repo_data_dir(repo)
+    minute_root = (
+        data_dir / ("kline_etf_minute" if asset_type == "etf" else "kline_minute")
+        if isinstance(data_dir, Path) else None
+    )
     has_raw = "raw_close" in daily.columns
     rows: list[tuple[date, float, float | None]] = []
     selected = ["date", "close", "raw_close"] if has_raw else ["date", "close"]
@@ -392,6 +396,9 @@ def _get_previous_closes(
         if previous is None:
             result[trade_date] = None
             continue
+        reads_adjusted = minute_reads_are_adjusted(
+            data_dir, trade_date, minute_root=minute_root,
+        )
         result[trade_date] = minute_prev_close(
             previous[1],
             day_close=session[1] if session else None,
@@ -880,7 +887,12 @@ def get_minute_batch(request: Request, body: dict):
     def _pull(asset: str, sym_list: list[str], start: datetime) -> None:
         if not sym_list:
             return
-        raw_basis = minute_adjust.minute_basis_is_raw(repo.store.data_dir)
+        data_dir = repo.store.data_dir
+        minute_dir = minute_dirs[asset]
+        fetch_raw = (
+            minute_adjust.minute_basis_is_raw(data_dir, minute_root=minute_dir)
+            or minute_adjust.day_requires_raw(data_dir, trade_date, minute_root=minute_dir)
+        )
         df_live = kline_sync.sync_minute_batch(
             sym_list,
             start_time=start,
@@ -888,7 +900,7 @@ def get_minute_batch(request: Request, body: dict):
             batch_size=lim.batch if lim else None,
             rpm=lim.rpm if lim else None,
             asset_type=asset,
-            raw_basis=raw_basis,
+            raw_basis=fetch_raw,
         )
         if df_live.is_empty():
             return
@@ -897,13 +909,26 @@ def get_minute_batch(request: Request, body: dict):
             # 仅在拿到真实目录时落盘: data_dir 异常 (非 Path) 时跳过, 只返回本轮数据。
             # 落盘必须是原始口径 (raw_basis=True 时 sync 已按 adjust='none' 取回);
             # 对外响应再统一复权投影。
-            minute_dir = minute_dirs[asset]
             if isinstance(minute_dir, Path):
                 with repo._write_lock:
                     kline_sync._write_minute_partition(df_live, minute_dir)
+                if fetch_raw and "datetime" in df_live.columns:
+                    try:
+                        days = sorted({
+                            d for d in df_live.select(pl.col("datetime").dt.date())
+                            .to_series().to_list() if d is not None
+                        })
+                        for d in days:
+                            minute_adjust.write_day_basis(
+                                data_dir, d, basis="raw", source="minute_api",
+                                row_count=None, caliber_ok=None,
+                                minute_root=minute_dir,
+                            )
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("minute-batch 落盘 sidecar 写入失败: %s", e)
         except Exception as e:  # noqa: BLE001
             logger.warning("minute-batch 补拉落盘失败 (降级为仅返回): %s", e)
-        if raw_basis:
+        if minute_reads_are_adjusted(data_dir, trade_date, minute_root=minute_dir):
             df_live = minute_adjust.apply_minute_adjustment(
                 df_live, repo.store.data_dir, asset,
             )
@@ -1065,8 +1090,10 @@ def get_minute(
     """
     repo = request.app.state.repo
     capset = request.app.state.capabilities
-    raw_basis = minute_adjust.minute_basis_is_raw(repo.store.data_dir)
+    data_dir = repo.store.data_dir
     asset_type = repo.resolve_asset_type(symbol)
+    minute_root = data_dir / ("kline_etf_minute" if asset_type == "etf" else "kline_minute")
+    raw_basis = minute_adjust.minute_basis_is_raw(data_dir, minute_root=minute_root)
     stock_info = _get_stock_info(repo, symbol) if asset_type == "stock" else _get_asset_info(repo, symbol, asset_type)
     stock_name = stock_info.get("name")
 
@@ -1093,11 +1120,17 @@ def get_minute(
     if trade_date is None:
         # 本地无任何分钟K, 尝试从当前有效分钟源拉取当天
         trade_date = cn_today()
+        raw_basis = raw_basis or minute_adjust.day_requires_raw(
+            data_dir, trade_date, minute_root=minute_root,
+        )
+        project_basis = minute_reads_are_adjusted(
+            data_dir, trade_date, minute_root=minute_root,
+        )
         df = kline_sync.fetch_minute_single(
             symbol, trade_date, asset_type=asset_type, capset=capset,
             raw_basis=raw_basis,
         )
-        if raw_basis:
+        if project_basis:
             df = minute_adjust.apply_minute_adjustment(df, repo.store.data_dir, asset_type)
         price_limit = _get_price_limit_info(
             repo, symbol, trade_date, asset_type, stock_name,
@@ -1121,6 +1154,12 @@ def get_minute(
     prev_close = _get_previous_closes(
         repo, symbol, [trade_date], asset_type,
     ).get(trade_date)
+    raw_basis = raw_basis or minute_adjust.day_requires_raw(
+        data_dir, trade_date, minute_root=minute_root,
+    )
+    project_basis = minute_reads_are_adjusted(
+        data_dir, trade_date, minute_root=minute_root,
+    )
     price_limit = _get_price_limit_info(
         repo, symbol, trade_date, asset_type, stock_name,
     )
@@ -1133,7 +1172,7 @@ def get_minute(
             raw_basis=raw_basis,
         )
         if not live_df.is_empty():
-            if raw_basis:
+            if project_basis:
                 live_df = minute_adjust.apply_minute_adjustment(
                     live_df, repo.store.data_dir, asset_type,
                 )
@@ -1187,7 +1226,7 @@ def get_minute(
         symbol, trade_date, asset_type=asset_type, capset=capset,
         raw_basis=raw_basis,
     )
-    if raw_basis and not live_df.is_empty():
+    if project_basis and not live_df.is_empty():
         live_df = minute_adjust.apply_minute_adjustment(
             live_df, repo.store.data_dir, asset_type,
         )

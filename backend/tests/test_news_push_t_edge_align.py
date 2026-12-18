@@ -133,7 +133,7 @@ def minute_world(monkeypatch, tmp_path):
         monkeypatch.setattr(P, "_prior_levels", lambda symbols: {
             symbol: levels[symbol] for symbol in symbols if symbol in levels
         })
-        monkeypatch.setattr(P, "_minute_reads_adjusted", lambda repo: False)
+        monkeypatch.setattr(P, "_minute_reads_adjusted", lambda repo, trade_date=None: False)
         monkeypatch.setattr("app.services.watchlist.list_symbols", lambda: [{"symbol": SYMBOL}])
         monkeypatch.setattr(P, "_flag_on", lambda field: False)
 

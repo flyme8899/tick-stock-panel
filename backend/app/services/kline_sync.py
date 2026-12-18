@@ -1366,6 +1366,7 @@ def sync_minute_batch(
     on_segment: Callable[[pl.DataFrame], None] | None = None,
     asset_type: AssetType = "stock",
     raw_basis: bool = False,
+    data_dir: Path | str | None = None,
 ) -> pl.DataFrame:
     """批量拉取多股分钟 K。
 
@@ -1383,6 +1384,18 @@ def sync_minute_batch(
         不进入全局 out → 内存峰值从「全量」降到「单段」。适用于 sync_and_persist_minute。
         不传时 (如 get_minute_batch 的实时补拉) 保持原契约: 累积进 out 末尾一次性返回。
     """
+    # 写入侧守卫: 即使全局 .raw_basis 不存在, 只要窗口内任一日已有 basis=raw
+    # sidecar (如 minute_refresh 写过的新日), 也必须 adjust="none" 取原始价,
+    # 严禁向已有 raw 分区静默写入 adjust="forward" 数据。
+    if not raw_basis and data_dir is not None and start_time is not None and end_time is not None:
+        try:
+            start_day = start_time.date() if hasattr(start_time, "date") else start_time
+            end_day = end_time.date() if hasattr(end_time, "date") else end_time
+            raw_basis = minute_adjust.any_day_requires_raw(
+                Path(data_dir), start_day, end_day,
+            )
+        except Exception as e:  # noqa: BLE001 — 守卫判定失败不阻断拉取
+            logger.warning("分钟拉取 raw 基准守卫判定失败(忽略): %s", e)
     df, fallback = _try_custom_minute(
         symbols, start_time=start_time, end_time=end_time,
         asset_type=asset_type, freq="1m", on_chunk_done=on_chunk_done,
@@ -2062,13 +2075,86 @@ def sync_and_persist_minute(
     # 流式落盘: 每段拉完立即写盘, 内存峰值 = 单段 (而非全量)。
     # 全量攒内存曾导致 1 年全市场分钟 K OOM 卡死 (3 亿行 / 数十 GB)。
     minute_dir = repo.store.data_dir / "kline_minute"
+    data_dir = repo.store.data_dir
+    global_raw = minute_adjust.minute_basis_is_raw(data_dir)
+    raw_basis = global_raw or minute_adjust.any_day_requires_raw(
+        data_dir,
+        start_time.date() if hasattr(start_time, "date") else start_time,
+        end_time.date() if hasattr(end_time, "date") else end_time,
+    )
     written_box = [0]  # list 闭包, 绕过 Python 闭包外层赋值
 
     def _persist(seg_df: pl.DataFrame) -> None:
+        nonlocal raw_basis
+        frame = seg_df
+        if raw_basis and not frame.is_empty() and "datetime" in frame.columns:
+            # 写入侧按日守卫:
+            # - global_raw=True: 跳过 resolve_day_basis 判为 conflict 的日期
+            #   (绝不覆盖其冲突 sidecar / 分区);
+            # - 混合窗口 (旧 qfq 日 + 新 raw 日, 以 adjust="none" 取数): 仅跳过
+            #   磁盘已存在且非 raw 的旧分区, 全新日期可直接按 raw 落盘并写 sidecar。
+            try:
+                days = sorted({
+                    d for d in frame.select(pl.col("datetime").dt.date()).to_series().to_list()
+                    if d is not None
+                })
+                if global_raw:
+                    keep = [
+                        d for d in days
+                        if not minute_adjust.resolve_day_basis(data_dir, d).get("conflict")
+                    ]
+                else:
+                    keep = [
+                        d for d in days
+                        if minute_adjust.day_requires_raw(data_dir, d)
+                        or not (
+                            minute_dir / f"date={d.isoformat()}" / "part.parquet"
+                        ).exists()
+                    ]
+                if len(keep) != len(days):
+                    dropped = [d.isoformat() for d in days if d not in keep]
+                    logger.warning(
+                        "分钟增量落盘跳过%s日期: %s",
+                        "冲突" if global_raw else "非 raw(避免混口径)",
+                        ", ".join(dropped),
+                    )
+                    frame = frame.filter(pl.col("datetime").dt.date().is_in(keep))
+                if frame.is_empty():
+                    return
+            except Exception as e:  # noqa: BLE001
+                logger.warning("分钟落盘 raw 日期过滤失败(按原段处理): %s", e)
         # 单股自动补齐可能与另一个补齐请求同时写同一日期分区。Windows 不允许
         # 替换仍被另一写入占用的临时文件,因此读-改-写必须复用仓库写锁。
+        if frame.is_empty():
+            return
+        written_days: list[tuple[date, int]] = []
         with repo._write_lock:
-            written_box[0] += _write_minute_partition(seg_df, minute_dir)
+            if "datetime" not in frame.columns:
+                written = _write_minute_partition(frame, minute_dir)
+                written_box[0] += written
+            else:
+                days_to_write = sorted({
+                    d for d in frame.select(pl.col("datetime").dt.date()).to_series().to_list()
+                    if d is not None
+                })
+                for d in days_to_write:
+                    day_frame = frame.filter(pl.col("datetime").dt.date() == d)
+                    if day_frame.is_empty():
+                        continue
+                    day_written = _write_minute_partition(day_frame, minute_dir)
+                    written_box[0] += day_written
+                    written_days.append((d, day_written))
+        if raw_basis and written_days:
+            for d, day_written in written_days:
+                if day_written <= 0:
+                    continue
+                try:
+                    minute_adjust.write_day_basis(
+                        data_dir, d, basis="raw", source="kline_sync",
+                        row_count=day_written, caliber_ok=None,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("分钟 raw sidecar 写入失败 %s: %s", d, e)
 
     segment_days = preferences.get_minute_sync_segment_days()
     sync_minute_batch(
@@ -2078,7 +2164,8 @@ def sync_and_persist_minute(
         segment_trading_days=segment_days,
         on_segment=_persist,
         asset_type="stock",
-        raw_basis=minute_adjust.minute_basis_is_raw(repo.store.data_dir),
+        raw_basis=raw_basis,
+        data_dir=data_dir,
     )
 
     if written_box[0] == 0:

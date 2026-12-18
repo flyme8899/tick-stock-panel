@@ -45,12 +45,13 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 from app.market_time import cn_now, cn_today, in_continuous_session
-from app.services import preferences
+from app.services import minute_adjust, preferences
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,15 @@ _REPAIR_ONLY_MIN_INTERVAL_S = 60
 def _in_continuous_session(now=None) -> bool:
     """A股连续竞价时段 (北京时间): 9:30-11:30 / 13:00-15:00, 仅工作日。"""
     return in_continuous_session(now)
+
+
+def _parquet_row_count(path: Path) -> int | None:
+    try:
+        import pyarrow.parquet as pq
+
+        return int(pq.read_metadata(path).num_rows)
+    except Exception:  # noqa: BLE001 — 行数仅作 sidecar 元数据
+        return None
 
 
 @dataclass
@@ -329,6 +339,7 @@ class MinuteRefreshService:
             written = kline_sync._write_minute_partition(
                 df, self._repo.store.data_dir / "kline_minute",
             )
+            self._record_raw_day_sidecar(df, written)
             write_ms = (time.perf_counter() - write_started) * 1000
 
         self._state.rounds += 1
@@ -343,6 +354,37 @@ class MinuteRefreshService:
             mode_label, self._state.rounds, fetch_ms, self._state.last_requests,
             self._state.last_symbols, write_ms, written, self._state.last_round_ms,
         )
+
+    def _record_raw_day_sidecar(self, df: pl.DataFrame, written: int) -> None:
+        """minute_refresh 落盘的是原始口径分钟: 成功写入当日分区后原子写 sidecar,
+        终结新分区"无标记裸奔" (读取/写入守卫按日识别 basis=raw)。"""
+        try:
+            data_dir = Path(self._repo.store.data_dir)
+            minute_root = data_dir / "kline_minute"
+            if written <= 0 or df.is_empty() or "datetime" not in df.columns:
+                return
+            if not minute_root.is_dir():
+                return
+            days = sorted({
+                d for d in df.select(pl.col("datetime").dt.date()).to_series().to_list()
+                if d is not None
+            })
+            for day in days:
+                row_count = (
+                    written if len(days) == 1
+                    else _parquet_row_count(minute_root / f"date={day.isoformat()}" / "part.parquet")
+                )
+                minute_adjust.write_day_basis(
+                    data_dir,
+                    day,
+                    basis="raw",
+                    source="minute_refresh",
+                    row_count=row_count,
+                    caliber_ok=None,
+                    caliber_note=None,
+                )
+        except Exception as e:  # noqa: BLE001 — sidecar 写入失败不影响落盘主流程
+            logger.warning("minute_refresh raw day sidecar 写入失败: %s", e)
 
     def _universe(self) -> list[str]:
         """全市场 A 股标的 (instruments 维表, 与盘后分钟同步同一来源)。"""

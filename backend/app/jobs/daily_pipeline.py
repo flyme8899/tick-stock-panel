@@ -1049,6 +1049,15 @@ def run_now(
         else:
             logger.info("sync_minute skipped: user disabled")
 
+    # Step 2.55: 当日分钟口径轻量复核 — 只读当日 1 天分钟分区与日K锚点,
+    # 更新按日 sidecar 的 caliber_ok/caliber_note (软失败不阻断盘后日K主流程)。
+    try:
+        from app.services import minute_caliber
+
+        minute_caliber.audit_day_and_update_sidecar(repo.store.data_dir, today)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("minute caliber audit failed (soft): %s", e)
+
     # Step 2.6: 市场环境(regime) 增量计算 — enriched 已就绪后聚合环境指标。
     # 双检测(缺口+stale), 自动补算遗漏/被覆写的日。软失败: 不阻断主管道。
     # 默认关闭: regime 是本地聚合计算(非拉取), 首次/regime 表为空时需全量回填

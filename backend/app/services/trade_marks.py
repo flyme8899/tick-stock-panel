@@ -744,7 +744,7 @@ def _t_trade_block(repo, panel, symbol: str, intraday: date | None) -> dict:
     if minute is None or minute.is_empty():
         return t_trade_from_bars([], symbol=symbol, day=day)
     bars = minute.sort("datetime").to_dicts() if "datetime" in minute.columns else minute.to_dicts()
-    reads_adjusted = minute_reads_are_adjusted(repo_data_dir(repo))
+    reads_adjusted = minute_reads_are_adjusted(repo_data_dir(repo), intraday)
     prev = (
         _previous_raw_close(panel, symbol, day, reads_adjusted=reads_adjusted)
         if panel is not None and day else None

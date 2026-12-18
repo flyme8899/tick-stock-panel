@@ -1639,7 +1639,7 @@ class QuoteService:
             minute_df = fetch_intraday_monitor_batch(sorted(symbols), capset, now=now)
         prev_close: dict[str, float] = {}
         available_cols = set(enriched.columns)
-        reads_adjusted = minute_reads_are_adjusted(repo_data_dir(self._repo))
+        reads_adjusted = minute_reads_are_adjusted(repo_data_dir(self._repo), cn_today())
         for row in enriched.filter(pl.col("symbol").is_in(sorted(symbols))).iter_rows(named=True):
             symbol = str(row.get("symbol") or "")
             reference = row.get("prev_close") if "prev_close" in available_cols else None

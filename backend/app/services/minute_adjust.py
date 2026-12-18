@@ -20,9 +20,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import tempfile
 import threading
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import polars as pl
@@ -33,6 +36,8 @@ PRICE_COLS = ("open", "high", "low", "close")
 ADJUSTED_COLS = ("open", "high", "low", "close", "amount")
 
 _MARKER_NAME = ".raw_basis"
+BASIS_DIR_NAME = ".basis"
+VALID_BASIS = ("raw", "qfq_as_of_cutoff", "unknown")
 
 # 因子表内存缓存: (data_dir, 表名) -> (源文件最新 mtime, fs帧, total帧)。
 # 因子表仅数千行 (全市场一年 ~5000 事件), 读盘 ~10ms, 按 mtime 失效。
@@ -44,18 +49,25 @@ def minute_dir(data_dir: Path | str) -> Path:
     return Path(data_dir) / "kline_minute"
 
 
-def marker_path(data_dir: Path | str) -> Path:
-    return minute_dir(data_dir) / _MARKER_NAME
+def _minute_root(data_dir: Path | str, minute_root: Path | str | None = None) -> Path:
+    return Path(minute_root) if minute_root is not None else minute_dir(data_dir)
 
 
-def minute_basis_is_raw(data_dir: Path | str) -> bool:
+def marker_path(data_dir: Path | str, *, minute_root: Path | str | None = None) -> Path:
+    return _minute_root(data_dir, minute_root) / _MARKER_NAME
+
+
+def minute_basis_is_raw(data_dir: Path | str, *, minute_root: Path | str | None = None) -> bool:
     """分区数据是否已迁移为原始口径 (标记文件存在)。"""
-    return marker_path(data_dir).exists()
+    try:
+        return marker_path(data_dir, minute_root=minute_root).exists()
+    except (OSError, TypeError, ValueError):
+        return False
 
 
-def mark_minute_basis_raw(data_dir: Path | str) -> None:
+def mark_minute_basis_raw(data_dir: Path | str, *, minute_root: Path | str | None = None) -> None:
     """迁移完成后创建标记。目录不存在时一并创建 (空库直接切新基准)。"""
-    p = marker_path(data_dir)
+    p = marker_path(data_dir, minute_root=minute_root)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.touch()
 
@@ -63,6 +75,246 @@ def mark_minute_basis_raw(data_dir: Path | str) -> None:
 def minute_fetch_adjust(data_dir: Path | str) -> str:
     """TickFlow 分钟拉取的 adjust 参数: 已迁移 → 'none' (原始), 否则 'forward' (旧行为)。"""
     return "none" if minute_basis_is_raw(data_dir) else "forward"
+
+
+# ================================================================
+# 按日基准 sidecar: data/kline_minute/.basis/<YYYY-MM-DD>.json
+# 位于隐藏目录, 不匹配 *.parquet glob; 原子写 mkstemp + fsync + os.replace。
+# ================================================================
+
+def _day_iso(trade_date) -> str:
+    if isinstance(trade_date, datetime):
+        return trade_date.date().isoformat()
+    if isinstance(trade_date, date):
+        return trade_date.isoformat()
+    return date.fromisoformat(str(trade_date)[:10]).isoformat()
+
+
+def basis_dir(data_dir: Path | str, *, minute_root: Path | str | None = None) -> Path:
+    return _minute_root(data_dir, minute_root) / BASIS_DIR_NAME
+
+
+def basis_path(
+    data_dir: Path | str,
+    trade_date,
+    *,
+    minute_root: Path | str | None = None,
+) -> Path:
+    return basis_dir(data_dir, minute_root=minute_root) / f"{_day_iso(trade_date)}.json"
+
+
+def _load_day_basis(
+    data_dir: Path | str,
+    trade_date,
+    *,
+    minute_root: Path | str | None = None,
+) -> tuple[dict | None, bool]:
+    """读取某日基准 sidecar 并区分「文件不存在」与「文件存在但损坏」。
+
+    返回 (payload, corrupt): 缺失 → (None, False); 坏字节/坏 JSON/非对象/读取失败
+    → (None, True) 并打 WARNING。调用方在全局 .raw_basis 存在时把 corrupt 视为
+    冲突 (fail-safe 拒绝二次复权投影)。
+    """
+    try:
+        path = basis_path(data_dir, trade_date, minute_root=minute_root)
+    except (OSError, ValueError, TypeError) as e:
+        logger.warning("分钟基准 sidecar 路径解析失败(降级): %s: %s", trade_date, e)
+        return None, False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError, TypeError) as e:
+        logger.warning("分钟基准 sidecar 读取失败(按损坏降级): %s (%s: %s)", path, type(e).__name__, e)
+        return None, True
+    try:
+        payload = json.loads(text)
+    except ValueError as e:
+        logger.warning("分钟基准 sidecar JSON 解析失败(按损坏降级): %s: %s", path, e)
+        return None, True
+    if not isinstance(payload, dict):
+        logger.warning("分钟基准 sidecar 内容非对象(降级): %s", path)
+        return None, True
+    return payload, False
+
+
+def read_day_basis(
+    data_dir: Path | str,
+    trade_date,
+    *,
+    minute_root: Path | str | None = None,
+) -> dict | None:
+    """读取某日基准 sidecar; 缺失/损坏均返回 None (损坏详情见 _load_day_basis)。"""
+    payload, _corrupt = _load_day_basis(data_dir, trade_date, minute_root=minute_root)
+    return payload
+
+
+def write_day_basis(
+    data_dir: Path | str,
+    trade_date,
+    *,
+    basis: str,
+    source: str,
+    row_count: int | None = None,
+    caliber_ok: bool | None = None,
+    caliber_note: str | None = None,
+    minute_root: Path | str | None = None,
+) -> Path:
+    """原子写入按日基准 sidecar (mkstemp + fsync + os.replace, 隐藏目录内)。"""
+    if basis not in VALID_BASIS:
+        raise ValueError(f"非法 basis: {basis!r}")
+    day_s = _day_iso(trade_date)
+    path = basis_path(data_dir, day_s, minute_root=minute_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "trade_date": day_s,
+        "basis": basis,
+        "source": source,
+        "row_count": row_count,
+        "caliber_ok": caliber_ok,
+        "caliber_note": caliber_note,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{day_s}.", suffix=".json.tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def resolve_day_basis(
+    data_dir: Path | str,
+    trade_date,
+    *,
+    minute_root: Path | str | None = None,
+) -> dict:
+    """解析某日口径: 全局 .raw_basis 与按日 sidecar 冲突时显式标记 conflict。
+
+    返回字段: trade_date, basis, source (global/sidecar/conflict/none),
+    conflict, global_raw, caliber_ok, sidecar。
+
+    全局 .raw_basis 存在且当日 sidecar 文件存在但损坏 (坏字节/坏 JSON/非对象) 时,
+    同样按冲突处理 (basis=unknown, source=conflict, conflict=True), fail-safe 拒绝
+    读取侧二次复权投影。
+    """
+    day_s = _day_iso(trade_date)
+    global_raw = minute_basis_is_raw(data_dir, minute_root=minute_root)
+    sidecar, corrupt = _load_day_basis(data_dir, day_s, minute_root=minute_root)
+    sidecar_basis = sidecar.get("basis") if sidecar is not None else None
+    caliber_ok = sidecar.get("caliber_ok") if sidecar is not None else None
+    sidecar_not_raw = sidecar is not None and (sidecar_basis != "raw" or caliber_ok is False)
+    base = {
+        "trade_date": day_s,
+        "global_raw": global_raw,
+        "caliber_ok": caliber_ok,
+        "sidecar": sidecar,
+    }
+    if global_raw:
+        if corrupt:
+            return {
+                **base,
+                "basis": "unknown",
+                "source": "conflict",
+                "conflict": True,
+            }
+        if sidecar_not_raw:
+            return {
+                **base,
+                "basis": sidecar_basis if sidecar_basis in VALID_BASIS else "unknown",
+                "source": "conflict",
+                "conflict": True,
+            }
+        return {
+            **base,
+            "basis": "raw",
+            "source": "sidecar" if sidecar is not None else "global",
+            "conflict": False,
+        }
+    if sidecar is not None:
+        basis = sidecar_basis if sidecar_basis in VALID_BASIS else "unknown"
+        if caliber_ok is False:
+            basis = "unknown"
+        return {**base, "basis": basis, "source": "sidecar", "conflict": False}
+    return {**base, "basis": "unknown", "source": "none", "conflict": False}
+
+
+def day_requires_raw(
+    data_dir: Path | str,
+    trade_date,
+    *,
+    minute_root: Path | str | None = None,
+) -> bool:
+    """该日是否必须按 raw 口径写入 (全局标记或当日 sidecar 明确 raw)。"""
+    if minute_basis_is_raw(data_dir, minute_root=minute_root):
+        return True
+    sidecar = read_day_basis(data_dir, trade_date, minute_root=minute_root)
+    return bool(
+        sidecar is not None
+        and sidecar.get("basis") == "raw"
+        and sidecar.get("caliber_ok") is not False
+    )
+
+
+def has_any_day_basis(
+    data_dir: Path | str,
+    *,
+    minute_root: Path | str | None = None,
+) -> bool:
+    """是否至少存在一个按日 sidecar (O(1) 目录扫描, 不读 JSON)。"""
+    try:
+        d = basis_dir(data_dir, minute_root=minute_root)
+        if not d.is_dir():
+            return False
+        with os.scandir(d) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json"):
+                    return True
+        return False
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def any_day_requires_raw(
+    data_dir: Path | str,
+    start_date,
+    end_date,
+    *,
+    minute_root: Path | str | None = None,
+) -> bool:
+    """[start_date, end_date] 内是否存在必须 raw 写入的日期。"""
+    if start_date is None or end_date is None:
+        return False
+    if minute_basis_is_raw(data_dir, minute_root=minute_root):
+        return True
+    if not has_any_day_basis(data_dir, minute_root=minute_root):
+        return False
+    start = _as_date(start_date)
+    end = _as_date(end_date)
+    if end < start:
+        return False
+    cur = start
+    while cur <= end:
+        if day_requires_raw(data_dir, cur, minute_root=minute_root):
+            return True
+        cur = date.fromordinal(cur.toordinal() + 1)
+    return False
+
+
+def _as_date(value) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
 
 
 def _factor_table_dir(data_dir: Path, asset_type: str) -> Path:
@@ -163,47 +415,44 @@ def apply_minute_adjustment(
 
 
 # ================================================================
-# 存量迁移: 拉取时前复权的旧分区 → 原始口径 (日K原始收盘价锚点换算)
+# 存量迁移: 拉取时前复权 (as-of-cutoff) 旧分区 → 原始口径
+# 按日 audit_minute_day_vs_daily (OHL + amount) 判定, 不再用单点 close 锚点
 # ================================================================
 
-def _daily_close_lookup(daily_dir: Path, trade_day: date) -> dict[str, float] | None:
-    """读某交易日日K分区的原始收盘价 {symbol: close}。分区缺失返回 None。"""
+def _daily_frame_lookup(daily_dir: Path, trade_day: date) -> pl.DataFrame | None:
+    """读某交易日日K分区 (原始 OHLC/amount)。分区缺失或读失败返回 None。"""
     part = daily_dir / f"date={trade_day.isoformat()}" / "part.parquet"
     if not part.exists():
         return None
     try:
-        df = pl.read_parquet(part, columns=["symbol", "close"])
-    except Exception as e:
+        df = pl.read_parquet(part)
+    except Exception as e:  # noqa: BLE001
         logger.warning("迁移读日K分区失败 %s: %s", part, e)
         return None
     if df.is_empty():
         return None
-    return dict(zip(df["symbol"].to_list(), df["close"].to_list(), strict=True))
+    keep = [c for c in ("symbol", "date", "open", "high", "low", "close", "volume", "amount") if c in df.columns]
+    return df.select(keep)
 
 
-def _partition_anchor_ratio(minute_df: pl.DataFrame, daily_close: dict[str, float]) -> pl.DataFrame:
-    """按 (symbol) 计算锚点 k = 当日最后一根分钟 close / 日K原始 close。
-
-    该分区单日, (symbol, date) 即 symbol。返回 schema: symbol, _k。
-    k≈1 → 已是原始价; k 偏离 1 → 该 symbol 为拉取时前复权数据, 价格需除以 k。
-    """
-    last_close = (
-        minute_df.sort("datetime")
-        .group_by("symbol")
-        .agg(pl.col("close").last().alias("_last"))
+def _scaled_minute_frame(df: pl.DataFrame, scale_map: dict[str, float]) -> pl.DataFrame:
+    """仅对 OHLC 乘以 scale_T = total_T / cum_D (volume/amount 不动), 保序保 dtype。"""
+    symbols = df["symbol"].cast(pl.Utf8).unique(maintain_order=True).to_list()
+    scale_df = pl.DataFrame({
+        "symbol": symbols,
+        "_scale": [float(scale_map.get(s, 1.0)) for s in symbols],
+    }, schema={"symbol": pl.String, "_scale": pl.Float64})
+    out = df.join(scale_df, on="symbol", how="left").with_columns(
+        pl.col("_scale").fill_null(1.0)
     )
-    anchors = (
-        pl.DataFrame({"symbol": list(daily_close.keys()), "_raw": list(daily_close.values())})
-        .join(last_close, on="symbol", how="inner")
-        .with_columns((pl.col("_last") / pl.col("_raw")).alias("_k"))
-        .filter(
-            pl.col("_k").is_finite()
-            & (pl.col("_k") > 0.2)
-            & (pl.col("_k") < 5.0)   # 锚点换算的合理界: 远超个股除权幅度视为数据异常
-        )
-        .select("symbol", "_k")
-    )
-    return anchors
+    price_cols = [c for c in PRICE_COLS if c in df.columns]
+    out = out.with_columns([
+        (pl.col(c).cast(pl.Float64) * pl.col("_scale")).alias(c) for c in price_cols
+    ])
+    out = out.drop("_scale").select([
+        pl.col(c).cast(df.schema[c]).alias(c) for c in df.columns
+    ])
+    return out
 
 
 def migrate_minute_to_raw(
@@ -213,49 +462,94 @@ def migrate_minute_to_raw(
 ) -> dict:
     """把 kline_minute / kline_etf_minute 全部分区换算为原始口径, 成功后创建基准标记。
 
-    换算法: 每 (symbol, 分区日) 的锚点 k = 最后一根分钟 close ÷ 日K原始 close;
-    已是原始价的行 k≈1 不动, 前复权价除以 k 还原为原始价。amount 本就是原始值, 不动。
-    幂等: 已换算分区二次运行 k≈1 全程 no-op; 全部成功才写标记, 失败可续跑。
+    逐日按 OHL + amount 交叉校验判定 (services/minute_caliber):
+    - raw / raw_missing_close_auction → 已属原始口径, 跳过不缩放, 写 basis=raw sidecar;
+    - qfq_as_of_cutoff → OHLC × scale_T = total_T / cum_D (amount 保持原始), 复验后原子替换;
+    - mixed_or_unknown / 缺日K锚点 → 严格 fail-closed: 不改写、不建全局标记。
+    仅当 failed==0, skipped_no_daily==0, mixed_or_unknown==0 时才创建 .raw_basis。
 
-    返回统计: partitions / converted_symbols / skipped_no_daily / failed / marked。
+    返回统计: partitions / converted_symbols / skipped_no_daily / failed / marked /
+    skipped_already_raw / mixed_or_unknown。
     """
+    from app.services import minute_caliber
+
     data_dir = Path(data_dir)
-    stats = {"partitions": 0, "converted_symbols": 0, "skipped_no_daily": 0, "failed": 0, "marked": False}
+    stats = {
+        "partitions": 0,
+        "converted_symbols": 0,
+        "skipped_no_daily": 0,
+        "failed": 0,
+        "marked": False,
+        "skipped_already_raw": 0,
+        "mixed_or_unknown": 0,
+    }
     if minute_basis_is_raw(data_dir):
         stats["marked"] = True
         return stats
 
-    jobs: list[tuple[Path, Path]] = [
-        (data_dir / "kline_minute", data_dir / "kline_daily"),
-        (data_dir / "kline_etf_minute", data_dir / "kline_etf_daily"),
+    jobs: list[tuple[Path, Path, str]] = [
+        (data_dir / "kline_minute", data_dir / "kline_daily", "stock"),
+        (data_dir / "kline_etf_minute", data_dir / "kline_etf_daily", "etf"),
     ]
-    for minute_root, daily_root in jobs:
+    seen_roots: list[Path] = []
+    clean_roots: list[Path] = []
+    for minute_root, daily_root, asset_type in jobs:
         if not minute_root.exists():
             continue
+        seen_roots.append(minute_root)
+        bad_before = stats["failed"] + stats["skipped_no_daily"] + stats["mixed_or_unknown"]
         partitions = sorted(p for p in minute_root.glob("date=*") if (p / "part.parquet").exists())
         for part_dir in partitions:
             trade_day = date.fromisoformat(part_dir.name[5:])
             stats["partitions"] += 1
             try:
-                daily_close = _daily_close_lookup(daily_root, trade_day)
-                if not daily_close:
-                    # 无日K锚点的分区无法换算, 不算失败: 留待日K补齐后续跑
+                daily_df = _daily_frame_lookup(daily_root, trade_day)
+                if daily_df is None:
+                    # 无日K锚点的分区无法判定, 留待日K补齐后续跑
                     stats["skipped_no_daily"] += 1
                     continue
                 part = part_dir / "part.parquet"
                 df = pl.read_parquet(part)
                 if df.is_empty() or "close" not in df.columns:
                     continue
-                anchors = _partition_anchor_ratio(df, daily_close)
-                conv = anchors.filter((pl.col("_k") - 1.0).abs() > 1e-9)
-                if not conv.is_empty():
-                    fixed = (
-                        df.join(conv, on="symbol", how="left")
-                        .with_columns(
-                            [pl.col(c) / pl.col("_k").fill_null(1.0) for c in PRICE_COLS if c in df.columns]
+                scales = minute_caliber.load_day_scale_map(
+                    data_dir, trade_day, asset_type=asset_type,
+                )
+                result = minute_caliber.audit_minute_day_vs_daily(
+                    df, daily_df, trade_day, adj_scale_map=scales or {},
+                )
+                classification = result["classification"]
+                if classification in (
+                    minute_caliber.CLASS_RAW,
+                    minute_caliber.CLASS_RAW_MISSING_CLOSE_AUCTION,
+                ):
+                    stats["skipped_already_raw"] += 1
+                    write_day_basis(
+                        data_dir,
+                        trade_day,
+                        basis="raw",
+                        source="migrate_minute_to_raw",
+                        row_count=df.height,
+                        caliber_ok=True,
+                        caliber_note=classification,
+                        minute_root=minute_root,
+                    )
+                elif classification == minute_caliber.CLASS_QFQ_AS_OF_CUTOFF:
+                    fixed = _scaled_minute_frame(df, scales)
+                    check = minute_caliber.audit_minute_day_vs_daily(fixed, daily_df, trade_day)
+                    if check["classification"] not in (
+                        minute_caliber.CLASS_RAW,
+                        minute_caliber.CLASS_RAW_MISSING_CLOSE_AUCTION,
+                    ):
+                        stats["failed"] += 1
+                        logger.warning(
+                            "分钟分区迁移复验未通过 %s: %s",
+                            part_dir.name, check["classification"],
                         )
-                        .drop("_k")
-                        .sort(["symbol", "datetime"])
+                        continue
+                    changed = sum(
+                        1 for s in df["symbol"].cast(pl.Utf8).unique().to_list()
+                        if abs(float(scales.get(s, 1.0)) - 1.0) > 1e-12
                     )
                     tmp = part.with_suffix(".parquet.tmp")
                     fixed.write_parquet(tmp)
@@ -264,23 +558,46 @@ def migrate_minute_to_raw(
                             tmp.replace(part)
                     else:
                         tmp.replace(part)
-                    stats["converted_symbols"] += conv.height
-            except Exception as e:
+                    stats["converted_symbols"] += changed
+                    write_day_basis(
+                        data_dir,
+                        trade_day,
+                        basis="raw",
+                        source="migrate_minute_to_raw",
+                        row_count=fixed.height,
+                        caliber_ok=True,
+                        caliber_note=f"{classification}->{check['classification']}",
+                        minute_root=minute_root,
+                    )
+                else:
+                    stats["mixed_or_unknown"] += 1
+                    logger.warning(
+                        "分钟分区口径无法归类, 拒绝改写 %s: %s",
+                        part_dir.name, result.get("reason"),
+                    )
+            except Exception as e:  # noqa: BLE001
                 stats["failed"] += 1
                 logger.warning("分钟分区迁移失败 %s: %s", part_dir.name, e)
             if progress_cb is not None:
                 progress_cb(stats)
+        bad_after = stats["failed"] + stats["skipped_no_daily"] + stats["mixed_or_unknown"]
+        if bad_after == bad_before:
+            clean_roots.append(minute_root)
 
-    if stats["failed"] == 0:
-        # 任一分区缺日K锚点即不下标记 (数据未真正收敛): 标记一旦存在本函数即短路,
-        # 被跳过的分区 (仍是拉取时前复权) 再也换算不到, 读取时却会被复权投影第二次。
-        # 空库 (无分区) 可直接切换。
-        if stats["skipped_no_daily"] > 0:
-            return stats
-        mark_minute_basis_raw(data_dir)
-        stats["marked"] = True
+    if not seen_roots:
+        # 空库直接切新基准 (与旧行为一致: 仅标股票根)
+        clean_roots.append(minute_dir(data_dir))
+    marked_roots: list[str] = []
+    for root in clean_roots:
+        mark_minute_basis_raw(data_dir, minute_root=root)
+        marked_roots.append(str(root))
+    stats["marked"] = bool(marked_roots)
+    stats["marked_roots"] = marked_roots
+    if marked_roots:
         logger.info(
-            "分钟K已迁移为原始口径: %d 分区, 换算 %d symbol·日, 跳过 %d",
-            stats["partitions"], stats["converted_symbols"], stats["skipped_no_daily"],
+            "分钟K已迁移为原始口径: %d 分区, 换算 %d symbol·日, 已属 raw 跳过 %d, 缺日K %d, 标记根 %s",
+            stats["partitions"], stats["converted_symbols"],
+            stats["skipped_already_raw"], stats["skipped_no_daily"],
+            ", ".join(marked_roots),
         )
     return stats

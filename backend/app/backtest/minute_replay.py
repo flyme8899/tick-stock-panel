@@ -146,7 +146,6 @@ class MinuteSignalReplayer:
         t0 = time.perf_counter()
         result = MinuteReplayResult()
         repo = self.engine.repo
-        reads_adjusted = minute_reads_are_adjusted(repo_data_dir(repo))
         if panel.is_empty():
             return result
 
@@ -232,6 +231,7 @@ class MinuteSignalReplayer:
 
             result.replayed_days += 1
             result.strategy_matches += len(run_result.rows)
+            reads_adjusted = minute_reads_are_adjusted(repo_data_dir(repo), day)
             for row in run_result.rows:
                 symbol = row.get("symbol")
                 close = row.get("close")
