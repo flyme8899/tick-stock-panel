@@ -29,7 +29,7 @@ from app.services import index_sync, instrument_sync, kline_sync
 from app.services.data_status_cache import invalidate_data_cache
 from app.services import preferences as _prefs
 from app.tickflow.capabilities import Cap, CapabilitySet
-from app.tickflow.pools import DEMO_SYMBOLS, get_pool
+from app.tickflow.pools import DEMO_SYMBOLS, FULL_MARKET_POOL_MIN_SIZE, get_pool
 from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,16 @@ logger = logging.getLogger(__name__)
 # 零行才判异常, 避免把正常停牌或小标的池里的个别停牌误报为管道失败。
 DAILY_ZERO_ROW_RATIO_MAX = 0.05
 DAILY_ZERO_ROW_MIN_COUNT = 20
+
+# 除权因子缺口追补: 按本地 adj_factor 最新交易日的下一天对齐起点, 最多向前
+# 回溯 365 天, 避免本地库陈旧时一次拉取无限扩大。
+ADJ_GAP_MAX_LOOKBACK_DAYS = 365
+
+# ST 历史安全增量: 工作日收盘后错峰执行 (15:35 主盘后 / 16:00 复盘 / 17:00 资金流后)。
+ST_HISTORY_JOB_ID = "st_history_incremental"
+ST_HISTORY_JOB_HOUR = 18
+ST_HISTORY_JOB_MINUTE = 40
+ST_HISTORY_INCREMENTAL_DAYS = 30
 
 
 def _daily_window_end(day: date, *, now: datetime | None = None) -> datetime:
@@ -206,6 +216,26 @@ def _noop(stage: str, pct: int, msg: str, **kwargs) -> None:  # noqa: ARG001
     pass
 
 
+def _local_full_market_symbols(repo=None) -> list[str]:
+    """本地 instruments 里的全市场符号 (可选过滤指数代码)。"""
+    base: set[str] = set()
+    inst_path = Path(settings.data_dir) / "instruments" / "instruments.parquet"
+    if inst_path.exists():
+        try:
+            inst = pl.read_parquet(inst_path, columns=["symbol"])
+            base.update(
+                str(item) for item in inst["symbol"].drop_nulls().to_list() if str(item)
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("instruments fallback read failed: %s", e)
+    if repo is not None:
+        try:
+            base -= set(repo.get_index_symbol_set())
+        except Exception as e:  # noqa: BLE001
+            logger.warning("instruments fallback index filter failed: %s", e)
+    return sorted(base)
+
+
 def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     """解析标的池 — 以 CN_Equity_A (沪深京A股 ~5522只) 为主。
 
@@ -216,12 +246,27 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     进股票池会污染 kline_daily/kline_minute)。ETF 刻意保留 (既有行为)。
     """
     if capset.has(Cap.KLINE_DAILY_BATCH):
+        all_a: list[str] = []
         try:
             all_a = get_pool("CN_Equity_A", refresh=True)
-            if all_a:
-                return sorted(all_a)
         except Exception as e:  # noqa: BLE001
             logger.warning("CN_Equity_A pool unavailable, fallback: %s", e)
+        if len(all_a) >= FULL_MARKET_POOL_MIN_SIZE:
+            return sorted(all_a)
+        logger.warning(
+            "CN_Equity_A 标的池异常塌缩: 仅 %d 只 (< 全市场下限 %d), 拒绝采纳; "
+            "回退本地 instruments 全市场符号",
+            len(all_a), FULL_MARKET_POOL_MIN_SIZE,
+        )
+        local = _local_full_market_symbols(repo)
+        if len(local) >= FULL_MARKET_POOL_MIN_SIZE:
+            logger.warning("全市场标的池回退本地 instruments: %d 只", len(local))
+            return local
+        logger.warning(
+            "本地 instruments 全市场符号也仅 %d 只 (< 下限 %d), 本轮拒绝使用极小全市场池",
+            len(local), FULL_MARKET_POOL_MIN_SIZE,
+        )
+        return []
 
     # Free 用户兜底: instruments parquet + watchlist + demo
     base: set[str] = set(DEMO_SYMBOLS)
@@ -255,6 +300,49 @@ def run_instruments_sync(repo: KlineRepository) -> dict:
         repo.clear_cache()
         repo.refresh_cache()
     return {"instruments_rows": rows}
+
+
+def _local_adj_factor_max_date(data_dir: Path) -> date | None:
+    """本地 adj_factor/all.parquet 的 max(trade_date); 空库/不可读返回 None。"""
+    path = Path(data_dir) / "adj_factor" / "all.parquet"
+    if not path.exists():
+        return None
+    try:
+        frame = pl.read_parquet(path, columns=["trade_date"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取本地除权因子最新日期失败, 不扩展追补窗口: %s", e)
+        return None
+    if frame.is_empty():
+        return None
+    series = frame["trade_date"].cast(pl.Date, strict=False).drop_nulls()
+    if series.is_empty():
+        return None
+    value = series.max()
+    if isinstance(value, datetime):
+        return value.date()
+    return value if isinstance(value, date) else None
+
+
+def _resolve_adj_sync_start(
+    repo, *, daily_range_start: date | None, adj_end: datetime,
+) -> datetime:
+    """除权同步起点: 原日K窗口与本地 adj_factor 缺口起点取较早者。
+
+    空库/无 adj_factor 文件时完全维持既有逻辑; 存在本地数据时把起点向前对齐到
+    ``max(trade_date) + 1 day``, 但最多从 ``adj_end`` 向前回溯 365 天。
+    """
+    if daily_range_start is not None:
+        base = datetime.combine(daily_range_start, datetime.min.time())
+    else:
+        base = adj_end - timedelta(days=15)
+    max_adj = _local_adj_factor_max_date(Path(repo.store.data_dir))
+    if max_adj is None:
+        return base
+    gap_start = datetime.combine(max_adj + timedelta(days=1), datetime.min.time())
+    earliest = adj_end - timedelta(days=ADJ_GAP_MAX_LOOKBACK_DAYS)
+    if gap_start < earliest:
+        gap_start = earliest
+    return min(base, gap_start)
 
 
 def run_now(
@@ -508,17 +596,16 @@ def run_now(
     #     (这两类分支不拉历史日K, 除权不能用日K范围, 只能兜底最近几日)
     written_adj = 0
     affected_symbols: list[str] = []
+    adj_failed_symbols: list[str] = []
+    adj_failed_chunks: list[int] = []
+    adj_errors: list[str] = []
     adj_provider = _prefs.get_adj_factor_provider()
     can_sync_adj = capset.has(Cap.ADJ_FACTOR) or adj_provider != "tickflow"
     if can_sync_adj:
-        from datetime import datetime, timedelta
         adj_end = cn_now().replace(tzinfo=None)
-        if daily_range_start is not None:
-            adj_start = datetime.combine(daily_range_start, datetime.min.time())
-        else:
-            # 日K实时增量/跳过时, 除权兜底拉最近 N 天, 覆盖周末/长假/停机期间的新除权事件。
-            # 15 天: 覆盖春节/国庆最长约10天长假 + 故障恢复缓冲; sync_adj_factor 内部 merge+unique 幂等, 多拉无副作用。
-            adj_start = adj_end - timedelta(days=15)
+        adj_start = _resolve_adj_sync_start(
+            repo, daily_range_start=daily_range_start, adj_end=adj_end,
+        )
         adj_start_str = adj_start.strftime("%Y-%m-%d")
         adj_end_str = adj_end.strftime("%Y-%m-%d")
         emit("sync_adj", 50, f"获取除权因子 [{adj_start_str} ~ {adj_end_str}]…")
@@ -531,8 +618,28 @@ def run_now(
             universe, repo, capset,
             start_time=adj_start, end_time=adj_end,
             on_chunk_done=_adj_chunk_progress,
+            failed_out=adj_failed_symbols,
+            failed_chunks_out=adj_failed_chunks,
+            errors_out=adj_errors,
         )
-        if affected_symbols:
+        if adj_failed_chunks:
+            if affected_symbols:
+                # 部分分块成功时仍刷新视图，避免已写入的因子变更延迟可见。
+                _refresh_single_view(repo, "adj_factor")
+                logger.warning(
+                    "sync_adj: 部分分块成功, %d 只标的因子变更已落盘",
+                    len(affected_symbols),
+                )
+            detail = "; ".join(adj_errors[:3])
+            err = (
+                f"除权因子同步不完整: {len(adj_failed_chunks)} 个分块失败"
+                f"(涉及 {len(adj_failed_symbols)} 只标的)"
+                + (f": {detail}" if detail else "")
+            )
+            logger.error("sync_adj: %s", err)
+            stage_errors.append(err)
+            emit("sync_adj", 60, f"除权因子同步失败: {len(adj_failed_chunks)} 个分块失败")
+        elif affected_symbols:
             _refresh_single_view(repo, "adj_factor")
             emit("sync_adj", 60, f"除权因子完成,新增 {len(affected_symbols)} 只个股")
             logger.info("sync_adj: [%s ~ %s] done, %d symbols", adj_start_str, adj_end_str, len(affected_symbols))
@@ -943,6 +1050,9 @@ def run_now(
         "universe_size": len(universe),
         "daily_days": new_daily_days,
         "adj_factor_symbols": len(affected_symbols),
+        "adj_factor_failed_chunks": len(adj_failed_chunks),
+        "adj_factor_failed_symbols": len(adj_failed_symbols),
+        "adj_factor_errors": adj_errors[:10],
         "enriched_days": written_enriched,
         "chip_rows": chip_summary.get("rows", 0),
         "chip_date": chip_summary.get("date"),
@@ -1206,6 +1316,35 @@ def _scheduled_pipeline_task(pipeline_fn) -> None:
         logger.info("scheduled mining result: %s", result)
     except Exception:
         logger.exception("scheduled mining enqueue failed; daily pipeline remains succeeded")
+
+
+def _scheduled_st_history_incremental(repo) -> None:
+    """工作日 18:40 ST 区间安全增量: 独立 job_store 跟踪, 失败隔离不牵连其他调度。"""
+    try:
+        from app.services import st_history_sync
+
+        if not st_history_sync.enabled():
+            logger.info(
+                "scheduled st_history_incremental skipped: disabled "
+                "(ST_HISTORY_SYNC_ENABLED=0 或测试进程)"
+            )
+            return
+
+        def _task(on_progress=None):
+            emit = on_progress or _noop
+            emit("sync_st_history", 5, "同步 ST 区间增量…")
+            store = getattr(repo, "store", None)
+            data_dir = Path(getattr(store, "data_dir", settings.data_dir))
+            written = st_history_sync.sync_st_history_incremental(
+                data_dir, days=ST_HISTORY_INCREMENTAL_DAYS,
+            )
+            result = {"st_history_intervals": written}
+            emit("done", 100, f"ST 区间增量同步完成,{written} 行")
+            return result
+
+        _run_tracked(_task, ST_HISTORY_JOB_ID)
+    except Exception:  # 独立调度失败绝不影响其他调度器/盘后主管道
+        logger.exception("scheduled st_history_incremental failed (isolated)")
 
 
 # ================================================================
@@ -1617,10 +1756,31 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     except Exception as e:  # noqa: BLE001
         logger.warning("earnings scheduler job not registered: %s", e)
 
+    # ST 区间安全增量: 工作日 18:40 与盘后/复盘/资金流错峰; 默认测试进程与
+    # ST_HISTORY_SYNC_ENABLED=0 下跳过执行, 失败在独立 job_store 中记录且隔离。
+    try:
+        scheduler.add_job(
+            lambda: _scheduled_st_history_incremental(repo),
+            trigger=CronTrigger(
+                day_of_week="mon-fri",
+                hour=ST_HISTORY_JOB_HOUR,
+                minute=ST_HISTORY_JOB_MINUTE,
+                timezone="Asia/Shanghai",
+            ),
+            id=ST_HISTORY_JOB_ID,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=3600,
+            replace_existing=True,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("st_history incremental scheduler job not registered: %s", e)
+
     scheduler.start()
-    logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d mon-fri",
+    logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d, st_history@%02d:%02d mon-fri",
                 inst_sched["hour"], inst_sched["minute"], sched["hour"], sched["minute"],
-                depth_sched["hour"], depth_sched["minute"])
+                depth_sched["hour"], depth_sched["minute"],
+                ST_HISTORY_JOB_HOUR, ST_HISTORY_JOB_MINUTE)
     # 启动期漏跑检查（只读、延迟到守护线程，不阻塞 uvicorn 启动）：仅在已过当日盘后
     # 管道时点、且今日 kline_daily / kline_daily_enriched 未就绪时打清晰 WARNING。
     try:

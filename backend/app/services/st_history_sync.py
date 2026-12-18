@@ -26,10 +26,11 @@ import argparse
 import contextlib
 import json
 import logging
+import os
 import socket
 import time
 from collections.abc import Callable, Iterator, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -56,12 +57,21 @@ _FETCH_ATTEMPTS = 3
 _RETRY_BACKOFF_S = 2.0
 # baostock 用裸 socket, 对端无响应时 recv 会一直堵。超时是两次 recv 之间的静默上限。
 _FETCH_TIMEOUT_S = 30.0
+_SYNC_ENABLED_ENV = "ST_HISTORY_SYNC_ENABLED"
 
 FlagRow = tuple[date, bool]
 FetchFlags = Callable[[str, date, date], list[FlagRow]]
 FetchAnnouncements = Callable[[str, date, date], list[tuple[date, str]]]
 
 _MISSING_WARNED: set[str] = set()
+
+
+def enabled() -> bool:
+    """ST 定时增量开关: ST_HISTORY_SYNC_ENABLED=0 关闭; 测试进程默认不出网。"""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    raw = os.environ.get(_SYNC_ENABLED_ENV, "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 def st_history_dir(data_dir: Path) -> Path:
@@ -681,6 +691,192 @@ def sync_st_history(
         progress_path.unlink()
     logger.info("ST 区间写入 %s, %d 行", st_history_path(data_dir), len(rows))
     return len(rows)
+
+
+def _merge_symbol_intervals(
+    symbol: str,
+    existing: Sequence[dict],
+    flags: Sequence[FlagRow],
+) -> list[dict]:
+    """把近期窗口的逐日 isST 无损合并进该标的既有区间。
+
+    窗口首日之前的既有历史原样保留; 若既有未结束区间在窗口起点仍有效,
+    延续其原始 start_date (全部 True) 或在其后首个明确 False 日闭合;
+    窗口内新进入 ST 的区段追加到结果。无观测/拉取失败返回既有区间。
+    """
+    observed = {
+        day: bool(flag)
+        for day, flag in flags
+        if day is not None
+    }
+    if not observed:
+        return [dict(row) for row in existing]
+    ordered = sorted(observed.items())
+    first_obs = ordered[0][0]
+    existing_sorted = sorted(
+        existing,
+        key=lambda row: (
+            row.get("start_date") or _DEFAULT_START,
+            row.get("end_date") or date.max,
+        ),
+    )
+    kept: list[dict] = []
+    active = False
+    active_start: date | None = None
+    active_type = _ST_TYPE
+    active_source = _SOURCE_BAOSTOCK
+    for row in existing_sorted:
+        start = row.get("start_date")
+        end = row.get("end_date")
+        if start is None:
+            continue
+        if start < first_obs and (end is None or end > first_obs):
+            active = True
+            active_start = start
+            active_type = str(row.get("st_type") or _ST_TYPE)
+            active_source = str(row.get("source") or _SOURCE_BAOSTOCK)
+        elif end is not None and end <= first_obs:
+            kept.append(dict(row))
+    merged = kept
+    current_active = active
+    current_start = active_start
+    current_type = active_type
+    current_source = active_source
+    for day, flag in ordered:
+        if flag:
+            if not current_active:
+                current_active = True
+                current_start = day
+                current_type = _ST_TYPE
+                current_source = _SOURCE_BAOSTOCK
+        elif current_active and current_start is not None:
+            if current_start < day:
+                merged.append({
+                    "symbol": symbol,
+                    "start_date": current_start,
+                    "end_date": day,
+                    "st_type": current_type,
+                    "source": current_source,
+                })
+            current_active = False
+            current_start = None
+    if current_active and current_start is not None:
+        merged.append({
+            "symbol": symbol,
+            "start_date": current_start,
+            "end_date": None,
+            "st_type": current_type,
+            "source": current_source,
+        })
+    merged.sort(key=lambda row: (row["start_date"], row["end_date"] or date.max))
+    return merged
+
+
+def sync_st_history_incremental(
+    data_dir: Path,
+    *,
+    days: int = 30,
+    symbols: Sequence[str] | None = None,
+    start: date | None = None,
+    end: date | None = None,
+    fetch_flags: FetchFlags | None = None,
+    sleep_s: float = 0.0,
+    failed_out: list[str] | None = None,
+) -> int:
+    """只拉取近期窗口, 与既有 intervals.parquet 无损合并后原子写盘。
+
+    与旧全量 CLI 不同: 不丢 pending 标的的旧区间; 既有已结束区间原样保留,
+    未结束区间由窗口内首个明确 False 闭合或继续保持未结束, 窗口内新进入
+    ST 的区段追加。窗口起点为 ``end - days``, 每只标的不早于其上市日。
+    拉取失败的标的保留既有历史区间并记入 ``failed_out``。
+    返回合并后总区间行数。
+    """
+    data_dir = Path(data_dir)
+    end_day = end or cn_today()
+    window_start = start or (end_day - timedelta(days=max(1, int(days))))
+    targets = _symbols_from_instruments(data_dir, symbols)
+    if not targets:
+        raise ValueError(f"没有可同步的股票代码, 请先同步标的维表: {data_dir / 'instruments'}")
+
+    path = st_history_path(data_dir)
+    existing_rows: list[dict] = []
+    if path.exists():
+        loaded = load_st_history(data_dir, warn=False)
+        if loaded is not None:
+            existing_rows = loaded.to_dicts()
+    target_symbols = {symbol for symbol, _listed in targets}
+    by_symbol: dict[str, list[dict]] = {symbol: [] for symbol in target_symbols}
+    other_rows: list[dict] = []
+    for row in existing_rows:
+        key = canonical_symbol(str(row.get("symbol") or ""))
+        if key in target_symbols:
+            by_symbol[key].append(row)
+        else:
+            other_rows.append(row)
+
+    failures: list[str] = []
+    merged_rows: list[dict] = []
+    own_session = fetch_flags is None
+    fetcher = fetch_flags or _fetch_baostock_flags
+    timeout = _baostock_socket_timeout(_FETCH_TIMEOUT_S) if own_session else contextlib.nullcontext()
+    with timeout:
+        bs = _login_baostock() if own_session else None
+        try:
+            for symbol, listed in targets:
+                code = to_baostock_code(symbol)
+                if code is None:
+                    continue
+                fetch_start = max(listed, window_start, _DEFAULT_START)
+                if fetch_start > end_day:
+                    merged_rows.extend(by_symbol.get(symbol, []))
+                    continue
+                flags: list[FlagRow] | None = None
+                for attempt in range(1, _FETCH_ATTEMPTS + 1):
+                    try:
+                        flags = fetcher(code, fetch_start, end_day)
+                        break
+                    except Exception as exc:  # noqa: BLE001 — 单只失败不丢其他标的
+                        if attempt >= _FETCH_ATTEMPTS:
+                            logger.warning(
+                                "ST 增量区间拉取失败 %s (已试 %d 次): %s",
+                                symbol, attempt, exc,
+                            )
+                            break
+                        logger.info("ST 增量区间拉取重试 %s 第 %d 次: %s", symbol, attempt, exc)
+                        time.sleep(_RETRY_BACKOFF_S * attempt)
+                        if own_session:
+                            try:
+                                bs = _relogin_baostock(bs)
+                            except Exception as login_exc:  # noqa: BLE001
+                                logger.warning("baostock 重新登录失败: %s", login_exc)
+                if flags is None:
+                    failures.append(symbol)
+                    merged_rows.extend(by_symbol.get(symbol, []))
+                    continue
+                merged_rows.extend(
+                    _merge_symbol_intervals(symbol, by_symbol.get(symbol, []), flags)
+                )
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+        finally:
+            if bs is not None:
+                bs.logout()
+
+    merged_rows.extend(other_rows)
+    if failed_out is not None:
+        failed_out.extend(failures)
+    if failures:
+        logger.warning(
+            "ST 增量区间有 %d 只拉取失败, 已保留其既有历史区间 (样例: %s)",
+            len(failures), failures[:10],
+        )
+    if merged_rows or path.exists():
+        _write_intervals(data_dir, merged_rows)
+    logger.info(
+        "ST 增量区间写入 %s, 窗口 %s..%s, 目标 %d 只, 失败 %d, 共 %d 行",
+        path, window_start, end_day, len(targets), len(failures), len(merged_rows),
+    )
+    return len(merged_rows)
 
 
 def spot_check_cninfo(

@@ -280,18 +280,23 @@ def test_regime_phase_relabel_interrupted_keeps_history(tmp_path: Path, crash, m
 def test_pool_cache_interrupted_keeps_previous_cache(tmp_path: Path, crash, monkeypatch) -> None:
     """缓存一旦是半截文件, get_pool 每次先 read_parquet 就抛错, 不会自愈。"""
     monkeypatch.setattr(pools.settings, "data_dir", tmp_path)
-    monkeypatch.setattr(pools, "_fetch_pool", lambda pool_id: ["600036.SH"])
+    old_symbols = [f"{600000 + i:06d}.SH" for i in range(1200)]
+    new_symbols = [f"{600001 + i:06d}.SH" for i in range(1200)]
+    monkeypatch.setattr(pools, "_fetch_pool", lambda pool_id: new_symbols)
     target = tmp_path / "pools" / "CN_Equity_A.parquet"
-    old = pl.DataFrame({"symbol": ["600000.SH"], "as_of": [date(2026, 3, 2)]})
+    old = pl.DataFrame({
+        "symbol": old_symbols,
+        "as_of": [date(2026, 3, 2)] * len(old_symbols),
+    })
     _seed(old, target)
 
     crash.armed = True
     with pytest.raises(OSError, match="simulated kill"):
         pools.get_pool("CN_Equity_A", refresh=True)
     assert_frame_equal(pl.read_parquet(target), old)
-    assert pools.get_pool("CN_Equity_A") == ["600000.SH"]
+    assert pools.get_pool("CN_Equity_A") == old_symbols
 
     crash.armed = False
-    assert pools.get_pool("CN_Equity_A", refresh=True) == ["600036.SH"]
-    assert pools.get_pool("CN_Equity_A") == ["600036.SH"]
+    assert pools.get_pool("CN_Equity_A", refresh=True) == new_symbols
+    assert pools.get_pool("CN_Equity_A") == new_symbols
     assert _no_tmp_left(target)
