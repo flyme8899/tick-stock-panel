@@ -230,6 +230,7 @@ def attach_columns(df: pl.DataFrame, *, include_rank: bool, data_dir: Path | Non
 
 
 def clear_cache() -> None:
+    """清空进程内因子缓存。重写已有 ``stock`` 分区后调用，避免继续吐旧值。"""
     _factor_cache.clear()
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -539,11 +540,13 @@ def sync_stock(
     return result
 
 
-_sector_cache: dict[str, tuple[float, list[dict]]] = {}
+_sector_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+_sector_cache_lock = threading.Lock()
 
 
 def reset_sector_cache() -> None:
-    _sector_cache.clear()
+    with _sector_cache_lock:
+        _sector_cache.clear()
 
 
 def _call_ths_intraday(clients: SourceClients) -> list[dict]:
@@ -571,7 +574,8 @@ def _write_intraday(
     if not rows:
         message = "同花顺即时个股资金流为空"
         result.errors.append(message)
-        store.update_kind_state(data_dir, "stock_intraday", last_error=message)
+        if not _stale_generation(is_current):
+            store.update_kind_state(data_dir, "stock_intraday", last_error=message)
         return result
     result.wrote = store.write_rows(data_dir, "stock_intraday", trade_date, rows)
     store.update_kind_state(data_dir, "stock_intraday", last_error=None, last_snapshot=captured_at)
@@ -641,7 +645,8 @@ def sync_stock_intraday(
         )
     except Exception as exc:  # noqa: BLE001
         result.errors.append(str(exc))
-        store.update_kind_state(data_dir, "stock_intraday", last_error=str(exc))
+        if not _stale_generation(is_current):
+            store.update_kind_state(data_dir, "stock_intraday", last_error=str(exc))
         return result
     rows = normalize.normalize_stock_intraday(
         raw,
@@ -685,17 +690,29 @@ def fetch_sector_rows(
     *,
     clock: Clock | None = None,
     cache_s: float = SECTOR_CACHE_S,
+    snapshot: str = "intraday",
+    stop: Callable[[], bool] | None = None,
 ) -> list[dict]:
     if kind not in {"industry", "concept"}:
         raise ValueError("kind 只能是 industry 或 concept")
+    if stop is not None and stop():
+        raise _stopped_error()
     now = (clock or time.monotonic)()
-    cached = _sector_cache.get(kind)
+    key = (kind, snapshot)
+    with _sector_cache_lock:
+        cached = _sector_cache.get(key)
     if cached is not None and now - cached[0] < cache_s:
         return cached[1]
     name = "stock_fund_flow_industry" if kind == "industry" else "stock_fund_flow_concept"
     try:
-        rows = clients.ak(name, symbol="即时")
-    except Exception as exc:  # noqa: BLE001
+        if stop is None:
+            rows = clients.ak(name, symbol="即时")
+        else:
+            rows = clients.ak(name, symbol="即时", stop=stop)
+    except Exception as exc:
+        if getattr(exc, "stop_requested", False):
+            logger.info("板块资金流 %s 收到停止信号，提前退出: %s", kind, exc)
+            raise
         # 板块这一路原先没有读超时，源站不回包时整轮永不结束。现在最坏是这里
         # 抛 ReadTimeout —— 留一行带 kind 的日志，事后能分清「超时跳过」和
         # 「空表」。
@@ -704,8 +721,15 @@ def fetch_sector_rows(
         else:
             logger.warning("板块资金流 %s 拉取失败，跳过本轮: %s", kind, exc)
         raise
-    _sector_cache[kind] = (now, rows)
+    with _sector_cache_lock:
+        _sector_cache[key] = (now, rows)
     return rows
+
+
+def _stopped_error() -> Exception:
+    from app.eastmoney.akshare_gate import AkshareStoppedError
+
+    return AkshareStoppedError("板块资金流已请求停止")
 
 
 def sync_sectors(
@@ -719,16 +743,25 @@ def sync_sectors(
     breaker: CircuitBreaker,
     sleeper: Sleeper | None = None,
     clock: Clock | None = None,
+    stop: Callable[[], bool] | None = None,
 ) -> RunResult:
     result = RunResult(kind=kind)
+    if stop is not None and stop():
+        result.skipped = "stopped"
+        return result
     try:
         raw = call_with_retry(
-            "akshare",
-            lambda: fetch_sector_rows(clients, kind, clock=clock),
+            breaker.source,
+            lambda: fetch_sector_rows(
+                clients, kind, clock=clock, snapshot=snapshot, stop=stop,
+            ),
             breaker,
             sleeper=sleeper,
         )
     except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "stop_requested", False):
+            result.skipped = "stopped"
+            return result
         # 超时也走这条：重试耗尽后吞掉，记进 errors，worker 接着跑下一项。
         # 不为了「重试到通」在这里无限等待。
         result.errors.append(str(exc))

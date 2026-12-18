@@ -107,7 +107,25 @@ python -m app.fund_flow.backfill --from 2026-04-01 --to 2026-10-15 --data-dir /a
 
 有本地日 K 分区（`kline_daily/date=`）时只补这些交易日；没有时按工作日。`--days` 取不晚于今天的最近 N 个。某一天请求失败不写该分区，避免半截数据被当成全市场。休市空表跳过。写进去的行会盖掉同一天的 `akshare_ths`。
 
+`backfill_dates` 与纯度修复共用同一道完整性闸：数据中心返回行数不足 `FULL_MARKET_MIN`（1000）或缺任意一个 A 股板块（沪市主板 / 科创板 / 深市主板 / 创业板 / 北交所）时只记 skip，**不写盘**，避免把半份数据写成历史分区。成功写盘后调用 `factors.clear_cache()`，同进程后续查询立即读到新因子值。
+
 同花顺覆盖规则：同一主键（`code` + `trade_date`）只要已有 `efinance`、`eastmoney_sz_main`、`eastmoney_bj`、`eastmoney_datacenter` 或 `akshare_em_rank`，后到的 `akshare_ths` 整行丢弃。还没有东财行的代码仍可用同花顺补缺。妙想（`mx`）不在这组保护里。
+
+## 源纯度自愈（purity_repair）
+
+早先部分 `stock` 分区的同花顺行（`large_net` / `super_net` 整列为空）混进了东财数据。自愈判据只看 `store.stock_null_ratio(frame) > 0.02`：分母排除 `b_share` 桶（200/201/900），分子是分母中 `large_net` 或 `super_net` 为空的行数；分母为 0 返回 0.0。东财三个来源（`eastmoney_sz_main`、`eastmoney_bj`、`akshare_em_rank`）三列齐全，不会误触发。纯度判据**不**接入 `_stock_incomplete` / `is_partial_ranking` / `_stock_day_complete`（否则会和 30 分钟重试联动成无限重跑），也不改读侧 `_MIXED_SOURCE_LIMIT` 告警语义。
+
+手动触发（不接自动主循环；默认只扫最近 5 个 `stock` 分区、单轮最多修 1 天）：
+
+```bash
+python -m app.fund_flow.purity_repair --from 2026-10-13 --to 2026-10-17 --data-dir /app/data
+python -m app.fund_flow.purity_repair --from 2026-10-13 --to 2026-10-17 --data-dir /app/data --dry-run
+```
+
+- 状态机写在 `status.json` 的独立 `kinds.purity_repair`（不碰 `kinds.stock`）。每日期最多 `PURITY_MAX_TRIES_PER_DAY = 2` 次尝试，**尝试前先落盘 tries+1**；失败后冷却 `PURITY_RETRY_GAP_S = 6` 小时；单轮最多 `PURITY_MAX_DAYS_PER_ROUND = 1` 天（`--max-days N` 可显式放宽）。
+- 单日完整性闸：`datacenter.fetch_market_day(day)` 必须返回 ≥ `FULL_MARKET_MIN` 行且五大板块覆盖完整（`store.missing_boards(...) == []`）才允许写盘；不满足则不写盘、记 `skipped_incomplete` 并停止该日期重试。
+- 满足后才 `store.write_rows` 合并写盘并调用 `factors.clear_cache()`。合并不会删掉数据中心当天未返回的残留同花顺行；若写后空值率仍高于 2%，记 `residual` 并停止重试（等上游补齐或人工处理，不删数据）。`--dry-run` 严格零写盘，只输出各日纯度与空值率统计。
+- **口径影响**：历史治愈会覆盖旧的同花顺空列行，改变该日的 `main_net`（东财口径）以及依赖日净额滚动的 `ff_main_net_3d` / `ff_main_net_5d` / `ff_main_net_10d` 因子值；旧研究快照若基于修复前分区需重新生成。
 
 ## 接口
 

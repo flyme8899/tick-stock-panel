@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
-from app.fund_flow import store
+from app.fund_flow import factors, store
 from app.fund_flow.datacenter import PAGE_SIZE, Get, fetch_market_day
 from app.fund_flow.jobs import local_trading_days
 
@@ -169,7 +169,20 @@ def backfill_dates(
         if not rows:
             logger.info("资金流回补 %s 无数据，跳过", day)
             return day, "skip", 0, ""
+        # 完整性闸：不足全市场门槛或缺整段板块时不写盘，免得把半份数据写进历史分区。
+        probe = store.frame_of("stock", rows)
+        expected, full = store.board_coverage(data_dir)
+        missing = store.missing_boards(probe, expected=expected, full=full)
+        if len(rows) < store.FULL_MARKET_MIN or missing:
+            logger.warning(
+                "资金流回补 %s 数据不完整（%d 行 / 缺板块 %s），跳过不落盘",
+                day,
+                len(rows),
+                ",".join(missing) or "-",
+            )
+            return day, "skip", 0, ""
         wrote = store.write_rows(data_dir, "stock", day, rows)
+        factors.clear_cache()
         logger.info("资金流回补 %s 写入后 %s 行", day, wrote)
         return day, "ok", wrote, ""
 

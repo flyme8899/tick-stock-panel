@@ -9,7 +9,7 @@ from pathlib import Path
 import polars as pl
 
 from app.fund_flow import etf_inflow, etf_meta, factors, normalize, store
-from app.fund_flow.scheduler import current_flags, get_worker
+from app.fund_flow.scheduler import HEARTBEAT_STALL_S, current_flags, get_worker
 from app.fund_flow.units import percent_points_to_decimal
 from app.market_time import CN_TZ, cn_now, cn_today
 
@@ -51,12 +51,52 @@ def health(data_dir: Path | None = None) -> dict:
             "last_attempt_at": saved.get("last_attempt_at"),
         }
     scheduler_state = (state.get("kinds") or {}).get("_scheduler") or {}
+    now = cn_now()
+    updated_at = scheduler_state.get("updated_at")
+    age_s: float | None = None
+    if isinstance(updated_at, str) and updated_at:
+        try:
+            stamp = datetime.fromisoformat(updated_at)
+        except ValueError:
+            stamp = None
+        if stamp is not None:
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=CN_TZ)
+            age_s = max(0.0, (now - stamp).total_seconds())
+    loop_stalled = True if age_s is None else age_s > HEARTBEAT_STALL_S
+    sector_saved = dict((state.get("kinds") or {}).get("sector_intraday") or {})
+    live: dict = {}
+    status_fn = getattr(worker, "sector_status", None)
+    if callable(status_fn):
+        try:
+            live = status_fn() or {}
+        except Exception:  # noqa: BLE001
+            live = {}
+    abandoned_raw = sector_saved.get("abandoned_count")
+    if abandoned_raw is None:
+        abandoned_raw = live.get("abandoned", 0)
+    try:
+        abandoned = int(abandoned_raw or 0)
+    except (TypeError, ValueError):
+        abandoned = 0
     return {
         "enabled": current_flags()["enabled"],
         "flags": current_flags(),
         "deferred_reason": worker.deferred_reason or scheduler_state.get("deferred"),
         "kinds": kinds,
         "sources": state.get("sources") or {},
+        "scheduler": {
+            "updated_at": updated_at,
+            "age_s": age_s,
+            "loop_stalled": loop_stalled,
+            "last_round_s": scheduler_state.get("last_round_s"),
+        },
+        "sector": {
+            "busy": bool(live.get("busy", False)),
+            "elapsed_s": live.get("elapsed_s"),
+            "abandoned": abandoned,
+            "last_outcome": sector_saved.get("last_outcome") or live.get("last_outcome"),
+        },
     }
 
 

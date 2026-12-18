@@ -55,6 +55,19 @@ _GATED_AK_NAMES = frozenset({
     "stock_fund_flow_concept",
     "stock_fund_flow_individual",
     "stock_individual_fund_flow_rank",
+    "stock_margin_sse",
+    "stock_margin_detail_sse",
+    "stock_margin_szse",
+    "stock_margin_detail_szse",
+    "fund_etf_scale_sse",
+    "fund_scale_daily_szse",
+})
+
+# 只补缺省响应超时，不并入东财共用限流与熔断（这两个函数会打东财主机，
+# 但调用方不希望一次慢请求把别的东财任务堵在限流锁上）。
+_TIMEOUT_ONLY_AK_NAMES = frozenset({
+    "stock_lhb_detail_em",
+    "stock_hsgt_hist_em",
 })
 
 EASTMONEY_BILL_URL = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
@@ -209,11 +222,15 @@ class SourceClients:
             return parse_capital_flow(payload)
         raise TypeError("妙想返回值不是表格或 JSON")
 
-    def ak(self, name: str, **kwargs: Any) -> list[dict]:
+    def ak(
+        self, name: str, *, stop: Callable[[], bool] | None = None, **kwargs: Any,
+    ) -> list[dict]:
         if name not in AK_ALLOWLIST:
             raise RuntimeError(f"akshare 函数不在允许列表: {name}")
         if self._ak_call is None:
             raise RuntimeError("akshare 未配置")
+        if stop is not None:
+            return as_records(self._ak_call(name, stop=stop, **kwargs))
         return as_records(self._ak_call(name, **kwargs))
 
 
@@ -242,7 +259,7 @@ def live_clients(data_dir: Path | None = None) -> SourceClients:
             raise RuntimeError("妙想响应不是 JSON 对象")
         return payload
 
-    def ak_call(name: str, **kwargs: Any):
+    def ak_call(name: str, stop=None, **kwargs: Any):
         # 盘中要连翻好几页的几路都走共用限流：东财间隔、缺省超时。
         # 个股两个（同花顺即时榜、东财当日排名）一次几十秒；板块两个
         # （行业 / 概念，同花顺 hyzjl、gnzjl）同样是逐页翻。板块原先裸调
@@ -253,7 +270,15 @@ def live_clients(data_dir: Path | None = None) -> SourceClients:
         if name in _GATED_AK_NAMES:
             from app.eastmoney.akshare_gate import call_akshare
 
+            if stop is not None:
+                return call_akshare(name, stop=stop, **kwargs)
             return call_akshare(name, **kwargs)
+        if name in _TIMEOUT_ONLY_AK_NAMES:
+            from app.eastmoney.akshare_gate import call_akshare_timeout_only
+
+            if stop is not None:
+                return call_akshare_timeout_only(name, stop=stop, **kwargs)
+            return call_akshare_timeout_only(name, **kwargs)
         import akshare as ak
 
         fn = getattr(ak, name)

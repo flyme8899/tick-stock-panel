@@ -3228,6 +3228,8 @@ def test_intraday_fetch_does_not_block_other_jobs(tmp_path, monkeypatch) -> None
         assert ran[0] == "stock_intraday"
         assert "sector_intraday" in ran
         assert worker._intraday_running()
+        # 板块 worker 现在是独立 daemon 线程，等它落完第一份快照再跑第二轮。
+        worker.wait_sector(5)
         again = worker.run_once(
             now=_day(10, 6),
             data_dir=tmp_path,
@@ -3242,6 +3244,7 @@ def test_intraday_fetch_does_not_block_other_jobs(tmp_path, monkeypatch) -> None
     finally:
         release_rank.set()
         worker.wait_intraday(5)
+        worker.wait_sector(5)
         jobs.reset_sector_cache()
     frame = store.read_partition(tmp_path, "stock_intraday", "2026-10-09")
     assert frame.height == store.FULL_MARKET_MIN

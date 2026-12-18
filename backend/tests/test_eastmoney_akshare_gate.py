@@ -210,8 +210,8 @@ def test_default_interval_stays_one_second(monkeypatch: pytest.MonkeyPatch) -> N
     assert min_interval() == 1.0
 
 
-def test_ths_pages_share_the_eastmoney_interval_and_default_timeout() -> None:
-    """同花顺分页占用东财同一把间隔，并补上缺省超时。中证指数仍不进这把锁。"""
+def test_ths_pages_use_own_pacer_and_default_timeout() -> None:
+    """同花顺分页走独立 pacer（不占东财 limiter 的锁），并补上缺省超时。"""
     from app.selection_fields.timeouts import REQUEST_TIMEOUT
 
     sleeps: list[float] = []
@@ -252,7 +252,8 @@ def test_ths_pages_share_the_eastmoney_interval_and_default_timeout() -> None:
         session.get("http://data.10jqka.com.cn/funds/ggzjl/field/zdf/order/desc/ajax/2/free/1/")
         session.get("https://datacenter-web.eastmoney.com/api/data/v1/get", timeout=5)
         session.get("https://www.csindex.com.cn/csindex-home/indexInfo/index-constituents")
-        assert sleeps == [pytest.approx(1.0), pytest.approx(1.0)]
+        # 只有同花顺自己的第二页等了 1 秒；东财第一次请求不受同花顺 _next 影响。
+        assert sleeps == [pytest.approx(1.0)]
         assert seen[0][0].startswith("http://data.10jqka.com.cn/")
         assert seen[0][1] == REQUEST_TIMEOUT
         assert seen[1][1] == REQUEST_TIMEOUT
