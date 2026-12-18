@@ -245,11 +245,48 @@ def _extend_stock(
             emit("extend_history", 48 + int(10 * cur / tot),
                  f"除权因子批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
 
+        adj_failed_symbols: list[str] = []
+        adj_failed_chunks: list[int] = []
+        adj_errors: list[str] = []
         written_adj, _affected = kline_sync.sync_adj_factor(
             universe, repo, capset,
             start_time=adj_start, end_time=adj_end,
             on_chunk_done=_adj_chunk,
+            failed_out=adj_failed_symbols,
+            failed_chunks_out=adj_failed_chunks,
+            errors_out=adj_errors,
         )
+        if adj_failed_chunks:
+            detail = "; ".join(adj_errors[:3])
+            err = (
+                f"除权因子同步不完整: {len(adj_failed_chunks)} 个分块失败"
+                f"(涉及 {len(adj_failed_symbols)} 只标的)"
+                + (f": {detail}" if detail else "")
+            )
+            logger.error("extend_history: %s", err)
+            emit("extend_history", 60,
+                 f"除权因子同步失败: {len(adj_failed_chunks)} 个分块失败")
+            raise RuntimeError(err)
+        if universe:
+            # P2 二轮: 仅实际同步的全市场标的数达到下限才推进全市场水位;
+            # 上游 5 只/无缓存回退 10 只 DEMO 等小池边缘路径只告警不推进。
+            synced_count = len({
+                str(item).strip().upper()
+                for item in universe
+                if item is not None and str(item).strip()
+            })
+            from app.tickflow.pools import FULL_MARKET_POOL_MIN_SIZE
+            if synced_count >= FULL_MARKET_POOL_MIN_SIZE:
+                try:
+                    kline_sync.write_adj_sync_watermark(repo.store.data_dir, today)
+                except OSError as e:
+                    logger.warning("extend_history: 写入除权同步水位失败: %s", e)
+            else:
+                logger.warning(
+                    "extend_history: 实际同步标的仅 %d 只 (< 全市场下限 %d), "
+                    "不推进全市场除权同步水位",
+                    synced_count, FULL_MARKET_POOL_MIN_SIZE,
+                )
         emit("extend_history", 60, f"除权因子完成,{written_adj} 行")
         logger.info("extend_history: adj_factor done, %d rows", written_adj)
         _refresh_single_view(repo, "adj_factor")

@@ -21,6 +21,12 @@ logger = logging.getLogger(__name__)
 
 PoolId = Literal["CSI300", "CSI500", "SSE50", "CN_Equity_A", "CN_Index", "watchlist"]
 
+# 全市场大池的最小规模与单次刷新塌缩比例护栏。只匹配明确识别的全市场池，
+# 不误伤 CSI300/CSI500/SSE50 等指数池或用户自选小池。
+FULL_MARKET_POOL_MIN_SIZE = 1000
+_FULL_MARKET_POOLS = frozenset({"CN_Equity_A"})
+_POOL_COLLAPSE_RATIO = 0.8
+
 # TickFlow universe id 是它内部命名(见 tf.universes.list())。
 # 没有官方对照表,启动时按名称模糊匹配从 universes.list() 里找。
 # 常见名:沪深300 / 中证500 / 上证50 / 全 A
@@ -52,17 +58,97 @@ def _pool_cache_path(pool_id: str) -> Path:
     return settings.data_dir / "pools" / f"{pool_id}.parquet"
 
 
+def _read_pool_cache(cache: Path) -> list[str]:
+    try:
+        df = pl.read_parquet(cache)
+        if "symbol" not in df.columns:
+            logger.warning("标的池缓存缺少 symbol 列, 视为无效: %s", cache)
+            return []
+        return [str(item) for item in df["symbol"].drop_nulls().to_list() if str(item)]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取标的池缓存失败, 视为无效: %s (%s)", cache, e)
+        return []
+
+
+def _normalize_pool_symbols(symbols) -> list[str]:
+    """大写去重并保持顺序: 规模护栏按规范化后的唯一代码计数。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in symbols or []:
+        text = str(item).strip().upper() if item is not None else ""
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
 def get_pool(pool_id: PoolId, refresh: bool = False) -> list[str]:
     """返回标的池里的 symbol 列表。"""
     if pool_id == "watchlist":
         return _load_watchlist()
 
     cache = _pool_cache_path(pool_id)
-    if cache.exists() and not refresh:
-        df = pl.read_parquet(cache)
-        return df["symbol"].to_list()
+    is_full_market = pool_id in _FULL_MARKET_POOLS
+    if not is_full_market:
+        # 小池/指数池保持既有契约: 缓存存在且不刷新直接读 (损坏照旧抛错);
+        # 刷新时用上游结果重写非空缓存。
+        if cache.exists() and not refresh:
+            df = pl.read_parquet(cache)
+            return df["symbol"].to_list()
+        symbols = _normalize_pool_symbols(_fetch_pool(pool_id))
+        if symbols:
+            from app.services.fs_utils import atomic_write_parquet
 
-    symbols = _fetch_pool(pool_id)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_parquet(
+                pl.DataFrame({"symbol": symbols, "as_of": [cn_today()] * len(symbols)}),
+                cache,
+            )
+        return symbols
+
+    cached: list[str] = []
+    cache_valid = False
+    if cache.exists():
+        cached = _normalize_pool_symbols(_read_pool_cache(cache))
+        if len(cached) < FULL_MARKET_POOL_MIN_SIZE:
+            logger.warning(
+                "标的池 %s 本地缓存规范化去重后仅 %d 只, 低于全市场绝对下限 %d, 视为无效缓存: %s",
+                pool_id, len(cached), FULL_MARKET_POOL_MIN_SIZE, cache,
+            )
+            cached = []
+        else:
+            cache_valid = True
+    if cache_valid and not refresh:
+        return cached
+
+    symbols = _normalize_pool_symbols(_fetch_pool(pool_id))
+    if is_full_market:
+        if len(symbols) < FULL_MARKET_POOL_MIN_SIZE:
+            logger.warning(
+                "标的池 %s 上游规范化去重后仅返回 %d 只, 低于全市场绝对下限 %d, 疑似异常塌缩; "
+                "拒绝写入缓存%s",
+                pool_id,
+                len(symbols),
+                FULL_MARKET_POOL_MIN_SIZE,
+                f", 回退本地有效缓存 {len(cached)} 只" if cache_valid else "",
+            )
+            return cached if cache_valid else []
+        if (
+            cache_valid
+            and len(symbols) < len(cached) * _POOL_COLLAPSE_RATIO
+        ):
+            logger.warning(
+                "标的池 %s 上游规范化去重后仅返回 %d 只, 为本地有效缓存 %d 只的 %.1f%% "
+                "(< %.0f%% 塌缩阈值), 疑似异常塌缩; 拒绝覆盖缓存并回退本地缓存",
+                pool_id,
+                len(symbols),
+                len(cached),
+                100.0 * len(symbols) / len(cached),
+                100.0 * _POOL_COLLAPSE_RATIO,
+            )
+            return cached
+
     if symbols:
         from app.services.fs_utils import atomic_write_parquet
 

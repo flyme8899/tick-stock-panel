@@ -8,9 +8,13 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import json
 import logging
+import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -206,6 +210,10 @@ def _normalize_bare_symbols(
 _DAILY_CHUNK_MAX_RETRIES = 2
 _DAILY_CHUNK_RETRY_BACKOFF_S = 1.0
 
+# 除权因子分块级失败重试: 仅对瞬时限流/网络/5xx 生效, 403 等权限错误不重试。
+_ADJ_CHUNK_MAX_RETRIES = 2
+_ADJ_CHUNK_RETRY_BACKOFF_S = 1.0
+
 # 异常消息里的 HTTP 状态码 (如 "HTTP 403 Forbidden" / "400 Bad Request" /
 # "Client error '403 Forbidden'"), 仅在带 HTTP/状态/错误上下文时识别,
 # 避免把 "timed out after 400 ms" 之类数字误判成 4xx。
@@ -214,6 +222,93 @@ _HTTP_STATUS_IN_MSG_RE = re.compile(
     r"['\"]?([1-5]\d\d)\b",
     re.IGNORECASE,
 )
+
+# adj_factor 独立成功水位: 记录上次「0 失败且全市场标的非空」同步的截止日。
+# 部分分块失败绝不推进 (避免本地 max 被部分写入拉高后永久丢事件); 安静期即使
+# 没有新除权事件写入本地, 成功水位也按本轮截止日前移, 不再反复回溯旧区间。
+ADJ_SYNC_WATERMARK_FILENAME = ".sync_watermark.json"
+ADJ_SYNC_WATERMARK_KEY = "last_synced_date"
+
+
+def adj_sync_watermark_path(data_dir: Path | str) -> Path:
+    return Path(data_dir) / "adj_factor" / ADJ_SYNC_WATERMARK_FILENAME
+
+
+def read_adj_sync_watermark(data_dir: Path | str) -> date | None:
+    """读取上次全市场除权同步成功截止日; 文件缺失或损坏返回 None。"""
+    path = adj_sync_watermark_path(data_dir)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning("adj_factor 同步水位读取失败, 忽略: %s (%s)", path, exc)
+        return None
+    raw = payload.get(ADJ_SYNC_WATERMARK_KEY) if isinstance(payload, dict) else None
+    if not isinstance(raw, str):
+        logger.warning("adj_factor 同步水位缺少 %s, 忽略: %s", ADJ_SYNC_WATERMARK_KEY, path)
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        logger.warning("adj_factor 同步水位日期无效 (%s), 忽略: %s", raw, path)
+        return None
+
+
+def write_adj_sync_watermark(data_dir: Path | str, synced_date: date) -> None:
+    """原子写 adj_factor 全市场同步成功水位 (同目录临时文件 + os.replace)。"""
+    path = adj_sync_watermark_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        ADJ_SYNC_WATERMARK_KEY: synced_date.isoformat(),
+        "updated_at": cn_now().isoformat(timespec="seconds"),
+    }
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp",
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+@functools.lru_cache(maxsize=1)
+def _network_exception_types() -> tuple[type[BaseException], ...]:
+    """明确可重试的网络/IO/超时异常类型 (httpx/requests/urllib 可选导入)。"""
+    types: list[type[BaseException]] = [ConnectionError, TimeoutError, OSError]
+    try:
+        import httpx
+
+        types.append(getattr(httpx, "TransportError", httpx.HTTPError))
+        types.append(httpx.TimeoutException)
+    except Exception:  # noqa: BLE001 — 可选依赖缺失时忽略
+        pass
+    try:
+        import requests
+
+        types.append(requests.exceptions.RequestException)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from urllib.error import URLError
+
+        types.append(URLError)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from http.client import HTTPException
+
+        types.append(HTTPException)
+    except Exception:  # noqa: BLE001
+        pass
+    return tuple(types)
 
 
 def _http_status_from_error(exc: Exception) -> int | None:
@@ -231,15 +326,19 @@ def _http_status_from_error(exc: Exception) -> int | None:
 
 
 def _is_retryable_daily_error(exc: Exception) -> bool:
-    """分块级重试判定: 5xx/408/429 或未带 HTTP 状态码的网络类异常 → 可重试。
+    """分块级重试判定: 5xx/408/429 或明确网络/IO/超时异常 → 可重试。
 
     P3-6: HTTP 4xx (非 408/429) 无论状态码来自异常属性、response 还是
     消息文本都不重试 —— 权限/参数错误重试无益。
+    收口 P3-2: ValueError/TypeError/KeyError 等代码/协议异常不重试;
+    SDKCallTimeoutError 已耗尽守护 deadline 也不重试。
     """
     status = _http_status_from_error(exc)
     if status is not None:
         return status >= 500 or status in (408, 429)
-    return True
+    if isinstance(exc, SDKCallTimeoutError):
+        return False
+    return isinstance(exc, _network_exception_types())
 
 
 def sync_daily_batch(symbols: list[str],
@@ -705,7 +804,10 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
                     start_time: datetime | None = None,
                     end_time: datetime | None = None,
                     on_chunk_done: Callable[[int, int], None] | None = None,
-                    asset_type: str = "stock") -> tuple[int, list[str]]:
+                    asset_type: str = "stock",
+                    failed_out: list[str] | None = None,
+                    failed_chunks_out: list[int] | None = None,
+                    errors_out: list[str] | None = None) -> tuple[int, list[str]]:
     """同步除权因子(Starter+)。股票走 SDK ``tf.klines.ex_factors``。
 
     ETF 不走这条行情因子。TickFlow / stock-sdk 给的是累计后复权或带漂移的
@@ -718,6 +820,10 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     返回 (写入行数, 受影响的 symbol 列表) — 供 enriched 局部重算使用。
     受影响 = 因子新增或值变化 (ex_factor diff) 的标的; 仅事件明细列
     (dividend 等) 回填不改变复权价, 不计入受影响列表。
+
+    failed_out / failed_chunks_out / errors_out: 可选出参, 暴露失败分块数、
+    失败标的与典型错误摘要; 瞬时限流/网络异常做有限次退避重试, 耗尽后
+    仍计为失败而非静默吞成 (0, [])。返回二元组保持既有调用方兼容。
     """
     if not symbols:
         return 0, []
@@ -771,22 +877,55 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     chunks = chunked(symbols, limit.batch)
     all_dfs: list[pl.DataFrame] = []
     failed_syms: list[str] = []
+    failed_chunks: list[int] = []
+    errors: list[str] = []
 
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, limit.rpm)
-        try:
-            raw = _sdk_call_with_deadline(lambda: tf.klines.ex_factors(chunk, **sdk_kwargs))
-            normalized = _normalize_adj_factor(raw)
-            if not normalized.is_empty():
-                all_dfs.append(normalized)
+        attempt = 0
+        normalized: pl.DataFrame | None = None
+        last_error: Exception | None = None
+        while True:
+            try:
+                raw = _sdk_call_with_deadline(
+                    lambda chunk=chunk: tf.klines.ex_factors(chunk, **sdk_kwargs)
+                )
+                normalized = _normalize_adj_factor(raw)
+                last_error = None
+                break
+            except SDKCallTimeoutError as e:
+                # 挂死已耗守护 deadline, 不再叠加分块重试
+                logger.warning("adj_factor chunk %d/%d timed out: %s", i + 1, len(chunks), e)
+                last_error = e
+                break
+            except Exception as e:  # noqa: BLE001
+                last_error = e
+                if attempt < _ADJ_CHUNK_MAX_RETRIES and _is_retryable_daily_error(e):
+                    delay = _ADJ_CHUNK_RETRY_BACKOFF_S * (attempt + 1)
+                    logger.warning(
+                        "adj_factor chunk %d/%d failed, retry %d/%d in %.1fs: %s",
+                        i + 1, len(chunks), attempt + 1, _ADJ_CHUNK_MAX_RETRIES, delay, e,
+                    )
+                    attempt += 1
+                    if on_chunk_done:
+                        # 重试间隙也上报心跳/协作式取消检查点。
+                        on_chunk_done(i, len(chunks))
+                    sleep_between_batches(attempt, limit.rpm)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.warning("adj_factor chunk %d/%d failed: %s", i + 1, len(chunks), e)
+                break
+
+        if last_error is not None:
+            failed_syms.extend(chunk)
+            failed_chunks.append(i + 1)
+            errors.append(
+                f"chunk {i + 1}/{len(chunks)}: {type(last_error).__name__}: {last_error}"
+            )
+        elif normalized is not None and not normalized.is_empty():
+            all_dfs.append(normalized)
             logger.debug("adj_factor chunk %d/%d: %d symbols", i + 1, len(chunks), len(chunk))
-        except SDKCallTimeoutError as e:
-            # on_chunk_done 在 try 外, 成败都会走到 → 心跳/取消检查点不缺
-            logger.warning("adj_factor chunk %d/%d timed out: %s", i + 1, len(chunks), e)
-            failed_syms.extend(chunk)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("adj_factor chunk %d/%d failed: %s", i + 1, len(chunks), e)
-            failed_syms.extend(chunk)
 
         if on_chunk_done:
             on_chunk_done(i + 1, len(chunks))
@@ -794,8 +933,18 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     # 部分失败可见化: 失败分块的标的不在 affected 里 → enriched 不会重算它们,
     # 它们会保持**旧的前复权价**直到下次成功同步。聚合一条 WARNING 让其可见。
     if failed_syms:
-        logger.warning("adj_factor 同步部分失败: %d/%d 标的未获取复权因子, 将保持旧复权价 (样例: %s)",
-                       len(failed_syms), len(symbols), failed_syms[:10])
+        logger.warning(
+            "adj_factor 同步部分失败: %d/%d 标的未获取复权因子, %d 个分块失败, "
+            "将保持旧复权价 (样例错误: %s; 样例标的: %s)",
+            len(failed_syms), len(symbols), len(failed_chunks),
+            errors[:3], failed_syms[:10],
+        )
+        if failed_out is not None:
+            failed_out.extend(failed_syms)
+        if failed_chunks_out is not None:
+            failed_chunks_out.extend(failed_chunks)
+        if errors_out is not None:
+            errors_out.extend(errors)
 
     if not all_dfs:
         return 0, []

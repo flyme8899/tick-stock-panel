@@ -174,17 +174,18 @@ def test_pool_cache_as_of_uses_beijing_today(monkeypatch, tmp_path: Path) -> Non
     from app.tickflow import pools
 
     fake_today = date(2030, 1, 2)
+    symbols = [f"{i:06d}.SZ" for i in range(1, 1001)]
     monkeypatch.setattr(pools, "cn_today", lambda: fake_today, raising=False)
     monkeypatch.setattr(
         pools, "settings", SimpleNamespace(data_dir=tmp_path), raising=False
     )
-    monkeypatch.setattr(pools, "_fetch_pool", lambda _pool_id: ["000001.SZ"])
+    monkeypatch.setattr(pools, "_fetch_pool", lambda _pool_id: symbols)
 
-    symbols = pools.get_pool("CN_Equity_A", refresh=True)
+    got = pools.get_pool("CN_Equity_A", refresh=True)
 
-    assert symbols == ["000001.SZ"]
+    assert got == symbols
     df = pl.read_parquet(tmp_path / "pools" / "CN_Equity_A.parquet")
-    assert df["as_of"].to_list() == [fake_today]
+    assert df["as_of"].to_list() == [fake_today] * len(symbols)
 
 
 def test_repair_daily_validation_uses_beijing_today(monkeypatch) -> None:
