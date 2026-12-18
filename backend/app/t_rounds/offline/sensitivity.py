@@ -21,13 +21,14 @@
 
 1. **成本按名义金额扣，名义随成交价变**，而期望值是各轮平均。高价股的一轮与低价股
    的一轮，成本绝对值不同；先平均再减成本，等于给两轮扣了同一个成本。
-2. **只有 `completed` 的轮次有已实现净价差可扣。** `unreverted_at_cutoff` 与
-   `data_truncated` 的实现价差是 None，不能扣 —— 但它们仍在期望值**分母**里。
-   如果拿"总毛价差 − 总成本 / 轮数"来算，就等于也把成本摊给了没成交的轮次。
+2. **不同终态的扣成本口径不同**：`completed` 轮按两腿成交价扣成本；
+   `unreverted_at_cutoff` 与可取 14:57 价的 `limit_locked` 轮按 14:57 盯市价同步扣减
+   一整轮平仓成本（`limit_locked` 另标注 `mtm_unattainable=True`）；而 `data_truncated`
+   无平仓价、不能扣成本，但仍在期望值**分母**里。
+   如果拿"总毛价差 − 总成本 / 轮数"来粗算，就会把成本错摊给无价轮次。
 
-所以走重放：每个档位下，`completed` 轮按该档扣成本后重新汇总，其余桶原样搬运。
-这样 `expectancy_net` 的分母与主口径**逐字一致**（`counts.rounds`），差别只在分子里
-`completed` 那一部分的净价差。
+所以走重放：每个档位下，`completed` 与可盯市轮按该档扣成本后重新汇总，其余桶原样搬运。
+这样 `expectancy_net` 的分母与主口径**逐字一致**（`counts.rounds`）。
 
 ## 分母口径（写死，与主报告一致）
 
@@ -118,7 +119,8 @@ class CostSensitivityRow:
     cost_bp_tier: str
     cost_rate_pct: float
     cost_amount_sum: float
-    """该档合计扣减额（绝对额，元）。只统计 `completed` 轮 —— 其余终态没有实现价差可扣。"""
+    """该档合计扣减额（绝对额，元）。包含 `completed` 轮以及按 14:57 盯市核算的
+    `unreverted_at_cutoff` / `limit_locked` 轮成本（`data_truncated` 无平仓价不计）。"""
     expectancy_gross: float | None
     """未扣成本的期望值（对照）。与主报告 `expectancy` 同口径、同值。"""
     expectancy_net: float | None
@@ -146,8 +148,9 @@ class CostSensitivityRow:
 class RegimeCell:
     """Regime 一个分桶、一档成本的数。
 
-    `expectancy_net` / `n_rounds` 在本拍恒为 `None` / `0` —— 分组键本身还没有数据来源。
-    结构先建好，接上数据就能直接填，不必改报告结构。
+    未传入外部 regime / near_limit 标签时 `expectancy_net` / `n_rounds` 为 `None` / `0`；
+    传入外部标签后按分桶重放成本（包含 `completed` 及按 14:57 盯市的
+    `unreverted_at_cutoff` / `limit_locked` 轮成本，并保留 `mtm_unattainable=True` 标记）。
     """
 
     bucket: str
@@ -409,8 +412,12 @@ def build_real_cost_accounting(
         records, n_rounds=n_rounds, model=fee_only_model
     )
     break_even = (
-        costs_mod.break_even_half_spread_bp(fee_only_net_bp)
-        if fee_only_net_bp is not None
+        costs_mod.break_even_half_spread_bp(
+            fee_only_net_bp,
+            n_rounds=n_rounds,
+            n_costed_rounds=costed,
+        )
+        if fee_only_net_bp is not None and costed > 0
         else None
     )
     scenarios: dict[str, float | None] = {}

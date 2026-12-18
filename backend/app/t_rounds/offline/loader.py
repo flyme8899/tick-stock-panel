@@ -56,7 +56,7 @@ from __future__ import annotations
 
 import gzip
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -481,6 +481,10 @@ def load_minute_parquet(
 ) -> LoadedMinutes:
     """直接读 `kline_minute/date=YYYY-MM-DD/part.parquet` 分区 → `LoadedMinutes`.
 
+    **仅用于单日/小样本全量 concat**：本函数会把所有输入分区一次性 `pl.concat` 进内存。
+    面对 332 日（~4.4 亿行）全量离线跑批时，请改用按日流式生成器 `iter_minute_parquet`，
+    确保峰值内存严格控制在 O(单日)。
+
     参数:
       paths: 分区目录（如 `.../date=2026-12-08`）或单个 parquet 文件路径。
              缺目录/空分区/缺列都进 `skipped` 写明原因，**不回退邻日**。
@@ -567,6 +571,134 @@ def load_minute_parquet(
         skipped=tuple(skipped),
         aligned=did_align,
     )
+
+
+def _parse_partition_date(name: str) -> date | None:
+    if not name.startswith("date="):
+        return None
+    try:
+        return date.fromisoformat(name[5:])
+    except ValueError:
+        return None
+
+
+def _expand_parquet_units(
+    paths: Iterable[Path | str],
+    *,
+    skipped: list[str] | None = None,
+) -> list[tuple[date | None, str, list[Path]]]:
+    """把输入路径展开为按分区切分的读取单元列表（不提前读 parquet 数据）。"""
+    units: list[tuple[date | None, str, list[Path]]] = []
+    for raw in paths:
+        path = Path(raw)
+        if not path.exists():
+            if skipped is not None:
+                skipped.append(f"{path.name}: 分区路径不存在(不回退邻日)")
+            continue
+        if path.is_file():
+            part_date = _parse_partition_date(path.parent.name)
+            units.append((part_date, str(path), [path]))
+            continue
+        direct = path / "part.parquet"
+        if direct.is_file():
+            units.append((_parse_partition_date(path.name), str(path), [direct]))
+            continue
+        direct_files = sorted(p for p in path.glob("*.parquet") if p.is_file())
+        if direct_files:
+            units.append((_parse_partition_date(path.name), str(path), direct_files))
+            continue
+        found_child = False
+        for child in sorted(path.iterdir()):
+            if child.is_dir() and child.name.startswith("date="):
+                child_files = _partition_files(child)
+                if not child_files:
+                    if skipped is not None:
+                        skipped.append(f"{child.name}: 分区内没有 parquet 文件")
+                    continue
+                found_child = True
+                units.append((_parse_partition_date(child.name), str(child), child_files))
+        if not found_child and skipped is not None:
+            skipped.append(f"{path.name}: 分区内没有 parquet 文件")
+
+    units.sort(key=lambda item: (0 if item[0] is not None else 1, item[0] or date.max, item[1]))
+    return units
+
+
+def iter_minute_parquet(
+    paths: Iterable[Path | str],
+    *,
+    align_hint: Mapping[str, Any] | None = None,
+    research_start: date | None = None,
+    symbols: Iterable[str] | None = None,
+    columns: Sequence[str] | None = None,
+    check_lunch_gap: bool = True,
+    skipped: list[str] | None = None,
+) -> Iterator[tuple[date, pl.DataFrame]]:
+    """按日期升序流式读取 `kline_minute/date=YYYY-MM-DD/part.parquet`，逐日 yield `(trade_date, df)`。
+
+    支撑 332 日（~4.4 亿行）零 OOM 运行：
+    - 每次迭代**只读 1 个日分区文件**，绝不做跨日全量 `pl.concat`，内存严格 O(单日)；
+    - 单日内完成规范化、去重排序、研究窗/标的过滤、`assert_no_market_open_impersonation`、
+      `assert_end_of_bar_lunch_gap` 午休缺口守卫与单日同尺检查/对齐（混尺无 `align_hint` 立即抛
+      `MixedCaliberError`）；
+    - 若调用方传入 `skipped` 列表，缺目录/空分区/坏文件原因会就地追加。
+    """
+    start = research_start or C.RESEARCH_WINDOW_START
+    wanted = {str(s) for s in symbols} if symbols is not None else None
+    projection = list(columns) if columns is not None else list(MINUTE_COLUMNS)
+    if "datetime" not in projection:
+        projection.append("datetime")
+    if "symbol" not in projection:
+        projection.append("symbol")
+
+    units = _expand_parquet_units(paths, skipped=skipped)
+    for part_date, label, files in units:
+        if part_date is not None and part_date < start:
+            if skipped is not None:
+                skipped.append(f"{Path(label).name}: 全部早于研究窗(<{start.isoformat()}), 无数据")
+            continue
+        try:
+            frames_in: list[pl.DataFrame] = []
+            for f in files:
+                read_cols = [c for c in projection if c in pl.read_parquet_schema(f)]
+                missing_proj = [c for c in MINUTE_COLUMNS if c not in read_cols]
+                if missing_proj:
+                    raise ValueError(f"缺列 {missing_proj}")
+                frames_in.append(pl.read_parquet(f, columns=read_cols))
+            frame = frames_in[0] if len(frames_in) == 1 else pl.concat(frames_in, how="vertical")
+        except Exception as exc:  # noqa: BLE001 - 坏分区不该让整批挂掉
+            if skipped is not None:
+                skipped.append(f"{Path(label).name}: 读取失败 {type(exc).__name__}: {exc}")
+            continue
+        if frame.is_empty():
+            if skipped is not None:
+                skipped.append(f"{Path(label).name}: 空分区")
+            continue
+
+        frame = _normalize(frame)
+        frame = frame.filter(pl.col("datetime").dt.date() >= start)
+        if wanted is not None:
+            frame = frame.filter(pl.col("symbol").is_in(sorted(wanted)))
+        if frame.is_empty():
+            if skipped is not None:
+                skipped.append(f"{Path(label).name}: 全部早于研究窗(<{start.isoformat()}), 无数据")
+            continue
+
+        frame = frame.sort(["symbol", "datetime"]).unique(
+            subset=["symbol", "datetime"], keep="first", maintain_order=True
+        )
+        unique_dates = sorted(frame["datetime"].dt.date().unique().to_list())
+        for trade_date in unique_dates:
+            day_df = (
+                frame
+                if len(unique_dates) == 1
+                else frame.filter(pl.col("datetime").dt.date() == trade_date)
+            )
+            assert_no_market_open_impersonation(day_df)
+            if check_lunch_gap:
+                assert_end_of_bar_lunch_gap(day_df)
+            aligned_day, _ = align_minute_frame(day_df, align_hint=align_hint)
+            yield trade_date, aligned_day
 
 
 def assert_no_market_open_impersonation(frame: pl.DataFrame) -> None:
@@ -714,6 +846,7 @@ __all__ = [
     "assert_end_of_bar_lunch_gap",
     "assert_no_market_open_impersonation",
     "assess_caliber",
+    "iter_minute_parquet",
     "load_minute_export",
     "load_minute_parquet",
     "prepare_loaded_minutes",

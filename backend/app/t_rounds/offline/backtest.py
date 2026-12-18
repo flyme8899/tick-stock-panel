@@ -341,8 +341,10 @@ class GroupSummary:
         不行，因为它只数赢的那部分。`rounds=0` → None（不是 0：没有样本时平均值
         不存在，写 0 会被读成"打平"）。
 
-        注意分母里那两类算不进分子的轮次（`data_truncated`、`limit_locked`）：
-        它们让期望值**偏保守**。这是有意的 —— 拿不到价格的轮次不能当成不亏不赚。
+        注意分母中两类特殊终态的处理：`data_truncated` 因拿不到 14:57 价格不计入分子
+        （留在分母让期望值**偏保守**）；`limit_locked` 同样留在分母，若可取得 14:57 价格则
+        按 14:57 价格盯市计入（成本敏感性重放时同步扣减一整轮平仓成本，并标注
+        `mtm_unattainable=True` 以示该盯市价在锁死状态下未必可成交）。
         """
         if self.counts.rounds == 0:
             return None

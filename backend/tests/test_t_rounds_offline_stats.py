@@ -80,7 +80,8 @@ def test_moving_block_bootstrap_ci_is_seeded_and_contains_mean() -> None:
     dates: list[date] = []
     for i, d in enumerate(days):
         for j in range(3):
-            values.append(float((i % 5) - 2 + 0.1 * j))
+            # 周期取 7（避免与 block_days=5 同周期导致非回绕块和退化为常量）
+            values.append(float((i % 7) - 3 + 0.1 * j))
             dates.append(d)
     a = moving_block_bootstrap_ci(values, dates, block_days=5, n_boot=400, seed=11)
     b = moving_block_bootstrap_ci(values, dates, block_days=5, n_boot=400, seed=11)
@@ -151,3 +152,84 @@ def test_clustered_inference_summary_combines_deff_boot_hac() -> None:
     assert out.hac_ci is not None
     assert out.boot_ci.low <= out.mean <= out.boot_ci.high
     assert out.nw_se is not None and out.nw_se > 0
+
+
+def test_clustered_inference_invariant_to_within_day_order() -> None:
+    """打乱同一交易日内部轮次顺序，ci_hac_95 与 ci_bootstrap_95 必须严格不变。"""
+    import random
+
+    days = _days(15)
+    values: list[float] = []
+    dates: list[date] = []
+    for i, d in enumerate(days):
+        day_base = math.sin(i / 3.0) * 5.0
+        for j in range(6):
+            values.append(day_base + (j - 2.5) * 3.0)
+            dates.append(d)
+
+    base = clustered_inference(values, dates, block_days=5, lag=5, n_boot=300, seed=19)
+    assert base.n_clusters == 15
+    assert base.hac_ci is not None and base.hac_ci.se is not None and base.hac_ci.se > 0
+    assert base.boot_ci is not None and base.boot_ci.low is not None
+
+    # 1. 打乱每天内部的轮次顺序
+    rng = random.Random(42)
+    shuf_vals: list[float] = []
+    shuf_dates: list[date] = []
+    for day_idx in range(len(days)):
+        chunk = list(range(day_idx * 6, (day_idx + 1) * 6))
+        rng.shuffle(chunk)
+        for idx in chunk:
+            shuf_vals.append(values[idx])
+            shuf_dates.append(dates[idx])
+    res_within = clustered_inference(
+        shuf_vals, shuf_dates, block_days=5, lag=5, n_boot=300, seed=19
+    )
+    assert res_within.n_clusters == base.n_clusters
+    assert res_within.hac_ci == base.hac_ci
+    assert res_within.nw_se == base.nw_se
+    assert res_within.boot_ci == base.boot_ci
+
+    # 2. 全局打乱 (value, date) 配对顺序，仍须严格不变
+    pairs = list(zip(values, dates, strict=True))
+    rng.shuffle(pairs)
+    res_global = clustered_inference(
+        [v for v, _ in pairs],
+        [d for _, d in pairs],
+        block_days=5,
+        lag=5,
+        n_boot=300,
+        seed=19,
+    )
+    assert res_global.hac_ci == base.hac_ci
+    assert res_global.boot_ci == base.boot_ci
+
+
+def test_moving_block_bootstrap_no_wrap_and_none_ci_when_block_ge_days() -> None:
+    """block_days >= n_days 时不产出零宽假 CI；有效时采用标准不回绕移动块。"""
+    for n_days in (1, 3, 5):
+        days = _days(n_days)
+        vals = [float(i * 2 + 1) for i in range(n_days)]
+        ci = moving_block_bootstrap_ci(vals, days, block_days=5, n_boot=200, seed=1)
+        assert ci.n_days == n_days
+        assert ci.mean == pytest.approx(sum(vals) / len(vals))
+        assert ci.low is None and ci.high is None, f"n_days={n_days} 不得产出零宽假 CI"
+
+    # 非回绕校验：6 天序列 [100, 0, 0, 0, 0, 100]，block_days=5。
+    # 合法起点仅有 0 和 1，任何单块都不可能同时包含首尾两个 100，
+    # 故 2 块截取前 6 天的样本均值上界严格 <= 200/6 (回绕时可达 300/6=50)。
+    days6 = _days(6)
+    vals6 = [100.0, 0.0, 0.0, 0.0, 0.0, 100.0]
+    ci6 = moving_block_bootstrap_ci(vals6, days6, block_days=5, n_boot=500, seed=7)
+    assert ci6.low is not None and ci6.high is not None
+    assert ci6.high <= 200.0 / 6.0 + 1e-9
+
+
+def test_nw_hac_bartlett_uses_usable_lag_denominator() -> None:
+    """样本长度 n <= lag 时，Bartlett 核分母应为 usable_lag + 1 而非 lag + 1。"""
+    # values = [1, 2, 3], mean = 2, e = [-1, 0, 1], n = 3, lag = 5 -> usable_lag = 2
+    # gamma0 = 2/3, gamma1 = 0, gamma2 = -1/3
+    # weight(k=2) = 1 - 2/(2+1) = 1/3 -> lrv = 2/3 + 2*(1/3)*(-1/3) = 4/9
+    # se = sqrt((4/9) / 3) = sqrt(4/27)
+    hac = nw_hac_mean_ci([1.0, 2.0, 3.0], lag=5)
+    assert hac.se == pytest.approx(math.sqrt(4.0 / 27.0))

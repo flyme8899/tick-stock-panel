@@ -169,3 +169,63 @@ def test_parquet_wrong_lunch_label_is_caught_by_features(tmp_path: Path) -> None
     loaded = load_minute_parquet([part_dir])
     with pytest.raises(ValueError, match="午休结构异常"):
         build_offline_feature_frame(loaded)
+
+
+def test_iter_minute_parquet_streams_ascending_one_day_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多日分区目录按日期升序逐日 yield，每次只读 1 个分区且每批仅含单日数据。"""
+    from app.t_rounds.offline.loader import iter_minute_parquet
+
+    root = tmp_path / "kline_minute"
+    d3 = date(2026, 1, 7)
+    p3 = _write_partition(root, d3, _raw_minute(d3))
+    p1 = _write_partition(root, D1, _raw_minute(D1))
+    p2 = _write_partition(root, D2, _raw_minute(D2))
+
+    read_calls: list[Path] = []
+    orig_read = pl.read_parquet
+
+    def _spy_read(source, *args, **kwargs):
+        read_calls.append(Path(source))
+        return orig_read(source, *args, **kwargs)
+
+    monkeypatch.setattr(pl, "read_parquet", _spy_read)
+
+    # 故意乱序传入，仍须按日期升序流式产出
+    gen = iter_minute_parquet([p3, p1, p2])
+    assert len(read_calls) == 0, "生成器未消费前不应读取任何分区"
+
+    seen_dates: list[date] = []
+    for idx, expected_date in enumerate((D1, D2, d3), start=1):
+        trade_date, df = next(gen)
+        assert len(read_calls) == idx, "每次迭代只能读取 1 个分区文件"
+        assert trade_date == expected_date
+        assert df.height == 241
+        assert df["datetime"].dt.date().unique().to_list() == [expected_date]
+        seen_dates.append(trade_date)
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert seen_dates == [D1, D2, d3]
+
+    # 直接传根目录同样按日期升序逐日 yield
+    read_calls.clear()
+    root_dates = [d for d, _ in iter_minute_parquet([root])]
+    assert root_dates == [D1, D2, d3]
+    assert len(read_calls) == 3
+
+
+def test_iter_minute_parquet_enforces_lunch_gap_per_day(tmp_path: Path) -> None:
+    """午休缺口守卫在流式读取时按日立即生效：首日通过、次日违规即抛 ValueError。"""
+    from app.t_rounds.offline.loader import iter_minute_parquet
+
+    root = tmp_path / "kline_minute"
+    _write_partition(root, D1, _raw_minute(D1))
+    _write_partition(root, D2, _raw_minute(D2, afternoon_start_1300=True))
+
+    gen = iter_minute_parquet([root])
+    first_date, first_df = next(gen)
+    assert first_date == D1
+    assert first_df.height == 241
+    with pytest.raises(ValueError, match="午休结构异常"):
+        next(gen)

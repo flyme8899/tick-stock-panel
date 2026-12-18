@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 import polars as pl
 import pytest
@@ -21,6 +21,7 @@ import pytest
 from app.t_rounds.offline.risk_sell import (
     RiskSellLookaheadError,
     TriggerSpec,
+    _as_naive,
     assert_risk_sell_bar_lookahead,
     assert_risk_sell_causal_order,
     evaluate_risk_sell,
@@ -101,7 +102,9 @@ def test_risk_sell_basic_metrics_and_benchmarks() -> None:
     # 次日 09:30 开盘只报不判
     expected_next = (10.05 - 9.90) / 10.05 * 10_000.0
     assert res.next_open_mean_delta_bp == pytest.approx(expected_next)
+    assert res.next_open_covered_count == 1
     assert res.as_dict()["mean_delta_bp"] == pytest.approx(expected_delta)
+    assert res.as_dict()["next_open_covered_count"] == 1
     for key in (
         "median_delta_bp",
         "p05_bp",
@@ -111,6 +114,7 @@ def test_risk_sell_basic_metrics_and_benchmarks() -> None:
         "opportunity_cost_mean_bp",
         "limit_locked_count",
         "limit_locked_ratio",
+        "next_open_covered_count",
     ):
         assert key in res.as_dict()
 
@@ -154,8 +158,10 @@ def test_trigger_spec_enforces_intraday_feature_whitelist() -> None:
 
 
 def test_risk_sell_limit_locked_stays_in_denominator() -> None:
+    """跌停锁死卖不出 = 被迫持有至 14:57 基准：delta_bp 强制归 0、留在分母、不计次日开盘价差。"""
+    # 9:31 跌停 9.00 锁死卖不出，即使 14:57 反弹到 9.50，主终点 delta_bp 也必须为 0.0
     d1 = _feature_day(
-        [9.10, 9.00, 9.00],
+        [9.10, 9.00, 9.50],
         vwap=9.15,
         times=[datetime(2026, 1, 5, 9, 30), datetime(2026, 1, 5, 9, 31), datetime(2026, 1, 5, 14, 57)],
         symbol="600000.SH",
@@ -176,6 +182,7 @@ def test_risk_sell_limit_locked_stays_in_denominator() -> None:
         frame,
         trigger,
         prev_close_map={("600000.SH", D1): 10.0, ("000001.SZ", D1): 10.0},
+        next_open_map={("600000.SH", D1): 9.20, ("000001.SZ", D1): 9.95},
     )
     assert res.n_events == 2, "跌停锁死的事件必须留在分母"
     assert res.limit_locked_count == 1
@@ -183,12 +190,38 @@ def test_risk_sell_limit_locked_stays_in_denominator() -> None:
     locked = next(e for e in res.events if e.limit_locked)
     assert locked.symbol == "600000.SH"
     assert locked.sell_px == pytest.approx(9.00)
+    assert locked.delta_bp == 0.0
+    assert locked.avoided_drawdown_bp == 0.0
+    assert locked.opportunity_cost_bp == 0.0
+    assert locked.delta_next_open_bp is None
     unlocked = next(e for e in res.events if not e.limit_locked)
     assert unlocked.symbol == "000001.SZ"
-    assert res.mean_delta_bp == pytest.approx(
-        (locked.delta_bp + unlocked.delta_bp) / 2.0
-    )
+    assert unlocked.delta_bp > 0
+    assert res.mean_delta_bp == pytest.approx(unlocked.delta_bp / 2.0)
+    assert res.avoided_drawdown_mean_bp == pytest.approx(unlocked.avoided_drawdown_bp / 2.0)
+    assert res.opportunity_cost_mean_bp == pytest.approx(0.0)
+    assert res.hit_rate == pytest.approx(0.5), "锁死事件 delta_bp=0 不计命中"
+    assert res.next_open_covered_count == 1
+    assert res.as_dict()["next_open_covered_count"] == 1
+    assert res.next_open_mean_delta_bp == pytest.approx(unlocked.delta_next_open_bp)
     assert res.mean_delta_bp < unlocked.delta_bp, "锁死事件不得被剔除出均值"
+
+
+def test_risk_sell_as_naive_converts_utc_to_beijing_time() -> None:
+    """UTC/非北京时区 cutoff 必须先转 Asia/Shanghai 再去 tzinfo，不能直剥产生 8 小时偏移。"""
+    utc_dt = datetime(2026, 1, 5, 1, 36, tzinfo=UTC)
+    assert _as_naive(utc_dt) == datetime(2026, 1, 5, 9, 36)
+    naive_dt = datetime(2026, 1, 5, 9, 36)
+    assert _as_naive(naive_dt) == naive_dt
+
+    raw = _raw_minute_frame()
+    report = assert_risk_sell_bar_lookahead(
+        raw,
+        cutoffs=[utc_dt],
+        trigger=_trigger_price_above_vwap(0.005),
+    )
+    assert report.cutoffs == (datetime(2026, 1, 5, 9, 36),)
+    assert report.n_events_compared > 0
 
 
 def test_risk_sell_clustered_cis_and_multiday() -> None:

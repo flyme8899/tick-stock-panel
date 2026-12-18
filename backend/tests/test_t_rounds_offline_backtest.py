@@ -1134,6 +1134,9 @@ def test_report_contains_required_metadata(tmp_path: Path) -> None:
     assert "未扣" in scope, "必须说清本报告净价差仍是未扣成本口径"
     assert meta["limit_lock_source"] == "data_pending"
     assert meta["limit_locked_policy"]
+    assert "不计盯市" not in meta["limit_locked_policy"]
+    assert "14:57" in meta["limit_locked_policy"]
+    assert "mtm_unattainable" in meta["limit_locked_policy"]
     assert meta["footnote"]
     # 不许出现「剔除」这类会让人以为轮次被排除的措辞
     assert "剔除" not in json.dumps(meta, ensure_ascii=False)

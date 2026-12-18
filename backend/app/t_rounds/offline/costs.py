@@ -327,11 +327,31 @@ def break_even_half_spread_bp(
     fee_only_expectancy_bp: float,
     *,
     spread_slope_bp: float = SPREAD_SCENARIO_SLOPE_BP,
-) -> float:
-    """净期望转负的临界单边半价差（bp）：`fee_only_expectancy_bp / 2`。"""
+    n_rounds: int | None = None,
+    n_costed_rounds: int | None = None,
+) -> float | None:
+    """净期望转负的临界单边半价差（bp）。
+
+    全样本均可计价（`n_costed_rounds == n_rounds` 或未传计数）时为
+    `fee_only_expectancy_bp / spread_slope_bp`（默认 `/ 2`）。
+    若存在 `data_truncated` 等不可计价轮次（`n_costed_rounds < n_rounds`），
+    线性关系为 `net_bp(h) = fee_only_net_bp - slope * h * (n_costed_rounds / n_rounds)`，
+    精确解析解为 `h* = fee_only_net_bp * n_rounds / (slope * n_costed_rounds)`。
+    当 `n_costed_rounds == 0` 或 `n_rounds == 0` 时返回 `None`。
+    """
     slope = float(spread_slope_bp)
     if not math.isfinite(slope) or slope <= 0:
         raise ValueError(f"spread_slope_bp 必须为正, 收到 {spread_slope_bp!r}")
+    if n_rounds is not None or n_costed_rounds is not None:
+        if n_rounds is None or n_costed_rounds is None:
+            raise ValueError("n_rounds 与 n_costed_rounds 必须同时提供")
+        if n_rounds < 0 or n_costed_rounds < 0 or n_costed_rounds > n_rounds:
+            raise ValueError(
+                f"n_rounds({n_rounds}) 与 n_costed_rounds({n_costed_rounds}) 非法"
+            )
+        if n_rounds == 0 or n_costed_rounds == 0:
+            return None
+        return float(fee_only_expectancy_bp) * n_rounds / (slope * n_costed_rounds)
     return float(fee_only_expectancy_bp) / slope
 
 

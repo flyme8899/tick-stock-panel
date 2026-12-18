@@ -267,3 +267,57 @@ def test_limit_locked_mtm_cost_is_deducted_too() -> None:
         (float(rec.mtm_pnl) - mtm_cost_20) / n_rounds
     )
     assert rows["0bp"].expectancy_net == pytest.approx(float(rec.mtm_pnl) / n_rounds)
+
+
+def test_break_even_half_spread_exact_when_n_costed_less_than_n_rounds() -> None:
+    """存在 data_truncated 时 n_costed < n_rounds，h* = fee_only_net_bp * n_rounds / (2 * n_costed)。"""
+    from app.t_rounds.offline.sensitivity import build_real_cost_accounting
+
+    done_1 = _day(
+        [10.00, 10.02, 10.06, 10.05, 9.95, 9.95],
+        up_band=[False, False, True, False, False, False],
+        trade_date=date(2026, 1, 5),
+    )
+    done_2 = _day(
+        [10.00, 10.02, 10.08, 10.07, 9.96, 9.96],
+        up_band=[False, False, True, False, False, False],
+        trade_date=date(2026, 1, 6),
+    )
+    # 盘中截断（tail=False 且不回摆）→ data_truncated，进分母但不计价
+    truncated = _day(
+        [10.00, 10.02, 10.06, 10.05, 10.08],
+        up_band=[False, False, True, False, False],
+        trade_date=date(2026, 1, 7),
+        tail=False,
+    )
+    summary = run_mode_a_backtest(pl.concat([done_1, done_2, truncated]))
+    acc = build_real_cost_accounting(summary)
+    assert acc.n_rounds == 3
+    assert acc.n_costed_rounds == 2
+    assert acc.expectancy_net_bp is not None and acc.expectancy_net_bp > 0
+    assert acc.break_even_half_spread_bp is not None
+    expected_h = acc.expectancy_net_bp * 3.0 / (2.0 * 2.0)
+    assert acc.break_even_half_spread_bp == pytest.approx(expected_h)
+    # 带入精确解析解 h* 后净期望应恰好归零
+    at_be = build_real_cost_accounting(
+        summary, model=CostModel(half_spread_bp=acc.break_even_half_spread_bp)
+    )
+    assert at_be.expectancy_net_bp == pytest.approx(0.0, abs=1e-9)
+
+
+def test_break_even_half_spread_none_when_zero_costed_rounds() -> None:
+    """全部为 data_truncated（n_costed_rounds == 0）时，break_even_half_spread_bp 必须返回 None。"""
+    from app.t_rounds.offline.sensitivity import build_real_cost_accounting
+
+    truncated = _day(
+        [10.00, 10.02, 10.06, 10.05, 10.08],
+        up_band=[False, False, True, False, False],
+        trade_date=date(2026, 1, 7),
+        tail=False,
+    )
+    summary = run_mode_a_backtest(truncated)
+    acc = build_real_cost_accounting(summary)
+    assert acc.n_rounds == 1
+    assert acc.n_costed_rounds == 0
+    assert acc.break_even_half_spread_bp is None
+    assert break_even_half_spread_bp(0.0, n_rounds=1, n_costed_rounds=0) is None

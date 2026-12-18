@@ -121,6 +121,24 @@ def test_neutral_label_maps_to_flat_bucket() -> None:
     day = payload["regime_day"]
     flat = next(c for c in day["cells"] if c["bucket"] == "flat" and c["cost_bp_tier"] == "10bp")
     assert flat["n_rounds"] == 1
+    flat_0 = next(c for c in day["cells"] if c["bucket"] == "flat" and c["cost_bp_tier"] == "0bp")
+    assert flat_0["expectancy_net"] == pytest.approx(7.0)
+    # 每档全部分桶的轮次之和等于总轮次，neutral 轮次完整落入 flat 桶不丢失
+    total_rounds = sum(g.counts.rounds for g in summary.groups)
+    for tier in ("0bp", "5bp", "10bp", "15bp", "20bp"):
+        tier_sum = sum(c["n_rounds"] for c in day["cells"] if c["cost_bp_tier"] == tier)
+        assert tier_sum == total_rounds
+
+    # 端到端核实 classify_index_regime 产出的 neutral 标签直接传入 build_regime_report 不丢轮次
+    index_labels = classify_index_regime({D1: 100.0, D2: 103.0})
+    assert index_labels == {D1: "neutral", D2: "neutral"}
+    e2e_day = build_regime_report(summary, regime_labels=index_labels).as_dict()["regime_day"]
+    e2e_flat = next(
+        c for c in e2e_day["cells"] if c["bucket"] == "flat" and c["cost_bp_tier"] == "0bp"
+    )
+    assert e2e_flat["n_rounds"] == total_rounds
+    assert e2e_flat["expectancy_net"] is not None
+
     # 未知标签 fail-closed
     with pytest.raises(ValueError):
         build_regime_report(summary, regime_labels={D1: "sideways", D2: "down"})

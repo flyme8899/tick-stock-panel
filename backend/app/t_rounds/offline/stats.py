@@ -93,20 +93,22 @@ def date_cluster_effective_n(
     n = len(vals)
     if n == 0:
         return ClusterEffectiveN(0, 0, None, 0.0, None, None)
-    mean = sum(vals) / n
     groups: dict[date, list[float]] = defaultdict(list)
     for v, d in zip(vals, dts, strict=True):
         groups[d].append(v)
-    g_count = len(groups)
+    day_keys = sorted(groups)
+    g_count = len(day_keys)
+    day_sums = [math.fsum(groups[d]) for d in day_keys]
+    day_cnts = [len(groups[d]) for d in day_keys]
+    mean = math.fsum(day_sums) / n
     if n < 2 or g_count < 2:
         return ClusterEffectiveN(n, g_count, 1.0, float(n), mean, None)
 
-    s2 = sum((v - mean) ** 2 for v in vals) / (n - 1)
+    s2 = math.fsum((v - mean) ** 2 for d in day_keys for v in groups[d]) / (n - 1)
     var_iid_mean = s2 / n
-    cluster_sum_sq = 0.0
-    for group in groups.values():
-        dev = sum(group) - len(group) * mean
-        cluster_sum_sq += dev * dev
+    cluster_sum_sq = math.fsum(
+        (s - c * mean) ** 2 for s, c in zip(day_sums, day_cnts, strict=True)
+    )
     var_cluster_mean = cluster_sum_sq * (g_count / (g_count - 1)) / (n * n)
     if var_iid_mean <= 0.0 or not math.isfinite(var_iid_mean):
         deff = 1.0
@@ -159,20 +161,21 @@ def moving_block_bootstrap_ci(
     if not vals:
         return BootstrapCI(None, None, None, n_boot, block_days, 0)
 
-    day_sum: dict[date, float] = defaultdict(float)
-    day_cnt: dict[date, int] = defaultdict(int)
+    day_vals: dict[date, list[float]] = defaultdict(list)
     for v, d in zip(vals, dts, strict=True):
-        day_sum[d] += v
-        day_cnt[d] += 1
-    day_keys = sorted(day_sum)
+        day_vals[d].append(v)
+    day_keys = sorted(day_vals)
     g = len(day_keys)
-    sums = [day_sum[d] for d in day_keys]
-    cnts = [day_cnt[d] for d in day_keys]
-    mean = sum(vals) / len(vals)
-    if g == 1:
-        return BootstrapCI(mean, mean, mean, n_boot, block_days, g)
+    sums = [math.fsum(day_vals[d]) for d in day_keys]
+    cnts = [len(day_vals[d]) for d in day_keys]
+    mean = math.fsum(sums) / len(vals)
+    # 标准不回绕移动块要求 g > block_days（至少存在 2 个不同起点），
+    # 当 block_days >= g 时拒绝输出零宽假 CI，返回 low=high=None。
+    if g <= block_days:
+        return BootstrapCI(mean, None, None, n_boot, block_days, g)
 
     rng = random.Random(seed)
+    n_starts = g - block_days + 1
     n_blocks = max(1, math.ceil(g / block_days))
     means: list[float] = []
     for _ in range(n_boot):
@@ -180,11 +183,11 @@ def moving_block_bootstrap_ci(
         count = 0
         taken = 0
         for _ in range(n_blocks):
-            start = rng.randrange(g)
+            start = rng.randrange(n_starts)
             for k in range(block_days):
                 if taken >= g:
                     break
-                idx = (start + k) % g
+                idx = start + k
                 total += sums[idx]
                 count += cnts[idx]
                 taken += 1
@@ -222,7 +225,7 @@ def nw_hac_mean_ci(
     usable_lag = min(lag, n - 1)
     for k in range(1, usable_lag + 1):
         gamma_k = sum(e[t] * e[t - k] for t in range(k, n)) / n
-        weight = 1.0 - k / (lag + 1.0)
+        weight = 1.0 - k / (usable_lag + 1.0)
         lrv += 2.0 * weight * gamma_k
     if lrv < 0.0 or not math.isfinite(lrv):
         lrv = gamma0
@@ -277,6 +280,42 @@ def holm_bonferroni(p_values: Sequence[float], *, alpha: float = 0.05) -> list[H
     return [r for r in results if r is not None]
 
 
+def _daily_influence_series(
+    values: Sequence[float], dates: Sequence[date]
+) -> tuple[list[float], float | None]:
+    """按交易日升序构造日级影响函数伪观测序列，使 NW-HAC 严格按交易日计 lag。
+
+    令每日合计 `S_d = sum_{i in d} v_i`、轮数 `n_d`、总样本 `N = sum n_d`、总体均值
+    `overall_mean = (sum S_d) / N`，日级中心化影响函数为 `e_d = S_d - n_d * overall_mean`。
+    构造伪观测 `z_d = overall_mean + (G / N) * e_d`（`G` 为交易日数）：
+    - `mean(z) == overall_mean`；
+    - 对 `z_1..z_G` 做 `lag` 阶 Bartlett NW-HAC 所得 SE 精确等于
+      `sqrt(sum(e_d^2) + 2 * sum_{k=1..L} w_k * sum(e_d * e_{d-k})) / N`，
+      与总样本量 `N` 量纲精确一致、与日内轮次顺序无关。
+    """
+    vals = _as_float_list(values)
+    dts = list(dates)
+    if len(vals) != len(dts):
+        raise ValueError(f"values({len(vals)}) 与 dates({len(dts)}) 长度不一致")
+    n = len(vals)
+    if n == 0:
+        return [], None
+    day_vals: dict[date, list[float]] = defaultdict(list)
+    for v, d in zip(vals, dts, strict=True):
+        day_vals[d].append(v)
+    day_keys = sorted(day_vals)
+    g = len(day_keys)
+    day_sums = [math.fsum(day_vals[d]) for d in day_keys]
+    day_cnts = [len(day_vals[d]) for d in day_keys]
+    overall_mean = math.fsum(day_sums) / n
+    scale = g / n
+    pseudo = [
+        overall_mean + scale * (s - c * overall_mean)
+        for s, c in zip(day_sums, day_cnts, strict=True)
+    ]
+    return pseudo, overall_mean
+
+
 def clustered_inference(
     values: Sequence[float],
     dates: Sequence[date],
@@ -287,12 +326,18 @@ def clustered_inference(
     seed: int = 0,
     alpha: float = 0.05,
 ) -> ClusteredInference:
-    """一次性产出 DEFF / n_eff / 块自助 CI / NW-HAC CI 的报告摘要。"""
+    """一次性产出 DEFF / n_eff / 块自助 CI / 按交易日聚合 NW-HAC CI 的报告摘要。"""
     eff = date_cluster_effective_n(values, dates)
     boot = moving_block_bootstrap_ci(
         values, dates, block_days=block_days, n_boot=n_boot, seed=seed, alpha=alpha
     )
-    hac = nw_hac_mean_ci(values, lag=lag, alpha=alpha)
+    daily_pseudo, overall_mean = _daily_influence_series(values, dates)
+    if not daily_pseudo:
+        hac: HacCI | None = None
+    elif len(daily_pseudo) < 2:
+        hac = HacCI(mean=overall_mean, se=None, low=None, high=None, lag=lag)
+    else:
+        hac = nw_hac_mean_ci(daily_pseudo, lag=lag, alpha=alpha)
     return ClusteredInference(
         n_rounds=eff.n_rounds,
         n_clusters=eff.n_clusters,
@@ -300,8 +345,8 @@ def clustered_inference(
         deff_date=eff.deff_date,
         n_eff=eff.n_eff,
         boot_ci=boot if eff.n_rounds else None,
-        hac_ci=hac if eff.n_rounds else None,
-        nw_se=hac.se,
+        hac_ci=hac,
+        nw_se=hac.se if hac is not None else None,
     )
 
 

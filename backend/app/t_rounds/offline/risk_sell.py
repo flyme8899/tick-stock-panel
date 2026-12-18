@@ -23,8 +23,10 @@
 
 - **下一根成交**：`fill_idx = trigger_idx + 1`，绝不取触发 bar 自己收盘；
 - **跌停锁死**：若成交 bar 的价格 `<= limit_down`（由 `app.price_limits` 精确
-  计算，传了 `prev_close_map` 即严格生效），记为 `limit_locked` **卖不出、
-  留在分母**，绝不从均值/占比里剔除；
+  计算，传了 `prev_close_map` 即严格生效），记为 `limit_locked=True`（跌停封死
+  卖不出 = 被迫持有至 14:57 基准），强制 `delta_bp = 0.0`、`avoided_drawdown_bp = 0.0`、
+  `opportunity_cost_bp = 0.0`、`delta_next_open_bp = None`；事件仍留在全样本与分母中
+  （`hit_rate` 不计命中），绝不从均值/占比里剔除；
 - **前视截断**：`assert_risk_sell_bar_lookahead` 从原始分钟帧按盘中 cutoff
   截断 → 重算特征 → 重跑评估，特征与触发 bar 之前的事件字段必须逐位一致；
   注入零延迟等反例必须抛 `RiskSellLookaheadError`；
@@ -40,6 +42,8 @@ from datetime import date, datetime, time
 from typing import Any, Final
 
 import polars as pl
+
+from app.market_time import CN_TZ
 
 from ...strategy.intraday_features import INTRADAY_FEATURES
 from .backtest import resolve_price_limits
@@ -123,6 +127,7 @@ class RiskSellResult:
     ci_bootstrap_95: tuple[float, float] | None
     ci_hac_95: tuple[float, float] | None
     next_open_mean_delta_bp: float | None
+    next_open_covered_count: int = 0
     events: tuple[RiskSellEvent, ...] = field(default=(), repr=False)
 
     def as_dict(self) -> dict[str, Any]:
@@ -147,6 +152,7 @@ class RiskSellResult:
             "ci_bootstrap_95": list(self.ci_bootstrap_95) if self.ci_bootstrap_95 else None,
             "ci_hac_95": list(self.ci_hac_95) if self.ci_hac_95 else None,
             "next_open_mean_delta_bp": self.next_open_mean_delta_bp,
+            "next_open_covered_count": self.next_open_covered_count,
         }
 
 
@@ -186,7 +192,8 @@ def _quantile(sorted_values: Sequence[float], q: float) -> float:
 
 
 def _as_naive(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+    """将带时区时间戳先换算到北京墙钟（Asia/Shanghai）再摘掉 tzinfo，避免非北京时区偏移。"""
+    return dt.astimezone(CN_TZ).replace(tzinfo=None) if dt.tzinfo is not None else dt
 
 
 def evaluate_risk_sell(
@@ -274,16 +281,24 @@ def evaluate_risk_sell(
             )
             if limit_down is not None and fill_px <= limit_down + 1e-9:
                 limit_locked = True
-        delta_bp = (fill_px - bench_px) / fill_px * 10_000.0
-        avoided = max(0.0, delta_bp)
-        opportunity = max(0.0, -delta_bp)
+        if limit_locked:
+            # 跌停封死卖不出 = 被迫持有至 14:57 基准：主终点与分解项全部归零，
+            # 不计命中（delta_bp == 0 不满足 > 0），且不计次日开盘价差（未实际卖出）。
+            delta_bp = 0.0
+            avoided = 0.0
+            opportunity = 0.0
+        else:
+            delta_bp = (fill_px - bench_px) / fill_px * 10_000.0
+            avoided = max(0.0, delta_bp)
+            opportunity = max(0.0, -delta_bp)
         next_open_px: float | None = None
         delta_next: float | None = None
         if next_open_map is not None:
             raw_next = next_open_map.get((symbol, trade_date))
             if raw_next is not None and math.isfinite(float(raw_next)) and float(raw_next) > 0:
                 next_open_px = float(raw_next)
-                delta_next = (fill_px - next_open_px) / fill_px * 10_000.0
+                if not limit_locked:
+                    delta_next = (fill_px - next_open_px) / fill_px * 10_000.0
         events.append(
             RiskSellEvent(
                 symbol=symbol,
@@ -376,6 +391,7 @@ def evaluate_risk_sell(
         ci_bootstrap_95=ci_boot,
         ci_hac_95=ci_hac,
         next_open_mean_delta_bp=(sum(next_vals) / len(next_vals)) if next_vals else None,
+        next_open_covered_count=len(next_vals),
         events=tuple(events),
     )
 
@@ -388,12 +404,17 @@ def assert_risk_sell_causal_order(
     exit_cutoff: time = RISK_SELL_EXIT_CUTOFF,
 ) -> None:
     """验证每个事件的 `fill_idx == trigger_idx + 1` 与时刻/价格对齐。"""
+    grouped_days: dict[tuple[str, date], pl.DataFrame] = {}
+    if feature_frame is not None and not feature_frame.is_empty():
+        for (sym_key, dt_key), grp in feature_frame.group_by(
+            ["symbol", "date"], maintain_order=True
+        ):
+            grouped_days[(str(sym_key), dt_key)] = grp.sort("datetime")
+
     problems: list[str] = []
     for ev in result.events:
-        day = feature_frame.filter(
-            (pl.col("symbol") == ev.symbol) & (pl.col("date") == ev.trade_date)
-        ).sort("datetime")
-        if day.is_empty():
+        day = grouped_days.get((ev.symbol, ev.trade_date))
+        if day is None or day.is_empty():
             problems.append(f"{ev.symbol} {ev.trade_date}: 特征帧无当日 bar")
             continue
         ts = [_as_naive(t) for t in day["datetime"].to_list()]

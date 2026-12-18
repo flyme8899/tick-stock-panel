@@ -42,8 +42,9 @@
 2. `expectancy_definition` —— 期望值 = (Σ completed 净价差 + Σ 盯市) / 实际开出轮次，
    分母含 `limit_locked`、不含 `skipped_quota`。与 `realized_avg_net_spread`
    （只数赢的那部分）必须分清：两个分母不同的平均数混用会得出相反结论。
-3. `limit_locked` —— 涨跌停锁死平不掉的轮次**留在分母**，不算数据问题。
-   数据来源本批次没有，显式写 `limit_lock_source: data_pending`，**不猜**。
+3. `limit_locked` —— 涨跌停锁死平不掉的轮次**留在分母**，并按 14:57 价格盯市计入
+   （同步扣减一整轮平仓成本并标注 `mtm_unattainable=True`），不算数据问题。
+   未传 `prev_close_map` 时显式写 `limit_lock_source: data_pending`，**不猜**。
 4. `cost_bp_tier` / `cost_sensitivity` —— **两套口径并存，且必须分得清**：
    - 主摘要（`groups` / `expectancy`）仍走 `design_pending` + `0.0`，即**不扣成本**。
      这是对照基准，本拍（5c）**没有**改它 —— 改了等于把主口径偷偷换成扣成本口径，
@@ -168,8 +169,9 @@ def build_report_meta(
         "expectancy_definition": EXPECTANCY_DEFINITION,
         "expectancy_is_the_only_strategy_level_number": True,
         "limit_locked_policy": (
-            "涨跌停锁死平不掉的轮次留在期望值分母里, 不计盯市, 也不算数据问题"
-            "(那是流动性问题, 数据本身是完整的)"
+            "涨跌停锁死平不掉的轮次留在期望值分母里, 并按 14:57 价格盯市计入"
+            "(成本敏感性重放时同步扣减一整轮平仓成本, 并标注 mtm_unattainable=True); "
+            "不算数据问题(那是流动性问题, 数据本身是完整的)"
         ),
         "limit_lock_source": summary.limit_lock_source,
         "cost_gate_scope": (
