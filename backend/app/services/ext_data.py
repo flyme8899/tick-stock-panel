@@ -311,7 +311,7 @@ def _ext_config_dir_signature(base: Path) -> tuple | None:
 class ExtConfigStore:
     """扩展数据配置文件读写 — 每个表独立目录 data/ext/{config_id}/config.json。"""
 
-    # 与创建端点 CreateExtReq.id 的 pattern 一致; load_all 之外的 config_id
+    # 与创建端点 create_config 的入口校验一致; load_all 之外的 config_id
     # 来自 URL path 参数, 必须先过白名单再拼路径, 防止 ../ 穿越删除。
     _VALID_ID = re.compile(r"^[a-zA-Z0-9_]+$")
 
@@ -319,7 +319,9 @@ class ExtConfigStore:
         self._base = data_dir / "ext_data"
 
     def _config_path(self, config_id: str) -> Path:
-        if not self._VALID_ID.match(config_id):
+        # 用 fullmatch: Python 的 `$` 会匹配末尾换行之前, `match("a\n")` 会误放行,
+        # 随后 mkdir 抛 OSError 变 500。fullmatch 要求整串匹配, 杜绝换行尾巴。
+        if not self._VALID_ID.fullmatch(config_id):
             raise ValueError(f"非法 config_id: {config_id!r}")
         return self._base / config_id / "config.json"
 

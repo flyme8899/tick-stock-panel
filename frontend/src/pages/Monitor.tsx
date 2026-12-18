@@ -18,6 +18,7 @@ import { LEGACY_STRATEGY_NOTIFY_EVENTS, STRATEGY_NOTIFY_EVENT_OPTIONS, strategyE
 import { boardTag } from '@/components/stock-table/primitives'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { markSeen, resetBadge, leaveMonitorPage } from '@/lib/monitorBadge'
+import { alertDeleteId, alertRowKey, isAlertConfirming } from '@/lib/alertIdentity'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
@@ -539,7 +540,7 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
 }) {
   const qc = useQueryClient()
   const navigate = useNavigate()
-  const [confirmTs, setConfirmTs] = useState<number | null>(null)
+  const [confirmId, setConfirmId] = useState<string | null>(null)
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [previewEv, setPreviewEv] = useState<AlertEvent | null>(null)
   const [memberPreview, setMemberPreview] = useState<{ symbol: string; name?: string } | null>(null)
@@ -552,22 +553,22 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['alerts'] }); setConfirmClear(false); resetBadge() },
   })
   const delMut = useMutation({
-    mutationFn: (ts: number) => api.alertDelete(ts),
+    mutationFn: (id: string) => api.alertDelete(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['alerts'] }),
   })
 
   // 点击删除: 第一次进入确认态, 第二次真删, 3 秒后自动复位
-  const handleClickDelete = (ts: number) => {
-    if (confirmTs === ts) {
+  const handleClickDelete = (id: string) => {
+    if (confirmId === id) {
       // 第二次点击 → 真删
       if (resetTimer.current) clearTimeout(resetTimer.current)
-      setConfirmTs(null)
-      delMut.mutate(ts)
+      setConfirmId(null)
+      delMut.mutate(id)
     } else {
       // 第一次点击 → 进入确认态, 3 秒后自动复位
-      setConfirmTs(ts)
+      setConfirmId(id)
       if (resetTimer.current) clearTimeout(resetTimer.current)
-      resetTimer.current = setTimeout(() => setConfirmTs(null), 3000)
+      resetTimer.current = setTimeout(() => setConfirmId(null), 3000)
     }
   }
 
@@ -618,7 +619,7 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
             const isNew = ev.ts > enterTs
             return (
               <motion.div
-                key={`${ev.ts}-${ev.symbol ?? ''}-${ev.rule_name ?? ''}`}
+                key={alertRowKey(ev)}
                 initial={isNew ? { opacity: 0, y: -8, scale: 0.98 } : { opacity: 0, y: 4 }}
                 animate={isNew ? {
                   opacity: [0, 1, 1, 0.85, 1],
@@ -839,10 +840,10 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
                   <span className="text-[10px] text-muted/60 font-mono">
                     {new Date(ev.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
                   </span>
-                  {confirmTs === ev.ts ? (
+                  {isAlertConfirming(confirmId, ev) ? (
                     // 确认态: 红色实心按钮 (原删除图标位置), 再点确认删除
                     <button
-                      onClick={() => handleClickDelete(ev.ts)}
+                      onClick={() => handleClickDelete(alertDeleteId(ev))}
                       title="再次点击确认删除"
                       className="inline-flex items-center gap-1 rounded-md bg-danger/15 px-1.5 py-0.5 text-[10px] font-medium text-danger border border-danger/30 animate-pulse cursor-pointer"
                     >
@@ -850,7 +851,7 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
                     </button>
                   ) : (
                     <button
-                      onClick={() => handleClickDelete(ev.ts)}
+                      onClick={() => handleClickDelete(alertDeleteId(ev))}
                       disabled={delMut.isPending}
                       title="删除"
                       className="rounded p-1 text-muted/0 transition-colors group-hover:text-muted/40 hover:!text-danger hover:bg-danger/10 cursor-pointer"

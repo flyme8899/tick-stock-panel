@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,18 @@ PRUNE_EVERY = 20
 
 _lock = threading.Lock()
 _write_count = 0
+# 进程启动标识: 与 ts + 单调序号组合为 uid, 进程重启后序号归零也不会与旧记录碰撞。
+_BOOT_ID = uuid.uuid4().hex[:6]
+# 告警 uid 单调序号 (受 _lock 保护): 与 ts/boot_id 组合, 同毫秒多条也不碰撞。
+_uid_seq = 0
+
+
+def _assign_uid_locked(event: dict) -> None:
+    """(调用方需持 _lock) 为尚无 uid 的事件分配全局唯一 uid。"""
+    global _uid_seq
+    if not event.get("uid"):
+        _uid_seq += 1
+        event["uid"] = f"{event.get('ts', 0)}-{_BOOT_ID}-{_uid_seq}"
 
 
 def _path(data_dir: Path) -> Path:
@@ -37,8 +50,9 @@ def _path(data_dir: Path) -> Path:
 
 def append(data_dir: Path, event: dict) -> None:
     """追加一条触发记录。event 应含 ts(毫秒)、rule_id、source 等字段。"""
-    line = json.dumps(event, ensure_ascii=False)
     with _lock:
+        _assign_uid_locked(event)
+        line = json.dumps(event, ensure_ascii=False)
         p = _path(data_dir)
         with p.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -55,6 +69,8 @@ def append_many(data_dir: Path, events: list[dict]) -> None:
     if not events:
         return
     with _lock:
+        for ev in events:
+            _assign_uid_locked(ev)
         p = _path(data_dir)
         with p.open("a", encoding="utf-8") as f:
             for ev in events:
@@ -136,18 +152,34 @@ def clear(data_dir: Path) -> int:
         return count
 
 
-def delete_one(data_dir: Path, ts: int) -> bool:
-    """删除指定 ts 的单条记录,返回是否删除成功。
+def delete_one(data_dir: Path, alert_id: str | int) -> bool:
+    """删除单条告警记录, 返回是否删除成功。
 
-    JSONL 无主键, 用 ts(毫秒时间戳) 作为标识。
-    若存在多条同 ts, 只删第一条。
+    标识优先级: 先按 `uid` 精确匹配 (同毫秒多条告警互不干扰);
+    未命中且 alert_id 为纯数字 (兼容无 uid 的历史记录 / 旧调用方) 时,
+    回退按 `ts` 毫秒时间戳删第一条无 uid 的历史记录。
     """
+    uid: str | None = None
+    ts: int | None = None
+    if isinstance(alert_id, bool):
+        return False
+    if isinstance(alert_id, int):
+        ts = alert_id
+    else:
+        raw = str(alert_id).strip()
+        if not raw:
+            return False
+        uid = raw
+        if raw.isascii() and raw.isdigit():
+            try:
+                ts = int(raw)
+            except ValueError:  # 超长数字串超过 int 位数限制: 仅按 uid 匹配, 不当 ts
+                ts = None
     with _lock:
         p = _path(data_dir)
         if not p.exists():
             return False
-        kept: list[dict] = []
-        deleted = False
+        records: list[dict] = []
         try:
             with p.open("r", encoding="utf-8") as f:
                 for line in f:
@@ -155,18 +187,26 @@ def delete_one(data_dir: Path, ts: int) -> bool:
                     if not line:
                         continue
                     try:
-                        ev = json.loads(line)
+                        records.append(json.loads(line))
                     except Exception:
                         continue
-                    if not deleted and ev.get("ts") == ts:
-                        deleted = True
-                        continue
-                    kept.append(ev)
         except Exception as e:
             logger.warning("alert_store delete_one read failed: %s", e)
             return False
-        if not deleted:
+        target_idx: int | None = None
+        if uid is not None:
+            for i, ev in enumerate(records):
+                if str(ev.get("uid") or "") == uid:
+                    target_idx = i
+                    break
+        if target_idx is None and ts is not None:
+            for i, ev in enumerate(records):
+                if ev.get("ts") == ts and not ev.get("uid"):
+                    target_idx = i
+                    break
+        if target_idx is None:
             return False
+        kept = records[:target_idx] + records[target_idx + 1:]
         try:
             with p.open("w", encoding="utf-8") as f:
                 for ev in kept:

@@ -2665,8 +2665,11 @@ class KlineRepository:
             ).sort(["symbol", "date"])
 
         for _ in range(retries):
-            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+            # 指纹必须先于读文件取: 若先读 existing 再取指纹, 另一写入者恰好在这
+            # 两步之间建好文件时, base_fp 取到的会是新文件的指纹, 锁内比对误判
+            # 「无冲突」, 只用基于旧(空)existing 的 merged 覆盖 → 丢掉对方的行。
             base_fp = self._partition_fingerprint(out)
+            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
             merged = _merge(existing)
             with self._write_lock:
                 if self._partition_fingerprint(out) != base_fp:

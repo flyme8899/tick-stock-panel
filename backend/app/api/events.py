@@ -52,11 +52,14 @@ async def event_stream(ticket: str = ""):
     if scopes is None:
         return JSONResponse(status_code=401, content={"detail": "票据无效、已使用或过期"})
 
-    q = bus.subscribe()
-
     async def gen():
+        # 订阅必须在生成器真正开始迭代后建立: 若在 return StreamingResponse 之前
+        # 就 subscribe, 响应体从未被迭代 (客户端断开/中间件拒绝) 时 finally 永不
+        # 执行, 订阅者会永久留在 bus._subscribers 里泄漏。
         allowed = ("*", *scopes)
+        q = None
         try:
+            q = bus.subscribe()
             yield sse_format({"type": "hello", "scope": "*", "data": {"scopes": scopes}, "ts": time.time()})
             last_send = time.monotonic()
             while True:
@@ -72,7 +75,8 @@ async def event_stream(ticket: str = ""):
                     yield sse_format(event)
                     last_send = time.monotonic()
         finally:
-            bus.unsubscribe(q)
+            if q is not None:
+                bus.unsubscribe(q)
 
     return StreamingResponse(
         gen(),

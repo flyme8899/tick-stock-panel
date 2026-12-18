@@ -427,7 +427,10 @@ def test_quote_service_forwards_real_strategy_id(monkeypatch, tmp_path):
     service._repo = _Repo()
     service.get_enriched_today = lambda: (_quotes(), quote_service.cn_today())
 
-    with patch.object(QuoteService, "_is_continuous_trading", return_value=True):
+    with (
+        patch.object(QuoteService, "_is_continuous_trading", return_value=True),
+        patch.object(QuoteService, "_holiday_gate", return_value=True),
+    ):
         service._evaluate_monitors(pl.DataFrame(), None)
 
     assert subscriber.pop()["alerts"][0]["strategy_id"] == "demo"

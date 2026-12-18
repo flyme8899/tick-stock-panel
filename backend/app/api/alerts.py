@@ -55,10 +55,12 @@ def clear_alerts(request: Request):
     return {"ok": True, "cleared": n}
 
 
-@router.delete("/{ts}")
-def delete_alert(ts: int, request: Request):
-    """删除单条触发记录 (按 ts 毫秒时间戳)。"""
-    deleted = alert_store.delete_one(_data_dir(request), ts)
+@router.delete("/{alert_id}")
+def delete_alert(alert_id: str, request: Request):
+    """删除单条触发记录 (优先按 uid 精确匹配, 兼容旧版整数 ts)。"""
+    if not alert_id.strip():
+        raise HTTPException(status_code=400, detail="告警标识不能为空")
+    deleted = alert_store.delete_one(_data_dir(request), alert_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="记录不存在")
     return {"ok": True}
@@ -151,8 +153,8 @@ def seed_demo_alerts(request: Request, count: int = 12, recent: bool = True):
             "change_pct": ev["change_pct"],
             "signals": ev["signals"],
             "severity": ev.get("severity", "info"),
+            **({"uid": ev["uid"]} if ev.get("uid") else {}),
         } for ev in events]
         qs.push_alerts(sse_alerts)
 
     return {"ok": True, "generated": len(events)}
-

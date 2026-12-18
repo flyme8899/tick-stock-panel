@@ -9,6 +9,7 @@ get_realtime_indices(symbols) 补拉指数 — A 股快照普遍不含指数
 from __future__ import annotations
 
 import time
+from datetime import date
 from types import SimpleNamespace
 from typing import ClassVar
 
@@ -168,6 +169,7 @@ def test_failed_index_refresh_keeps_last_known_good_cache(monkeypatch):
     _disable_record_processing_side_effects(monkeypatch, service)
     cached = service._build_index_quotes([_index_rec("000001.SH")])
     service._index_quotes_cache = cached
+    service._index_quotes_date = qs.cn_today()
     service._index_symbol_count = cached.height
 
     service._process_full_market_records(
@@ -179,6 +181,19 @@ def test_failed_index_refresh_keeps_last_known_good_cache(monkeypatch):
 
     assert service._index_symbol_count == 1
     assert service.get_index_quotes().to_dicts() == cached.to_dicts()
+
+
+def test_stale_index_cache_from_previous_day_is_discarded(monkeypatch):
+    """跨日后指数缓存仍是昨日 (拉取失败沿用) → 读侧丢弃, 不冒充当日实时。"""
+    service = qs.QuoteService()
+    service._index_quotes_cache = service._build_index_quotes([_index_rec("000001.SH")])
+    service._index_quotes_date = date(2026, 9, 17)
+    service._index_symbol_count = 1
+    monkeypatch.setattr(qs, "cn_today", lambda: date(2026, 9, 18))
+    assert service.get_index_quotes().is_empty()
+    assert service._index_quotes_cache is None
+    assert service._index_quotes_date is None
+    assert service._index_symbol_count == 0
 
 
 def test_successful_empty_index_refresh_clears_cache(monkeypatch):

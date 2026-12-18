@@ -238,6 +238,8 @@ export interface BuySellHitsResponse {
 }
 
 export interface AlertEvent {
+  /** 告警全局唯一标识 (后端落盘时分配; 老历史记录可能缺省) */
+  uid?: string
   ts: number
   rule_id?: string
   rule_name?: string
@@ -391,8 +393,8 @@ export const monitorAlertsApi = {
     return request<BuySellHitsResponse>(`/api/buy-sell-signals/hits${s ? `?${s}` : ''}`)
   },
 
-  alertDelete: (ts: number) =>
-    request<{ ok: boolean }>(`/api/alerts/${ts}`, { method: 'DELETE' }),
+  alertDelete: (id: string | number) =>
+    request<{ ok: boolean }>(`/api/alerts/${encodeURIComponent(String(id))}`, { method: 'DELETE' }),
 
   /** 生成演示触发记录 (Dev 页用) */
   alertSeed: (count = 12, recent = true) =>
