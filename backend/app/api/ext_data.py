@@ -54,7 +54,9 @@ class FieldDef(BaseModel):
 
 
 class CreateExtReq(BaseModel):
-    id: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_]+$")
+    # id 合法性在 create_config 入口统一校验并返回 400 (此处不设 pattern/长度,
+    # 避免非法 id 先被 pydantic 拦成 422)。
+    id: str = Field(...)
     label: str = Field(..., min_length=1, max_length=64)
     mode: Literal["snapshot", "timeseries"]
     fields: list[FieldDef] = Field(..., min_length=1)
@@ -521,6 +523,11 @@ async def fetch_preset_data(request: Request, config_id: str):
 @router.post("")
 def create_config(request: Request, body: CreateExtReq):
     """创建扩展数据配置。"""
+    if not body.id or len(body.id) > 64 or not ExtConfigStore._VALID_ID.fullmatch(body.id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"非法 config_id: {body.id!r}（1-64 位字母、数字、下划线）",
+        )
     store = _store(request)
     if store.get(body.id):
         raise HTTPException(400, f"配置 '{body.id}' 已存在")

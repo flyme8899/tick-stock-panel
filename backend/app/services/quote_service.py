@@ -282,6 +282,8 @@ class QuoteService:
         self._index_symbol_count: int = 0
         self._etf_symbol_count: int = 0
         self._index_quotes_cache: pl.DataFrame | None = None
+        # 指数缓存所属交易日: 跨日后若本轮指数拉取失败, 不得沿用昨日缓存冒充实时
+        self._index_quotes_date: date | None = None
         self._intraday_signal_evaluator = IntradaySignalEvaluator()
         self._intraday_signal_bucket: dict[str, str] = {}
         # 分时标的池超限告警去重键: (asset_type, total, limit, kept)
@@ -579,7 +581,14 @@ class QuoteService:
     def get_index_quotes(self, symbols: list[str] | None = None) -> pl.DataFrame:
         """返回实时指数行情缓存。不会触发 TickFlow 请求。"""
         with self._lock:
-            df = self._index_quotes_cache.clone() if self._index_quotes_cache is not None else pl.DataFrame()
+            cache = getattr(self, "_index_quotes_cache", None)
+            if cache is not None and getattr(self, "_index_quotes_date", None) != cn_today():
+                # 跨日陈旧缓存 (例如昨日指数拉取失败后残留) 不得再当今日实时行情消费
+                self._index_quotes_cache = None
+                self._index_quotes_date = None
+                self._index_symbol_count = 0
+                cache = None
+            df = cache.clone() if cache is not None else pl.DataFrame()
         if df.is_empty():
             return df
         if symbols:
@@ -915,8 +924,16 @@ class QuoteService:
             if replace_index_cache:
                 self._index_symbol_count = len(index_records)
                 self._index_quotes_cache = self._build_index_quotes(index_records)
+                self._index_quotes_date = cn_today()
             else:
-                logger.info("指数本轮获取失败,沿用上轮缓存: %d 只", self._index_symbol_count)
+                if getattr(self, "_index_quotes_date", None) != cn_today():
+                    # 上轮缓存已跨日: 不是当日行情, 丢弃而不是继续沿用
+                    self._index_symbol_count = 0
+                    self._index_quotes_cache = None
+                    self._index_quotes_date = None
+                    logger.info("指数本轮获取失败,上轮缓存已跨日,丢弃不复用")
+                else:
+                    logger.info("指数本轮获取失败,沿用上轮缓存: %d 只", self._index_symbol_count)
 
         _persist_last_fetch(fetched_at)
         logger.info("行情刷新: %d 只股票, %d 只ETF, %d 只指数, 耗时 %.0fms", len(stock_records), len(etf_records), len(index_records), fetch_ms)
@@ -1172,7 +1189,7 @@ class QuoteService:
         from app.services import trading_day
 
         holiday = trading_day.is_trading_day() is False
-        if holiday != self._holiday_active:
+        if holiday != getattr(self, "_holiday_active", False):
             self._holiday_active = holiday
             if holiday:
                 logger.info("交易日探针判定休市, 行情轮询暂停 (30 分钟复探)")
@@ -1203,7 +1220,7 @@ class QuoteService:
 
         比 _is_trading_hours 严格: 排除 9:15-9:30 集合竞价(指示价, 非成交价)、
         午间与 15:00 后收盘缓冲。监控评估只在此窗口进行, 不对竞价/收盘后的陈旧价告警。
-        (节假日由 _evaluate_monitors 里的「快照日期=当日」新鲜度判据兜底, 无需交易日历。)
+        (节假日另由 _evaluate_monitors 入口的交易日探针守卫 _holiday_gate 拦截。)
         """
         now = cn_now()
         t = now.time()
@@ -1229,19 +1246,27 @@ class QuoteService:
             # 基于这些非连续竞价价格。
             if not self._is_continuous_trading():
                 return
+            # 交易日探针守卫: 工作日法定休市时跳过实时行情/板块/异动评估 ——
+            # 「快照日期=当日」兜底覆盖不到板块轮 (指数缓存) 与异动轮 (历史快照)。
+            # 纯日历 date 提醒不依赖行情, 仍按既有逻辑评估。
+            trading_open = self._holiday_gate()
+            if not trading_open:
+                logger.debug("交易日探针判定休市, 跳过实时行情/板块/异动评估")
             # DSA 价位只看本轮原始快照里有线的代码。推送不在这条线程上发。
-            try:
-                from app.custom.dsa.sniper_alerts import observe_frame
+            if trading_open:
+                try:
+                    from app.custom.dsa.sniper_alerts import observe_frame
 
-                observe_frame(daily_df, references=quote_extra)
-            except Exception:  # noqa: BLE001
-                logger.warning("DSA 价位提醒评估失败", exc_info=True)
+                    observe_frame(daily_df, references=quote_extra)
+                except Exception:  # noqa: BLE001
+                    logger.warning("DSA 价位提醒评估失败", exc_info=True)
             # 获取 enriched 数据 (刚算好的)
             enriched_today, enriched_date = self.get_enriched_today()
-            # 股票快照就绪 = 非空 + 日期为当日。未就绪时仅跳过股票轮,
+            # 股票快照就绪 = 非空 + 日期为当日 + 交易日探针放行。未就绪时仅跳过股票轮,
             # ETF/指数轮有各自的空表+日期守卫, 不受影响 (纯指数行情/自选场景可独立评估)。
-            stock_ready = (not enriched_today.is_empty()) and (enriched_date == cn_today())
-            if not stock_ready:
+            snapshot_ready = (not enriched_today.is_empty()) and (enriched_date == cn_today())
+            stock_ready = trading_open and snapshot_ready
+            if not snapshot_ready:
                 logger.debug("股票快照未就绪(空=%s, 日期=%s), 跳过股票轮",
                              enriched_today.is_empty(), enriched_date)
 
@@ -1273,15 +1298,19 @@ class QuoteService:
                         rule_events = engine.evaluate(eval_df, asset_type="stock")
                         if engine.consume_strategy_result_updates():
                             self.notify_strategy_results_updated()
-                    if engine.has_rule_type("sector"):
+                    # 板块轮同样需要当日快照 (stock_ready): 未就绪时指数缓存可能仍是
+                    # 昨日收盘价, 评估会发出 bar_state=intraday_forming 的虚假告警。
+                    if engine.has_rule_type("sector") and stock_ready:
                         rule_events += engine.evaluate_sectors(
-                            enriched_today if stock_ready else pl.DataFrame(),
+                            enriched_today,
                             self.get_index_quotes(),
                         )
                     # 异动边缘规则轮: 快照 (enriched 偏离列 + 实时叠加) 由
                     # abnormal_moves.build_overview 统一构建, 引擎只做边缘触发判定。
                     # 30s 限频 —— 快照历史部分 60s 缓存, 无需跟行情轮询同频重算。
-                    if engine.has_rule_type("abnormal") and self._repo is not None:
+                    # 异动轮: 同样只在当日股票快照就绪时评估 (build_overview 读历史
+                    # enriched 快照, stock_ready=False 时是昨日数据)。
+                    if engine.has_rule_type("abnormal") and self._repo is not None and stock_ready:
                         _now_ts = time.time()
                         if _now_ts - self._abnormal_last_eval >= 30.0:
                             self._abnormal_last_eval = _now_ts
@@ -1311,7 +1340,7 @@ class QuoteService:
                     # flush 焐热; 未焐热说明无 ETF 实时数据, 跳过本轮 ETF 评估)。
                     # 日期守卫同指数轮: 自选/选股等页面会把磁盘上一交易日的 ETF 快照读进缓存,
                     # ETF 实时拉取关闭 (默认) 或休市时它不会被当日数据替换, 不得当作当日评估。
-                    if engine.has_asset_rules("etf") and self._repo is not None:
+                    if trading_open and engine.has_asset_rules("etf") and self._repo is not None:
                         checkpoint = _checkpoint_monitor_state(engine)
                         try:
                             etf_enriched, etf_date = self._repo.get_enriched_latest_asset("etf", refresh=False)
@@ -1326,7 +1355,7 @@ class QuoteService:
                     # 指数规则轮: 复刻 ETF 轮。快照由指数实时 flush 焐热;
                     # refresh=False 冷缓存不同步重算; 显式日期守卫防陈旧 parquet 误告警
                     # (与 ETF 轮同口径)。
-                    if engine.has_asset_rules("index") and self._repo is not None:
+                    if trading_open and engine.has_asset_rules("index") and self._repo is not None:
                         checkpoint = _checkpoint_monitor_state(engine)
                         try:
                             index_enriched, index_date = self._repo.get_enriched_latest_asset("index", refresh=False)
@@ -1393,7 +1422,7 @@ class QuoteService:
                                 "abnormal_window", "abnormal_value", "abnormal_threshold",
                                 "abnormal_closeness", "volume_delta", "volume_delta_span",
                                 "volume_delta_amount",
-                                "bar_state", "evidence_class",
+                                "bar_state", "evidence_class", "uid",
                             ):
                                 if key in ev:
                                     alert[key] = ev[key]
@@ -1444,12 +1473,12 @@ class QuoteService:
                     # 语音 (前端按 source 拼文案) / 系统通知 / alert_store 留痕 /
                     # Webhook。全部静默降级。
                     if paper_events:
-                        self._broadcast_alerts(paper_events)
                         try:
                             from app.services import alert_store
                             alert_store.append_many(data_dir, paper_events)
                         except Exception as e:  # noqa: BLE001
                             logger.warning("模拟盘成交留痕失败: %s", e)
+                        self._broadcast_alerts(paper_events)
                         self._maybe_send_system_notifications(paper_events)
                         self._maybe_send_paper_webhook(paper_events)
                 except Exception as e:

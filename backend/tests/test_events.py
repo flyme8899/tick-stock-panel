@@ -154,3 +154,31 @@ async def test_event_stream_rejects_bad_ticket():
     assert response.status_code == 401
     response = await events_api.event_stream(ticket="")
     assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_event_stream_does_not_subscribe_when_body_not_iterated():
+    """拿到 StreamingResponse 后不迭代直接丢弃: 不得在总线留下订阅者 (P2-3)。"""
+    from app.api import events as events_api
+
+    before = len(bus._subscribers)
+    ticket, _ = event_tickets.issue(["read:analysis"])
+    response = await events_api.event_stream(ticket=ticket)
+    assert len(bus._subscribers) == before
+    await response.body_iterator.aclose()
+    assert len(bus._subscribers) == before
+
+
+@pytest.mark.asyncio
+async def test_event_stream_unsubscribes_after_iteration_and_close():
+    from app.api import events as events_api
+
+    before = len(bus._subscribers)
+    ticket, _ = event_tickets.issue(["read:analysis"])
+    response = await events_api.event_stream(ticket=ticket)
+    agen = response.body_iterator
+    hello = await asyncio.wait_for(agen.__anext__(), timeout=3)
+    assert "event: hello" in hello
+    assert len(bus._subscribers) == before + 1
+    await agen.aclose()
+    assert len(bus._subscribers) == before

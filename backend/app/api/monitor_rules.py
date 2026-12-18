@@ -822,6 +822,7 @@ def trigger_ladder(request: Request):
             "signals": ev["signals"], "severity": ev["severity"],
             "conditions": ev["conditions"], "logic": ev["logic"],
             "bar_state": ev["bar_state"], "evidence_class": ev["evidence_class"],
+            **({"uid": ev["uid"]} if ev.get("uid") else {}),
         } for ev in rule_events]
         try:
             quote_svc.push_alerts(sse_alerts)

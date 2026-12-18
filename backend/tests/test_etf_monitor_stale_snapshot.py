@@ -54,6 +54,7 @@ def _run(etf_date: date) -> list[dict]:
     broadcast: list[dict] = []
     with (
         patch.object(QuoteService, "_is_continuous_trading", return_value=True),
+        patch.object(QuoteService, "_holiday_gate", return_value=True),
         patch.object(QuoteService, "get_enriched_today", return_value=(pl.DataFrame(), None)),
         patch.object(QuoteService, "_inject_intraday_signals", side_effect=lambda df, e, at: df),
         patch.object(QuoteService, "_enrich_alerts_ext", lambda self, alerts: None),
