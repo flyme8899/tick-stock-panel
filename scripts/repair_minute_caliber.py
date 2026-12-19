@@ -2,7 +2,11 @@
 """离线幂等修复历史分钟K口径 (qfq-as-of-cutoff → raw) 的 CLI.
 
 默认 --dry-run: 零写盘, 仅逐日跑口径交叉校验并输出 JSON 报告 (stdout 与可选
---report)。显式 --apply --backup-dir <dir> 才改写分区:
+--report)。显式 --apply --backup-dir <dir> 才改写分区; --apply 默认先对目标
+范围所有分区做只读分类预检 (all-or-nothing pre-flight gate), 只要存在任意
+mixed_or_unknown / failed 日即拒绝改写任何分区 (0 写盘、打印阻断清单、非零退出),
+除非操作者显式传 --allow-skip-unknown (即便显式放行, 存在 mixed_or_unknown 或
+非全库扫描时也绝不创建全局 .raw_basis):
 
   - qfq_as_of_cutoff: 先备份原 part.parquet 到 <backup-dir>/date=YYYY-MM-DD/
     并在 manifest.json 原子记录 size/rows/SHA-256; 校验 amount 为原始口径后
@@ -10,8 +14,9 @@
     写临时文件 → 重读校验 schema/行数/OHLC 对日K匹配 → os.replace 原子替换 →
     写 basis=raw sidecar。
   - raw / raw_missing_close_auction: 已属原始口径 (含 688498 缺 15:00 收盘竞价
-    形态, last_close/daily_close=1.0115 但 OHL 与日K原始一致) → 跳过不缩放,
-    仅写 basis=raw sidecar。
+    形态, last_close/daily_close=1.0115 但 OHL 与日K原始一致; 以及日线 high/low
+    被竞价刷新但分钟价格完全落在日线区间内的物理包含形态) → 跳过不缩放, 仅写
+    basis=raw sidecar。
   - mixed_or_unknown: 拒绝写入 (报告标红), 不创建全局 .raw_basis。
 
 仅当全库扫描 (未传 --start/--end) 且 100% 扫描分区均通过校验、
@@ -177,6 +182,9 @@ def _classify_day(
     daily_dir: Path,
     factors: pl.DataFrame | None,
     cutoff: date | None,
+    *,
+    max_missing_daily_ratio: float = minute_caliber.DEFAULT_MAX_MISSING_DAILY_RATIO,
+    max_unknown_ratio: float = minute_caliber.DEFAULT_MAX_UNKNOWN_RATIO,
 ) -> dict:
     record: dict[str, Any] = {"date": day.isoformat(), "rows": None}
     try:
@@ -204,13 +212,21 @@ def _classify_day(
         scales = minute_caliber.build_scale_map_from_factors(factors, day, cutoff=cutoff)
     result = minute_caliber.audit_minute_day_vs_daily(
         df, daily_df, day, adj_scale_map=scales if scales else {},
+        max_missing_daily_ratio=max_missing_daily_ratio,
+        max_unknown_ratio=max_unknown_ratio,
     )
     record.update({
         "classification": result["classification"],
         "reason": result.get("reason"),
         "missing_daily": result.get("missing_daily", 0),
+        "missing_daily_ratio": result.get("missing_daily_ratio", 0.0),
+        "missing_daily_sample": result.get("missing_daily_sample", []),
         "suspended_zero_vol_count": result.get("suspended_zero_vol_count", 0),
         "unknown_symbols": result.get("unknown", 0),
+        "unknown_anchored": result.get("unknown_anchored", 0),
+        "unknown_ratio": result.get("unknown_ratio", 0.0),
+        "unknown_sample": result.get("unknown_sample", []),
+        "physical_containment": result.get("physical_containment", 0),
         "matched_raw": result.get("matched_raw", 0),
         "matched_raw_missing_close_auction": result.get("matched_raw_missing_close_auction", 0),
         "matched_qfq": result.get("matched_qfq", 0),
@@ -227,6 +243,19 @@ def _classify_day(
 
 def _public_record(record: dict) -> dict:
     return {k: v for k, v in record.items() if not k.startswith("_")}
+
+
+def _classify_kwargs(args) -> dict:
+    return {
+        "max_missing_daily_ratio": float(getattr(
+            args, "max_missing_daily_ratio",
+            minute_caliber.DEFAULT_MAX_MISSING_DAILY_RATIO,
+        )),
+        "max_unknown_ratio": float(getattr(
+            args, "max_unknown_ratio",
+            minute_caliber.DEFAULT_MAX_UNKNOWN_RATIO,
+        )),
+    }
 
 
 def _empty_counts() -> dict[str, int]:
@@ -286,6 +315,39 @@ def _invalid_apply_args(args, minute_dir: Path) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------- preflight
+
+def _preflight_apply(
+    partitions: list[tuple[date, Path]],
+    daily_dir: Path,
+    factors: pl.DataFrame | None,
+    cutoff: date | None,
+    classify_kwargs: dict,
+) -> tuple[dict[str, int], list[dict]]:
+    """--apply 前的只读全量分类预检 (零写盘), 返回 (计数, 阻断日清单)。"""
+    counts = _empty_counts()
+    blocked: list[dict] = []
+    for day, part in partitions:
+        counts["partitions"] += 1
+        rec = _classify_day(
+            day, part, daily_dir, factors, cutoff, **classify_kwargs,
+        )
+        if rec.get("error"):
+            counts["failed"] += 1
+            item = _public_record(rec)
+            item["blocked_reason"] = "failed"
+            blocked.append(item)
+            continue
+        classification = rec["classification"]
+        _bump_count(counts, classification)
+        if classification == minute_caliber.CLASS_MIXED_OR_UNKNOWN:
+            item = _public_record(rec)
+            item["blocked_reason"] = rec.get("reason") or "mixed_or_unknown"
+            blocked.append(item)
+        rec.clear()
+    return counts, blocked
+
+
 # ---------------------------------------------------------------- apply
 
 def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | None,
@@ -295,6 +357,8 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
     marker = minute_dir / ".raw_basis"
     raw_basis_existed = marker.exists()
     is_full_scan = args.start is None and args.end is None
+    classify_kwargs = _classify_kwargs(args)
+    allow_skip_unknown = bool(getattr(args, "allow_skip_unknown", False))
     counts = _empty_counts()
     days_out: list[dict] = []
     anomalies: list[dict] = []
@@ -307,6 +371,7 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
         "daily_dir": str(daily_dir),
         "cutoff": cutoff.isoformat() if cutoff else None,
         "full_scan": is_full_scan,
+        "allow_skip_unknown": allow_skip_unknown,
         "raw_basis_existed_before": raw_basis_existed,
         "created_raw_basis": False,
         "days": {},
@@ -316,7 +381,9 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
 
     for day, part in partitions:
         counts["partitions"] += 1
-        rec = _classify_day(day, part, daily_dir, factors, cutoff)
+        rec = _classify_day(
+            day, part, daily_dir, factors, cutoff, **classify_kwargs,
+        )
         day_s = day.isoformat()
         if rec.get("error"):
             counts["failed"] += 1
@@ -443,7 +510,9 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
     verify_failures = 0
     verify_days: list[dict] = []
     for day, part in partitions:
-        vrec = _classify_day(day, part, daily_dir, factors, cutoff)
+        vrec = _classify_day(
+            day, part, daily_dir, factors, cutoff, **classify_kwargs,
+        )
         passed = (
             not vrec.get("error")
             and vrec.get("classification") in (
@@ -486,6 +555,8 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
         "daily_dir": str(daily_dir),
         "cutoff": cutoff.isoformat() if cutoff else None,
         "full_scan": is_full_scan,
+        "blocked": False,
+        "allow_skip_unknown": allow_skip_unknown,
         "backup_dir": str(backup_root),
         "counts": counts,
         "raw_basis_existed_before": raw_basis_existed,
@@ -506,13 +577,16 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
 def _run_scan(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | None,
               cutoff: date | None, partitions: list[tuple[date, Path]], *, verify_only: bool
               ) -> tuple[int, dict]:
+    classify_kwargs = _classify_kwargs(args)
     counts = _empty_counts()
     days_out: list[dict] = []
     anomalies: list[dict] = []
     ok = bool(partitions)
     for day, part in partitions:
         counts["partitions"] += 1
-        rec = _classify_day(day, part, daily_dir, factors, cutoff)
+        rec = _classify_day(
+            day, part, daily_dir, factors, cutoff, **classify_kwargs,
+        )
         if rec.get("error"):
             counts["failed"] += 1
             rec["action"] = "verify_fail" if verify_only else "failed"
@@ -686,7 +760,22 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="前复权 as-of 截止日 YYYY-MM-DD (scale_T = total_T / cum_D)")
     p.add_argument("--dry-run", action="store_true", help="只读试算 (默认模式)")
     p.add_argument("--apply", action="store_true", help="执行改写 (需 --backup-dir)")
+    p.add_argument(
+        "--allow-skip-unknown", action="store_true",
+        help="--apply 时显式允许跳过 mixed_or_unknown 分区 (默认任一分区未通过只读"
+             "预检即拒绝改写任何分区); 即便显式放行也绝不创建全局 .raw_basis",
+    )
     p.add_argument("--backup-dir", default=None, help="--apply 的备份目录 (不能位于 minute-dir 内)")
+    p.add_argument(
+        "--max-missing-daily-ratio", type=float,
+        default=minute_caliber.DEFAULT_MAX_MISSING_DAILY_RATIO,
+        help="缺日K锚点标的占分钟标的最大比例 (默认 0.01 = 1%%)",
+    )
+    p.add_argument(
+        "--max-unknown-ratio", type=float,
+        default=minute_caliber.DEFAULT_MAX_UNKNOWN_RATIO,
+        help="有锚点标的中未知口径占比上限 (默认 0.005 = 0.5%%)",
+    )
     p.add_argument("--verify-only", action="store_true", help="只读复核当前口径")
     p.add_argument("--rollback", default=None, metavar="BACKUP_DIR",
                    help="按备份 manifest 原子回滚")
@@ -731,6 +820,14 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"日期格式非法 (需 YYYY-MM-DD): {e}", file=sys.stderr)
         return 2
+    for name in ("max_missing_daily_ratio", "max_unknown_ratio"):
+        value = float(getattr(args, name))
+        if not (0.0 <= value <= 1.0):
+            print(
+                f"--{name.replace('_', '-')} 必须在 [0, 1] 内: {value}",
+                file=sys.stderr,
+            )
+            return 2
     partitions = _partition_days(minute_dir, start, end)
 
     if args.apply:
@@ -740,6 +837,50 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     factors = _load_factors(Path(args.adj_file) if args.adj_file else None, minute_dir)
+
+    if args.apply and not args.allow_skip_unknown:
+        pre_counts, blocked = _preflight_apply(
+            partitions, daily_dir, factors, cutoff, _classify_kwargs(args),
+        )
+        if blocked:
+            for item in blocked:
+                print(
+                    f"[BLOCK] {item.get('date')} "
+                    f"classification={item.get('classification')} "
+                    f"reason={item.get('blocked_reason')} "
+                    f"missing_daily_ratio={item.get('missing_daily_ratio')} "
+                    f"unknown_ratio={item.get('unknown_ratio')} "
+                    f"missing_daily_sample={item.get('missing_daily_sample')} "
+                    f"unknown_sample={item.get('unknown_sample')}",
+                    file=sys.stderr,
+                )
+            print(
+                f"[BLOCK] --apply 前置拦截: {len(blocked)} 个分区未通过只读分类预检, "
+                "拒绝改写任何分区 (零写盘); 如确认仅跳过这些分区可显式加 "
+                "--allow-skip-unknown",
+                file=sys.stderr,
+            )
+            payload = {
+                "mode": "apply",
+                "generated_at": _now_iso(),
+                "minute_dir": str(minute_dir),
+                "daily_dir": str(daily_dir),
+                "cutoff": cutoff.isoformat() if cutoff else None,
+                "full_scan": args.start is None and args.end is None,
+                "backup_dir": str(Path(args.backup_dir)),
+                "blocked": True,
+                "ok": False,
+                "allow_skip_unknown": False,
+                "created_raw_basis": False,
+                "counts": pre_counts,
+                "blocking_days": blocked,
+                "errors": [],
+                "days": [],
+                "anomalies": blocked,
+            }
+            _write_report(args, payload)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 2
 
     if args.apply:
         rc, payload = _run_apply(

@@ -204,6 +204,12 @@ def test_cli_default_dry_run_touches_nothing_and_reports_anomalies(tmp_path):
     assert by_day[AUCTION_DAY.isoformat()]["action"] == "skip_already_raw"
     assert by_day[UNKNOWN_DAY.isoformat()]["classification"] == "mixed_or_unknown"
     assert by_day[UNKNOWN_DAY.isoformat()]["action"] == "refuse_unknown"
+    unknown_rec = by_day[UNKNOWN_DAY.isoformat()]
+    assert unknown_rec["unknown_ratio"] == pytest.approx(1.0)
+    assert unknown_rec["unknown_sample"] == [AA]
+    assert unknown_rec["missing_daily_ratio"] == 0.0
+    assert unknown_rec["missing_daily_sample"] == []
+    assert unknown_rec["physical_containment"] == 0
     assert payload["counts"]["mixed_or_unknown"] == 1
     assert payload["anomalies"]
     assert payload["created_raw_basis"] is False
@@ -238,12 +244,14 @@ def test_cli_apply_refuses_unknown_and_rollback_restores_bytes(tmp_path):
 
     report = tmp_path / "apply_report.json"
     rc = repair_cli.main([
-        *_base_args(ds), "--apply", "--backup-dir", str(backup), "--report", str(report),
+        *_base_args(ds), "--apply", "--allow-skip-unknown",
+        "--backup-dir", str(backup), "--report", str(report),
     ])
     assert rc == 1  # 存在 mixed_or_unknown → 未完全收敛
     payload = json.loads(report.read_text(encoding="utf-8"))
     assert payload["mode"] == "apply"
     assert payload["ok"] is False
+    assert payload["allow_skip_unknown"] is True
     assert payload["created_raw_basis"] is False
     assert not (ds["minute_dir"] / ".raw_basis").exists()
     counts = payload["counts"]
@@ -486,3 +494,193 @@ def test_cli_apply_fsyncs_partition_tmp_before_replace(tmp_path, monkeypatch):
     ])
     assert rc == 0
     assert any(Path(p).name.endswith(".parquet.tmp") for p in synced)
+
+
+# ================================================================
+# PR-M3: --apply 默认全量前置拦截 + 有界缺锚点/离群闭环
+# ================================================================
+
+def test_cli_apply_preflight_blocks_all_writes_on_unknown_by_default(tmp_path, capsys):
+    """默认 --apply 遇任一 mixed_or_unknown 日 → 0 写盘 (不建备份/manifest/标记)。"""
+    ds = _setup_dataset(tmp_path, with_unknown=True)
+    backup = tmp_path / "blocked_backup"
+    report = tmp_path / "blocked_report.json"
+    before_min = _snapshot(ds["minute_dir"])
+    before_daily = _snapshot(ds["daily_dir"])
+    before_adj = _snapshot(ds["adj_dir"])
+    original_qfq = _sha(ds["qfq_part"])
+    capsys.readouterr()
+
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(backup),
+        "--report", str(report),
+    ])
+
+    assert rc != 0
+    assert _snapshot(ds["minute_dir"]) == before_min
+    assert _snapshot(ds["daily_dir"]) == before_daily
+    assert _snapshot(ds["adj_dir"]) == before_adj
+    assert _sha(ds["qfq_part"]) == original_qfq
+    assert not backup.exists()
+    assert not (ds["minute_dir"] / ".raw_basis").exists()
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["mode"] == "apply"
+    assert payload["blocked"] is True
+    assert payload["ok"] is False
+    assert payload["counts"]["converted"] == 0
+    assert payload["counts"]["mixed_or_unknown"] == 1
+    assert [b["date"] for b in payload["blocking_days"]] == [UNKNOWN_DAY.isoformat()]
+    blocked = payload["blocking_days"][0]
+    assert blocked["classification"] == "mixed_or_unknown"
+    assert blocked["unknown_ratio"] == pytest.approx(1.0)
+    assert blocked["unknown_sample"] == [AA]
+    captured = capsys.readouterr()
+    assert "[BLOCK]" in captured.err
+    assert UNKNOWN_DAY.isoformat() in captured.err
+
+
+def test_cli_apply_allow_skip_unknown_never_creates_raw_basis(tmp_path, capsys):
+    """显式 --allow-skip-unknown 放行已知日, 但存在 mixed_or_unknown 绝不建全局标记。"""
+    ds = _setup_dataset(tmp_path, with_unknown=True)
+    backup = tmp_path / "allow_backup"
+    report = tmp_path / "allow_report.json"
+    original_unknown = _sha(ds["unknown_part"])
+    original_qfq = _sha(ds["qfq_part"])
+
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--allow-skip-unknown",
+        "--backup-dir", str(backup), "--report", str(report),
+    ])
+
+    assert rc != 0  # 仍有未收敛日
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["ok"] is False
+    assert payload["allow_skip_unknown"] is True
+    assert payload["blocked"] is False
+    assert payload["created_raw_basis"] is False
+    assert not (ds["minute_dir"] / ".raw_basis").exists()
+    assert payload["counts"]["converted"] == 1
+    assert payload["counts"]["mixed_or_unknown"] == 1
+    assert _sha(ds["unknown_part"]) == original_unknown
+    assert _sha(ds["qfq_part"]) != original_qfq
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["created_raw_basis"] is False
+    assert manifest["allow_skip_unknown"] is True
+
+
+def _bounded_dataset(tmp_path: Path, total: int = 500) -> dict:
+    """500 只: 1 只缺日K锚点 (0.2%) + 2 只脏因子 (0.4%) + 497 只 qfq。"""
+    minute_dir = tmp_path / "kline_minute"
+    daily_dir = tmp_path / "kline_daily"
+    adj_dir = tmp_path / "adj_factor"
+    adj_dir.mkdir(parents=True)
+    symbols = [f"6{i:05d}.SH" for i in range(total)]
+    missing, dirty = symbols[0], symbols[1:3]
+
+    minute_rows: list[tuple] = []
+    daily_rows: list[dict] = []
+    factor_rows: list[tuple] = []
+    for s in symbols:
+        if s == missing:
+            minute_rows.extend(_bounded_minute_rows(QFQ_DAY, s, 12.34, 12.6, 12.1, 12.5, 1_000_000.0))
+            continue
+        factor_rows.append((s, EX_DATE, EX_FACTOR))
+        daily_rows.append({
+            "symbol": s, "open": 10.0, "high": 10.5, "low": 9.8,
+            "close": 10.0, "volume": 200.0, "amount": 1_000_000.0,
+        })
+        k = 0.7 if s in dirty else 1.0 / EX_FACTOR  # 0.7: 既非 raw 也非 qfq
+        minute_rows.extend(_bounded_minute_rows(
+            QFQ_DAY, s, 10.0 * k, 10.5 * k, 9.8 * k, 10.0 * k, 1_000_000.0,
+        ))
+
+    _write_part(minute_dir, QFQ_DAY, _bounded_minute_frame(minute_rows))
+    _write_part(daily_dir, QFQ_DAY, _bounded_daily(daily_rows))
+    pl.DataFrame(
+        {
+            "symbol": [r[0] for r in factor_rows],
+            "trade_date": [r[1] for r in factor_rows],
+            "ex_factor": [r[2] for r in factor_rows],
+        },
+        schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
+    ).write_parquet(adj_dir / "all.parquet")
+    return {
+        "minute_dir": minute_dir, "daily_dir": daily_dir, "adj_dir": adj_dir,
+        "qfq_part": minute_dir / f"date={QFQ_DAY.isoformat()}" / "part.parquet",
+        "missing": missing, "dirty": dirty,
+    }
+
+
+def _bounded_minute_rows(day: date, symbol: str, o: float, h: float, low_: float, c: float,
+                         amount: float) -> list[tuple]:
+    return [
+        (symbol, datetime(day.year, day.month, day.day, 9, 31), o, h, low_, c, 100.0, amount * 0.4),
+        (symbol, datetime(day.year, day.month, day.day, 14, 57), o, h, low_, c, 100.0, amount * 0.6),
+    ]
+
+
+def _bounded_minute_frame(rows: list[tuple]) -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": [r[0] for r in rows],
+        "datetime": [r[1] for r in rows],
+        "open": [r[2] for r in rows],
+        "high": [r[3] for r in rows],
+        "low": [r[4] for r in rows],
+        "close": [r[5] for r in rows],
+        "volume": [r[6] for r in rows],
+        "amount": [r[7] for r in rows],
+    })
+
+
+def test_cli_bounded_tolerance_apply_and_verify_closure(tmp_path):
+    """轻微缺锚点+离群日: 可配置阈值生效, apply 成功换算且 verify-only 闭环通过。"""
+    ds = _bounded_dataset(tmp_path)
+    # 收紧 unknown 阈值 → 该日被拦截 (dry-run 报告体现)
+    tight = tmp_path / "tight.json"
+    rc = repair_cli.main([
+        *_base_args(ds), "--max-unknown-ratio", "0.001", "--report", str(tight),
+    ])
+    assert rc == 0  # dry-run 的 ok 仅看 failed
+    tpayload = json.loads(tight.read_text(encoding="utf-8"))
+    tday = tpayload["days"][0]
+    assert tday["classification"] == "mixed_or_unknown"
+
+    # 默认阈值: qfq 通过并转换; 缺锚点标的按 scale=1.0 保持不变
+    backup = tmp_path / "bounded_backup"
+    report = tmp_path / "bounded_apply.json"
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(backup),
+        "--report", str(report),
+    ])
+    assert rc == 0
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert payload["created_raw_basis"] is True
+    assert payload["counts"]["converted"] == 1
+    assert (ds["minute_dir"] / ".raw_basis").exists()
+    stored = pl.read_parquet(ds["qfq_part"])
+    good_close = stored.filter(pl.col("symbol") == "600003.SH")["close"].to_list()
+    assert good_close[-1] == pytest.approx(10.0)
+    missing_rows = stored.filter(pl.col("symbol") == ds["missing"])
+    assert missing_rows["close"][-1] == pytest.approx(12.5)  # scale=1.0 不变
+    dirty_rows = stored.filter(pl.col("symbol") == ds["dirty"][0])
+    assert dirty_rows["close"][-1] == pytest.approx(10.0 * 0.7 * EX_FACTOR)
+
+    # 转换后 --verify-only 复核闭环通过且零写盘
+    before = _snapshot(ds["minute_dir"])
+    rc_v = repair_cli.main([*_base_args(ds), "--verify-only"])
+    assert rc_v == 0
+    assert _snapshot(ds["minute_dir"]) == before
+
+
+def _bounded_daily(rows: list[dict]) -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": [r["symbol"] for r in rows],
+        "date": [QFQ_DAY] * len(rows),
+        "open": [r.get("open", 10.0) for r in rows],
+        "high": [r.get("high", 10.5) for r in rows],
+        "low": [r.get("low", 9.8) for r in rows],
+        "close": [r.get("close", 10.0) for r in rows],
+        "volume": [r.get("volume", 200.0) for r in rows],
+        "amount": [r.get("amount", 1_000_000.0) for r in rows],
+    })
