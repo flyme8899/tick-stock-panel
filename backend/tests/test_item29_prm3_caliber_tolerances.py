@@ -363,8 +363,32 @@ def test_partial_day_amount_ratio_369_rejected():
         _minute_frame(rows), _daily_frame(daily_rows), DAY,
     )
     assert result["classification"] == "mixed_or_unknown"
-    assert result["reason"] == "amount_ratio_out_of_range"
+    # 0.369 低于单标的物理包含下界 → 全部归为未知口径 (中位仍为 0.369)
+    assert result["reason"] == "symbol_caliber_mismatch"
+    assert result["unknown_ratio"] == pytest.approx(1.0)
     assert result["amount_ratio_median"] == pytest.approx(0.369, abs=1e-4)
+
+
+def test_median_amount_ratio_below_close_auction_range_rejected():
+    """全部标的成交额比 0.85: 通过单标的下界 (>=0.80) 但日级中位低于 0.94 区间。"""
+    symbols = [_sym(i) for i in range(100)]
+    rows = []
+    daily_rows = []
+    for s in symbols:
+        rows.extend(_minute_rows(
+            DAY, s, open_=10.0, high=10.5, low=9.8, close=10.1,
+            amount=850_000.0,
+        ))
+        daily_rows.append({
+            "symbol": s, "open": 10.0, "high": 10.9, "low": 9.6,
+            "close": 10.3, "amount": 1_000_000.0,
+        })
+    result = minute_caliber.audit_minute_day_vs_daily(
+        _minute_frame(rows), _daily_frame(daily_rows), DAY,
+    )
+    assert result["classification"] == "mixed_or_unknown"
+    assert result["reason"] == "amount_ratio_out_of_range"
+    assert result["physical_containment"] == 100
 
 
 def test_physical_containment_violations_rejected():
@@ -459,3 +483,116 @@ def test_migrate_tolerates_bounded_missing_anchor_and_outliers(tmp_path):
     # 缺日K锚点标的不缩放、不崩溃 (scale=1.0)
     assert stored.filter(pl.col("symbol") == missing)["close"].to_list()[-1] == pytest.approx(10.0)
     assert minute_adjust.read_day_basis(tmp_path, QFQ_DAY)["basis"] == "raw"
+
+
+# ---------------------------------------------------------------- 收口: contain_amount 下界
+
+@pytest.mark.parametrize("bad_ratio", [0.05, 0.369])
+def test_severely_incomplete_minority_cannot_bypass_physical_containment(bad_ratio):
+    """49% 标的严重残缺 (成交额比 0.05/0.369, 价格仍在日K区间) + 51% 正常 raw
+    不得因中位成交额比 ~1.0 而放行, 必须判 mixed_or_unknown。"""
+    symbols = [_sym(i) for i in range(100)]
+    rows = []
+    daily_rows = []
+    for i, s in enumerate(symbols):
+        if i < 49:
+            rows.extend(_minute_rows(
+                DAY, s, open_=10.0, high=10.5, low=9.8, close=10.1,
+                amount=1_000_000.0 * bad_ratio,
+            ))
+            daily_rows.append({
+                "symbol": s, "open": 10.0, "high": 10.9, "low": 9.6,
+                "close": 10.3, "amount": 1_000_000.0,
+            })
+        else:
+            rows.extend(_minute_rows(DAY, s))
+            daily_rows.append({"symbol": s})
+    result = minute_caliber.audit_minute_day_vs_daily(
+        _minute_frame(rows), _daily_frame(daily_rows), DAY,
+    )
+    assert result["classification"] == "mixed_or_unknown"
+    assert result["reason"] == "symbol_caliber_mismatch"
+    assert result["physical_containment"] == 0
+    assert result["unknown_ratio"] == pytest.approx(49 / 100)
+
+
+def test_few_low_amount_outliers_tolerated_like_production_days():
+    """少数真实低额标的 (0.2%, 成交额比 0.5) 低于单标的下界时仍按有界离群容忍,
+    不把正常缺收盘竞价日 (如 2026-11-03) 误杀为 mixed_or_unknown。"""
+    total = 5000
+    symbols = [_sym(i) for i in range(total)]
+    rows = []
+    daily_rows = []
+    for i, s in enumerate(symbols):
+        ratio = 0.5 if i < 10 else 0.985
+        rows.extend(_minute_rows(
+            DAY, s, open_=10.0, high=10.5, low=9.8, close=10.1,
+            amount=1_000_000.0 * ratio,
+        ))
+        daily_rows.append({
+            "symbol": s, "open": 10.0, "high": 10.9, "low": 9.6,
+            "close": 10.3, "amount": 1_000_000.0,
+        })
+    result = minute_caliber.audit_minute_day_vs_daily(
+        _minute_frame(rows), _daily_frame(daily_rows), DAY,
+    )
+    assert result["classification"] == "raw_missing_close_auction"
+    assert result["physical_containment"] == total - 10
+    assert result["unknown_anchored"] == 10
+    assert result["unknown_ratio"] == pytest.approx(10 / total)
+    assert result["amount_ratio_median"] == pytest.approx(0.985, abs=1e-6)
+
+
+# ---------------------------------------------------------------- 收口: 阈值校验与零匹配防护
+
+@pytest.mark.parametrize("bad_kwargs", [
+    {"max_missing_daily_ratio": float("nan")},
+    {"max_missing_daily_ratio": float("inf")},
+    {"max_missing_daily_ratio": -0.1},
+    {"max_missing_daily_ratio": 1.0001},
+    {"max_unknown_ratio": float("nan")},
+    {"max_unknown_ratio": float("inf")},
+    {"max_unknown_ratio": -0.1},
+    {"max_unknown_ratio": 1.0},
+    {"max_unknown_ratio": 1.0001},
+])
+def test_invalid_ratio_thresholds_raise_value_error(bad_kwargs):
+    symbols = [_sym(i) for i in range(5)]
+    rows = [r for s in symbols for r in _minute_rows(DAY, s)]
+    daily = _daily_frame([{"symbol": s} for s in symbols])
+    with pytest.raises(ValueError):
+        minute_caliber.audit_minute_day_vs_daily(
+            _minute_frame(rows), daily, DAY, **bad_kwargs,
+        )
+
+
+def test_ratio_threshold_boundaries_accepted():
+    """max_missing_daily_ratio 上界 1.0 合法; max_unknown_ratio 严格 < 1.0。"""
+    symbols = [_sym(i) for i in range(5)]
+    rows = [r for s in symbols for r in _minute_rows(DAY, s)]
+    daily = _daily_frame([{"symbol": s} for s in symbols])
+    result = minute_caliber.audit_minute_day_vs_daily(
+        _minute_frame(rows), daily, DAY,
+        max_missing_daily_ratio=1.0, max_unknown_ratio=0.999,
+    )
+    assert result["classification"] == "raw"
+
+
+def test_all_garbage_day_never_classified_raw():
+    """100% 垃圾分区在 max_unknown_ratio 逼近 1 时仍不能判 raw; 传 1.0 直接 ValueError。"""
+    symbols = [_sym(i) for i in range(100)]
+    rows = [
+        r for s in symbols
+        for r in _minute_rows(DAY, s, close=12.0, high=12.5)
+    ]
+    daily = _daily_frame([{"symbol": s} for s in symbols])
+    result = minute_caliber.audit_minute_day_vs_daily(
+        _minute_frame(rows), daily, DAY, max_unknown_ratio=0.999,
+    )
+    assert result["classification"] == "mixed_or_unknown"
+    assert result["raw_family"] == 0
+    assert result["matched_qfq"] == 0
+    with pytest.raises(ValueError):
+        minute_caliber.audit_minute_day_vs_daily(
+            _minute_frame(rows), daily, DAY, max_unknown_ratio=1.0,
+        )

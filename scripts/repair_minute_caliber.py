@@ -5,6 +5,7 @@
 --report)。显式 --apply --backup-dir <dir> 才改写分区; --apply 默认先对目标
 范围所有分区做只读分类预检 (all-or-nothing pre-flight gate), 只要存在任意
 mixed_or_unknown / failed 日即拒绝改写任何分区 (0 写盘、打印阻断清单、非零退出),
+分区与备份目录严格零写盘 (若传了 --report 仅写出 JSON 报告),
 除非操作者显式传 --allow-skip-unknown (即便显式放行, 存在 mixed_or_unknown 或
 非全库扫描时也绝不创建全局 .raw_basis):
 
@@ -43,6 +44,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -462,7 +464,11 @@ def _run_apply(args, minute_dir: Path, daily_dir: Path, factors: pl.DataFrame | 
                 reread = pl.read_parquet(tmp)
                 schema_ok = reread.schema == df.schema
                 rows_ok = reread.height == df.height
-                re_audit = minute_caliber.audit_minute_day_vs_daily(reread, daily_df, day)
+                re_audit = minute_caliber.audit_minute_day_vs_daily(
+                    reread, daily_df, day,
+                    adj_scale_map=scales if scales else {},
+                    **classify_kwargs,
+                )
                 cls_ok = re_audit["classification"] in (
                     minute_caliber.CLASS_RAW,
                     minute_caliber.CLASS_RAW_MISSING_CLOSE_AUCTION,
@@ -769,12 +775,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--max-missing-daily-ratio", type=float,
         default=minute_caliber.DEFAULT_MAX_MISSING_DAILY_RATIO,
-        help="缺日K锚点标的占分钟标的最大比例 (默认 0.01 = 1%%)",
+        help="缺日K锚点标的占分钟标的最大比例 (默认 0.01 = 1%%; 取值 [0, 1])",
     )
     p.add_argument(
         "--max-unknown-ratio", type=float,
         default=minute_caliber.DEFAULT_MAX_UNKNOWN_RATIO,
-        help="有锚点标的中未知口径占比上限 (默认 0.005 = 0.5%%)",
+        help="有锚点标的中未知口径占比上限 (默认 0.005 = 0.5%%; 取值 [0, 1))",
     )
     p.add_argument("--verify-only", action="store_true", help="只读复核当前口径")
     p.add_argument("--rollback", default=None, metavar="BACKUP_DIR",
@@ -820,11 +826,16 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"日期格式非法 (需 YYYY-MM-DD): {e}", file=sys.stderr)
         return 2
-    for name in ("max_missing_daily_ratio", "max_unknown_ratio"):
+    for name, upper_inclusive in (
+        ("max_missing_daily_ratio", True),
+        ("max_unknown_ratio", False),
+    ):
         value = float(getattr(args, name))
-        if not (0.0 <= value <= 1.0):
+        upper_ok = value <= 1.0 if upper_inclusive else value < 1.0
+        if not (math.isfinite(value) and value >= 0.0 and upper_ok):
+            bound = "[0, 1]" if upper_inclusive else "[0, 1)"
             print(
-                f"--{name.replace('_', '-')} 必须在 [0, 1] 内: {value}",
+                f"--{name.replace('_', '-')} 必须在 {bound} 内: {value}",
                 file=sys.stderr,
             )
             return 2
@@ -856,7 +867,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             print(
                 f"[BLOCK] --apply 前置拦截: {len(blocked)} 个分区未通过只读分类预检, "
-                "拒绝改写任何分区 (零写盘); 如确认仅跳过这些分区可显式加 "
+                "拒绝改写任何分区 (分区与备份目录严格零写盘; 若传了 --report "
+                "仅写出 JSON 报告); 如确认仅跳过这些分区可显式加 "
                 "--allow-skip-unknown",
                 file=sys.stderr,
             )

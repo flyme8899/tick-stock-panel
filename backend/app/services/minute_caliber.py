@@ -30,6 +30,7 @@ bar, 价格极值/收盘也只取有成交量 bar (全为 0 时回退全量); �
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date, datetime
 from pathlib import Path
 
@@ -47,6 +48,7 @@ DEFAULT_MAX_MISSING_DAILY_RATIO = 0.01   # 缺日K锚点标的 <= 1%
 DEFAULT_MAX_UNKNOWN_RATIO = 0.005        # 有锚点标的中离群口径 <= 0.5%
 CLOSE_AUCTION_MIN_MEDIAN_AMOUNT_RATIO = 0.94
 CLOSE_AUCTION_MAX_MEDIAN_AMOUNT_RATIO = 1.005
+CONTAIN_MIN_AMOUNT_RATIO = 0.80          # 物理包含: 单标的分钟/日K成交额比下界
 SAMPLE_LIMIT = 10
 
 CLASS_RAW = "raw"
@@ -203,6 +205,19 @@ def _prepare_daily(daily_df: pl.DataFrame, trade_date: date) -> tuple[pl.DataFra
     return out, out.height
 
 
+def _validate_ratio_threshold(name: str, value, *, upper_inclusive: bool) -> float:
+    """校验比例阈值: 有限且落在 [0, 1] (upper_inclusive) / [0, 1) 内。"""
+    try:
+        v = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须为有限数: {value!r}") from exc
+    upper_ok = v <= 1.0 if upper_inclusive else v < 1.0
+    if not (math.isfinite(v) and v >= 0.0 and upper_ok):
+        bound = "[0, 1]" if upper_inclusive else "[0, 1)"
+        raise ValueError(f"{name} 必须在 {bound} 内且有限: {value!r}")
+    return v
+
+
 def audit_minute_day_vs_daily(
     minute_df: pl.DataFrame,
     daily_df: pl.DataFrame,
@@ -214,9 +229,16 @@ def audit_minute_day_vs_daily(
 ) -> dict:
     """单日分钟口径 vs 日K原始锚点交叉校验, 返回分类与统计。
 
-    ``max_missing_daily_ratio`` / ``max_unknown_ratio`` 为有界容错阈值: 缺日K锚点
-    标的占比与有锚点标的中未知口径占比超过阈值时 fail-closed 判 mixed_or_unknown。
+    ``max_missing_daily_ratio`` ([0, 1]) / ``max_unknown_ratio`` ([0, 1)) 为有界
+    容错阈值: 缺日K锚点标的占比与有锚点标的中未知口径占比超过阈值时 fail-closed
+    判 mixed_or_unknown; 非法/非有限值直接抛出 ValueError。
     """
+    max_missing_daily_ratio = _validate_ratio_threshold(
+        "max_missing_daily_ratio", max_missing_daily_ratio, upper_inclusive=True,
+    )
+    max_unknown_ratio = _validate_ratio_threshold(
+        "max_unknown_ratio", max_unknown_ratio, upper_inclusive=False,
+    )
     day = _as_day(trade_date)
     day_s = day.isoformat()
     agg = _aggregate_minute(minute_df, day)
@@ -285,9 +307,12 @@ def audit_minute_day_vs_daily(
         & (ratio < 1.0 - 1e-4)
     )
     # 物理包含不变式: 未复权分钟数据仅缺 15:00 收盘竞价 (或尾部少量 bar) 时,
-    # 日线 high/low 可能被竞价刷新, 但分钟价格必须完全落在日线区间内、成交额不
-    # 超过日线 (分钟是全日交易的子集), 且 open 与日K原始开盘一致 (09:30 零量
-    # 占位 bar 已由 open 口径容忍)。仅对未匹配 raw / 经典缺竞价形态的标的判定。
+    # 日线 high/low 可能被竞价刷新, 但分钟价格必须完全落在日线区间内、单标的成交额
+    # 比落在 [CONTAIN_MIN_AMOUNT_RATIO, 1+AMOUNT_RTOL] (分钟是全日交易的子集,
+    # 低于下界视为严重残缺不放行; 日级中位成交额比另由收盘竞价区间判定), 且 open
+    # 与日K原始开盘一致 (09:30 零量占位 bar 已由 open 口径容忍)。该不变式校验的
+    # 是价格物理包含 + 单标的/中位成交额比口径, 不检验 bar 数或末根 bar 时间。
+    # 仅对未匹配 raw / 经典缺竞价形态的标的判定。
     contain_open = raw_open_ok
     contain_low = _contain_ge(pl.col("low"), pl.col("d_low"))
     contain_high = _contain_le(pl.col("high"), pl.col("d_high"))
@@ -297,7 +322,7 @@ def audit_minute_day_vs_daily(
     )
     contain_amount = (
         ratio.is_not_null()
-        & (ratio > 0)
+        & (ratio >= CONTAIN_MIN_AMOUNT_RATIO)
         & (ratio <= 1.0 + AMOUNT_RTOL)
     )
     physical_containment = (
@@ -399,11 +424,13 @@ def audit_minute_day_vs_daily(
         classification = CLASS_RAW
     else:
         raw_accept = (
-            raw_family_cov >= 1.0 - max_unknown_ratio
+            int(row["raw_family"]) > 0
+            and raw_family_cov >= 1.0 - max_unknown_ratio
             and scaled_only_ratio <= max_unknown_ratio
         )
         qfq_accept = (
             adj_scale_map is not None
+            and int(row["scaled_ok"]) > 0
             and scaled_cov >= 1.0 - max_unknown_ratio
             and raw_only_ratio <= max_unknown_ratio
         )

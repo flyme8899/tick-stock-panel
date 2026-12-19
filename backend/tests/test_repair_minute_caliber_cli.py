@@ -684,3 +684,155 @@ def _bounded_daily(rows: list[dict]) -> pl.DataFrame:
         "volume": [r.get("volume", 200.0) for r in rows],
         "amount": [r.get("amount", 1_000_000.0) for r in rows],
     })
+
+
+# ================================================================
+# PR-M3 收口: 行内重读透传阈值 / 库与 CLI 参数校验
+# ================================================================
+
+def _thin_anchor_or_outlier_dataset(tmp_path: Path, *, total: int = 200,
+                                    missing: int = 0, dirty: int = 0) -> dict:
+    """qfq 日: 可配置缺日K锚点/脏因子标的数量 (默认其余为正常 qfq)."""
+    minute_dir = tmp_path / "kline_minute"
+    daily_dir = tmp_path / "kline_daily"
+    adj_dir = tmp_path / "adj_factor"
+    adj_dir.mkdir(parents=True)
+    symbols = [f"6{i:05d}.SH" for i in range(total)]
+    missing_syms = set(symbols[:missing])
+    dirty_syms = set(symbols[missing:missing + dirty])
+    minute_rows: list[tuple] = []
+    daily_rows: list[dict] = []
+    factor_rows: list[tuple] = []
+    for s in symbols:
+        if s in missing_syms:
+            minute_rows.extend(_bounded_minute_rows(
+                QFQ_DAY, s, 12.34, 12.6, 12.1, 12.5, 1_000_000.0,
+            ))
+            continue
+        factor_rows.append((s, EX_DATE, EX_FACTOR))
+        daily_rows.append({
+            "symbol": s, "open": 10.0, "high": 10.5, "low": 9.8,
+            "close": 10.0, "volume": 200.0, "amount": 1_000_000.0,
+        })
+        k = 0.7 if s in dirty_syms else 1.0 / EX_FACTOR
+        minute_rows.extend(_bounded_minute_rows(
+            QFQ_DAY, s, 10.0 * k, 10.5 * k, 9.8 * k, 10.0 * k, 1_000_000.0,
+        ))
+    _write_part(minute_dir, QFQ_DAY, _bounded_minute_frame(minute_rows))
+    _write_part(daily_dir, QFQ_DAY, _bounded_daily(daily_rows))
+    pl.DataFrame(
+        {
+            "symbol": [r[0] for r in factor_rows],
+            "trade_date": [r[1] for r in factor_rows],
+            "ex_factor": [r[2] for r in factor_rows],
+        },
+        schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64},
+    ).write_parquet(adj_dir / "all.parquet")
+    return {
+        "minute_dir": minute_dir, "daily_dir": daily_dir, "adj_dir": adj_dir,
+        "qfq_part": minute_dir / f"date={QFQ_DAY.isoformat()}" / "part.parquet",
+    }
+
+
+def test_cli_apply_inline_reread_uses_configured_missing_threshold(tmp_path):
+    """1.5% 缺锚点 qfq 日: --max-missing-daily-ratio 0.02 时预检/行内重读/后置复核一致通过;
+    收紧到 0.0 时预检拦截且严格零写盘。"""
+    ds = _thin_anchor_or_outlier_dataset(tmp_path, total=200, missing=3)
+
+    strict_backup = tmp_path / "strict_backup"
+    strict_report = tmp_path / "strict_report.json"
+    before = _snapshot(ds["minute_dir"])
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(strict_backup),
+        "--max-missing-daily-ratio", "0.0", "--report", str(strict_report),
+    ])
+    assert rc == 2
+    assert _snapshot(ds["minute_dir"]) == before
+    assert not strict_backup.exists()
+    spayload = json.loads(strict_report.read_text(encoding="utf-8"))
+    assert spayload["blocked"] is True
+    assert spayload["counts"]["converted"] == 0
+
+    backup = tmp_path / "tol_backup"
+    report = tmp_path / "tol_report.json"
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(backup),
+        "--max-missing-daily-ratio", "0.02", "--report", str(report),
+    ])
+    assert rc == 0
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert payload["counts"]["converted"] == 1
+    assert payload["counts"]["failed"] == 0
+    assert all(d["verify_pass"] for d in payload["verify_days"])
+    rc_v = repair_cli.main([
+        *_base_args(ds), "--verify-only", "--max-missing-daily-ratio", "0.02",
+    ])
+    assert rc_v == 0
+
+
+def test_cli_apply_inline_reread_uses_configured_unknown_threshold(tmp_path):
+    """1% 脏因子 qfq 日: --max-unknown-ratio 0.02 时行内重读与预检口径一致并转换成功。"""
+    ds = _thin_anchor_or_outlier_dataset(tmp_path, total=200, dirty=2)
+    backup = tmp_path / "unk_backup"
+    report = tmp_path / "unk_report.json"
+    rc = repair_cli.main([
+        *_base_args(ds), "--apply", "--backup-dir", str(backup),
+        "--max-unknown-ratio", "0.02", "--report", str(report),
+    ])
+    assert rc == 0
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert payload["counts"]["converted"] == 1
+    assert payload["counts"]["failed"] == 0
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("--max-unknown-ratio", "1.0"),
+    ("--max-unknown-ratio", "nan"),
+    ("--max-unknown-ratio", "inf"),
+    ("--max-unknown-ratio", "-0.1"),
+    ("--max-missing-daily-ratio", "nan"),
+    ("--max-missing-daily-ratio", "inf"),
+    ("--max-missing-daily-ratio", "-0.1"),
+    ("--max-missing-daily-ratio", "1.5"),
+])
+def test_cli_rejects_invalid_ratio_thresholds_without_writes(tmp_path, capsys, flag, value):
+    ds = _setup_dataset(tmp_path, with_unknown=True)
+    report = tmp_path / "invalid_report.json"
+    before = _snapshot(ds["minute_dir"])
+    rc = repair_cli.main([
+        *_base_args(ds), "--verify-only", flag, value, "--report", str(report),
+    ])
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert flag in captured.err
+    assert not report.exists()
+    assert _snapshot(ds["minute_dir"]) == before
+
+
+def test_cli_verify_only_all_garbage_day_is_not_raw(tmp_path):
+    """100% 垃圾分区即便 --max-unknown-ratio 0.999999 也不能判 raw。"""
+    minute_dir = tmp_path / "kline_minute"
+    daily_dir = tmp_path / "kline_daily"
+    adj_dir = tmp_path / "adj_factor"
+    adj_dir.mkdir()
+    symbols = [f"6{i:05d}.SH" for i in range(50)]
+    minute_df = pl.concat([
+        _raw_bars(UNKNOWN_DAY, close=12.5, symbol=s) for s in symbols
+    ])
+    _write_part(minute_dir, UNKNOWN_DAY, minute_df)
+    _write_part(daily_dir, UNKNOWN_DAY, _daily(
+        UNKNOWN_DAY, [{"symbol": s} for s in symbols],
+    ))
+    report = tmp_path / "garbage_report.json"
+    rc = repair_cli.main([
+        "--minute-dir", str(minute_dir), "--daily-dir", str(daily_dir),
+        "--adj-file", str(adj_dir), "--verify-only",
+        "--max-unknown-ratio", "0.999999", "--report", str(report),
+    ])
+    assert rc == 1
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["ok"] is False
+    assert payload["counts"]["raw"] == 0
+    assert payload["days"][0]["classification"] == "mixed_or_unknown"
