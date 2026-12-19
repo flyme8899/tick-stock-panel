@@ -4,13 +4,24 @@
 输出四态分类:
 
 - ``raw``: 分钟已是原始口径且与日K原始 OHLC/amount 一致;
-- ``raw_missing_close_auction``: OHL 与日K原始一致, 仅 close 偏离且 amount
-  略低于日K (~1%), 即 minute_refresh 缺 15:00 收盘竞价形态 (如 688498.SH
-  2026-10-12: last_close/daily_close=1.0115); 该形态已属 raw, 迁移必须跳过;
+- ``raw_missing_close_auction``: 未复权分钟数据缺失 15:00 收盘集合竞价 (或尾部
+  少量 bar) 的物理包含形态: 经典形态为 OHL 与日K原始一致, 仅 close 偏离且
+  amount 略低于日K (~1%) (如 688498.SH 2026-10-12); 推广形态为日线 high/low
+  被 15:00 竞价刷新, 但分钟价格完全落在日线区间内 (minute_open≈daily_open、
+  daily_low<=minute_low、minute_high<=daily_high、minute_close 在日线区间内、
+  minute_amount<=daily_amount) 且当日 amount_ratio_median 落在 [0.94, 1.005];
+  该形态已属 raw, 迁移必须跳过;
 - ``qfq_as_of_cutoff``: 传入 adj_scale_map (scale_T = total_T / cum_D) 后,
   分钟 OHLC × scale_T 显著匹配日K原始且 amount 比 ≈ 1.0 (旧前复权分区);
 - ``mixed_or_unknown``: 缺日K锚点/缺列/逐标的口径不一致, 无法归类 → 调用方
   fail-closed, 绝不改写分区、不创建全局 .raw_basis.
+
+真实世界有界容错 (默认阈值可配置, 报告输出比率与样本代码清单):
+- ``max_missing_daily_ratio`` (默认 0.01): 少数退市/非日K标的缺日K锚点不再否决
+  整日, 超过阈值 (如早期稀疏日缺 50%) 仍严格判 ``mixed_or_unknown``;
+- ``max_unknown_ratio`` (默认 0.005): 极少数脏因子离群标的 (如 1-3 只/日) 只要
+  其余 >= 99.5% 有锚点标的一致落入同一口径且与另一口径清晰分离即允许, 真混尺
+  (如两口径各占一半或 5% 异常) 继续严格判 ``mixed_or_unknown``。
 
 09:30 零成交量占位 bar (open=prev_close) 容忍: open 主比对取首根有成交量
 bar, 价格极值/收盘也只取有成交量 bar (全为 0 时回退全量); 同时在统计里保留
@@ -19,6 +30,7 @@ bar, 价格极值/收盘也只取有成交量 bar (全为 0 时回退全量); �
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date, datetime
 from pathlib import Path
 
@@ -30,6 +42,14 @@ PRICE_RTOL = 1e-3
 AMOUNT_RTOL = 0.02
 CLOSE_AUCTION_MIN_AMOUNT_RATIO = 0.90
 _PRICE_FLOOR = 1e-4
+
+# 真实世界有界容错默认阈值 (可由调用方覆盖并在报告输出比率/样本)
+DEFAULT_MAX_MISSING_DAILY_RATIO = 0.01   # 缺日K锚点标的 <= 1%
+DEFAULT_MAX_UNKNOWN_RATIO = 0.005        # 有锚点标的中离群口径 <= 0.5%
+CLOSE_AUCTION_MIN_MEDIAN_AMOUNT_RATIO = 0.94
+CLOSE_AUCTION_MAX_MEDIAN_AMOUNT_RATIO = 1.005
+CONTAIN_MIN_AMOUNT_RATIO = 0.80          # 物理包含: 单标的分钟/日K成交额比下界
+SAMPLE_LIMIT = 10
 
 CLASS_RAW = "raw"
 CLASS_RAW_MISSING_CLOSE_AUCTION = "raw_missing_close_auction"
@@ -54,7 +74,25 @@ def _close_expr(a: pl.Expr, b: pl.Expr) -> pl.Expr:
     return (a - b).abs() <= tol
 
 
+def _tol_expr(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+    return pl.max_horizontal(
+        pl.lit(_PRICE_FLOOR),
+        pl.max_horizontal(a.abs(), b.abs()) * PRICE_RTOL,
+    )
+
+
+def _contain_ge(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+    """a >= b - tol (分钟低点不跌破日K低点)。"""
+    return (a - b) >= -_tol_expr(a, b)
+
+
+def _contain_le(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+    """a <= b + tol (分钟高点不超出日K高点)。"""
+    return (a - b) <= _tol_expr(a, b)
+
+
 def _empty_result(trade_date: str, reason: str | None, *, symbols: int = 0) -> dict:
+    ratio = 1.0 if symbols else 0.0
     return {
         "trade_date": trade_date,
         "classification": CLASS_MIXED_OR_UNKNOWN,
@@ -63,9 +101,18 @@ def _empty_result(trade_date: str, reason: str | None, *, symbols: int = 0) -> d
         "matched_raw_missing_close_auction": 0,
         "matched_qfq": 0,
         "unknown": symbols,
+        "unknown_anchored": symbols,
         "missing_daily": symbols,
         "daily_only": 0,
         "suspended_zero_vol_count": 0,
+        "missing_daily_ratio": ratio,
+        "unknown_ratio": ratio,
+        "missing_daily_sample": [],
+        "unknown_sample": [],
+        "physical_containment": 0,
+        "raw_family": 0,
+        "scaled_only": 0,
+        "raw_only": 0,
         "first_open_mismatch_count": 0,
         "placeholder_open_tolerated": 0,
         "close_mismatch": 0,
@@ -158,14 +205,40 @@ def _prepare_daily(daily_df: pl.DataFrame, trade_date: date) -> tuple[pl.DataFra
     return out, out.height
 
 
+def _validate_ratio_threshold(name: str, value, *, upper_inclusive: bool) -> float:
+    """校验比例阈值: 有限且落在 [0, 1] (upper_inclusive) / [0, 1) 内。"""
+    try:
+        v = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须为有限数: {value!r}") from exc
+    upper_ok = v <= 1.0 if upper_inclusive else v < 1.0
+    if not (math.isfinite(v) and v >= 0.0 and upper_ok):
+        bound = "[0, 1]" if upper_inclusive else "[0, 1)"
+        raise ValueError(f"{name} 必须在 {bound} 内且有限: {value!r}")
+    return v
+
+
 def audit_minute_day_vs_daily(
     minute_df: pl.DataFrame,
     daily_df: pl.DataFrame,
     trade_date,
     *,
     adj_scale_map: dict[str, float] | None = None,
+    max_missing_daily_ratio: float = DEFAULT_MAX_MISSING_DAILY_RATIO,
+    max_unknown_ratio: float = DEFAULT_MAX_UNKNOWN_RATIO,
 ) -> dict:
-    """单日分钟口径 vs 日K原始锚点交叉校验, 返回分类与统计。"""
+    """单日分钟口径 vs 日K原始锚点交叉校验, 返回分类与统计。
+
+    ``max_missing_daily_ratio`` ([0, 1]) / ``max_unknown_ratio`` ([0, 1)) 为有界
+    容错阈值: 缺日K锚点标的占比与有锚点标的中未知口径占比超过阈值时 fail-closed
+    判 mixed_or_unknown; 非法/非有限值直接抛出 ValueError。
+    """
+    max_missing_daily_ratio = _validate_ratio_threshold(
+        "max_missing_daily_ratio", max_missing_daily_ratio, upper_inclusive=True,
+    )
+    max_unknown_ratio = _validate_ratio_threshold(
+        "max_unknown_ratio", max_unknown_ratio, upper_inclusive=False,
+    )
     day = _as_day(trade_date)
     day_s = day.isoformat()
     agg = _aggregate_minute(minute_df, day)
@@ -233,7 +306,36 @@ def audit_minute_day_vs_daily(
         & (ratio >= CLOSE_AUCTION_MIN_AMOUNT_RATIO)
         & (ratio < 1.0 - 1e-4)
     )
-    raw_accepted = raw_ok | close_auction_missing
+    # 物理包含不变式: 未复权分钟数据仅缺 15:00 收盘竞价 (或尾部少量 bar) 时,
+    # 日线 high/low 可能被竞价刷新, 但分钟价格必须完全落在日线区间内、单标的成交额
+    # 比落在 [CONTAIN_MIN_AMOUNT_RATIO, 1+AMOUNT_RTOL] (分钟是全日交易的子集,
+    # 低于下界视为严重残缺不放行; 日级中位成交额比另由收盘竞价区间判定), 且 open
+    # 与日K原始开盘一致 (09:30 零量占位 bar 已由 open 口径容忍)。该不变式校验的
+    # 是价格物理包含 + 单标的/中位成交额比口径, 不检验 bar 数或末根 bar 时间。
+    # 仅对未匹配 raw / 经典缺竞价形态的标的判定。
+    contain_open = raw_open_ok
+    contain_low = _contain_ge(pl.col("low"), pl.col("d_low"))
+    contain_high = _contain_le(pl.col("high"), pl.col("d_high"))
+    contain_close = (
+        _contain_ge(pl.col("close"), pl.col("d_low"))
+        & _contain_le(pl.col("close"), pl.col("d_high"))
+    )
+    contain_amount = (
+        ratio.is_not_null()
+        & (ratio >= CONTAIN_MIN_AMOUNT_RATIO)
+        & (ratio <= 1.0 + AMOUNT_RTOL)
+    )
+    physical_containment = (
+        has_daily
+        & ~raw_ok
+        & ~close_auction_missing
+        & contain_open
+        & contain_low
+        & contain_high
+        & contain_close
+        & contain_amount
+    ).fill_null(False)
+    raw_family = (raw_ok | close_auction_missing | physical_containment).fill_null(False)
 
     if adj_scale_map is not None:
         scale = pl.col("_scale").fill_null(1.0)
@@ -242,9 +344,20 @@ def audit_minute_day_vs_daily(
         scaled_low_ok = _close_expr(pl.col("low") * scale, pl.col("d_low"))
         scaled_close_ok = _close_expr(pl.col("close") * scale, pl.col("d_close"))
         scaled_amount_ok = ratio.is_not_null() & ((ratio - 1.0).abs() <= AMOUNT_RTOL)
-        scaled_ok = has_daily & scaled_open_ok & scaled_high_ok & scaled_low_ok & scaled_close_ok & scaled_amount_ok
+        scaled_ok = (
+            has_daily
+            & scaled_open_ok
+            & scaled_high_ok
+            & scaled_low_ok
+            & scaled_close_ok
+            & scaled_amount_ok
+        ).fill_null(False)
     else:
         scaled_ok = pl.lit(False)
+
+    unknown_flag = (has_daily & ~raw_family & ~scaled_ok).fill_null(False)
+    scaled_only_flag = (scaled_ok & ~raw_family).fill_null(False)
+    raw_only_flag = (raw_family & ~scaled_ok).fill_null(False)
 
     first_open_mismatch = has_daily & ~_close_expr(pl.col("first_open"), pl.col("d_open"))
     placeholder_tolerated = first_open_mismatch & _close_expr(pl.col("open"), pl.col("d_open"))
@@ -256,9 +369,13 @@ def audit_minute_day_vs_daily(
         "suspended": suspended_zero_vol.sum(),
         "raw": raw_ok.sum(),
         "auction": close_auction_missing.sum(),
-        "qfq": (has_daily & ~raw_accepted & scaled_ok).sum(),
+        "physical_containment": physical_containment.sum(),
+        "raw_family": raw_family.sum(),
+        "qfq": (has_daily & ~raw_family & scaled_ok).sum(),
         "scaled_ok": (has_daily & scaled_ok).sum(),
-        "unknown": (has_daily & ~raw_accepted & ~scaled_ok).sum(),
+        "unknown": unknown_flag.sum(),
+        "scaled_only": scaled_only_flag.sum(),
+        "raw_only": raw_only_flag.sum(),
         "placeholder": placeholder_tolerated.sum(),
         "first_open_mismatch": first_open_mismatch.sum(),
         "close_mismatch": close_mismatch.sum(),
@@ -269,9 +386,13 @@ def audit_minute_day_vs_daily(
         flags["suspended"].cast(pl.Int64).alias("suspended"),
         flags["raw"].cast(pl.Int64).alias("raw"),
         flags["auction"].cast(pl.Int64).alias("auction"),
+        flags["physical_containment"].cast(pl.Int64).alias("physical_containment"),
+        flags["raw_family"].cast(pl.Int64).alias("raw_family"),
         flags["qfq"].cast(pl.Int64).alias("qfq"),
         flags["scaled_ok"].cast(pl.Int64).alias("scaled_ok"),
         flags["unknown"].cast(pl.Int64).alias("unknown"),
+        flags["scaled_only"].cast(pl.Int64).alias("scaled_only"),
+        flags["raw_only"].cast(pl.Int64).alias("raw_only"),
         flags["placeholder"].cast(pl.Int64).alias("placeholder"),
         flags["first_open_mismatch"].cast(pl.Int64).alias("first_open_mismatch"),
         flags["close_mismatch"].cast(pl.Int64).alias("close_mismatch"),
@@ -279,20 +400,77 @@ def audit_minute_day_vs_daily(
     ]).row(0, named=True)
     median_ratio = joined.select(ratio.median().alias("_r"))["_r"][0]
 
-    classification = CLASS_MIXED_OR_UNKNOWN
-    reason: str | None = None
+    missing_count = int(row["missing_daily"])
     suspended_count = int(row["suspended"])
     evaluated = n - suspended_count
-    if row["missing_daily"] > 0:
+    anchored_eval = evaluated - missing_count
+    missing_ratio = (missing_count / n) if n else 0.0
+    unknown_count = int(row["unknown"])
+    unknown_ratio = (unknown_count / anchored_eval) if anchored_eval > 0 else 1.0
+    raw_family_cov = (row["raw_family"] / anchored_eval) if anchored_eval > 0 else 0.0
+    scaled_cov = (row["scaled_ok"] / anchored_eval) if anchored_eval > 0 else 0.0
+    scaled_only_ratio = (row["scaled_only"] / anchored_eval) if anchored_eval > 0 else 0.0
+    raw_only_ratio = (row["raw_only"] / anchored_eval) if anchored_eval > 0 else 0.0
+    auction_like = int(row["auction"]) + int(row["physical_containment"])
+
+    classification = CLASS_MIXED_OR_UNKNOWN
+    reason: str | None = None
+    if missing_count > 0 and (
+        missing_ratio > max_missing_daily_ratio or anchored_eval <= 0
+    ):
         reason = "missing_daily_anchor"
-    elif row["raw"] == evaluated:
+    elif anchored_eval <= 0:
+        # 全部停牌/零成交: 无口径矛盾
         classification = CLASS_RAW
-    elif row["raw"] + row["auction"] == evaluated:
-        classification = CLASS_RAW_MISSING_CLOSE_AUCTION
-    elif adj_scale_map is not None and row["scaled_ok"] == evaluated:
-        classification = CLASS_QFQ_AS_OF_CUTOFF
     else:
-        reason = "symbol_caliber_mismatch"
+        raw_accept = (
+            int(row["raw_family"]) > 0
+            and raw_family_cov >= 1.0 - max_unknown_ratio
+            and scaled_only_ratio <= max_unknown_ratio
+        )
+        qfq_accept = (
+            adj_scale_map is not None
+            and int(row["scaled_ok"]) > 0
+            and scaled_cov >= 1.0 - max_unknown_ratio
+            and raw_only_ratio <= max_unknown_ratio
+        )
+        if raw_accept and qfq_accept:
+            pick_raw: bool | None = raw_family_cov >= scaled_cov
+        elif raw_accept:
+            pick_raw = True
+        elif qfq_accept:
+            pick_raw = False
+        else:
+            pick_raw = None
+        if pick_raw is True:
+            if auction_like == 0:
+                classification = CLASS_RAW
+            elif (
+                median_ratio is None
+                or not (
+                    CLOSE_AUCTION_MIN_MEDIAN_AMOUNT_RATIO
+                    <= float(median_ratio)
+                    <= CLOSE_AUCTION_MAX_MEDIAN_AMOUNT_RATIO
+                )
+            ):
+                reason = "amount_ratio_out_of_range"
+            else:
+                classification = CLASS_RAW_MISSING_CLOSE_AUCTION
+        elif pick_raw is False:
+            classification = CLASS_QFQ_AS_OF_CUTOFF
+        else:
+            reason = "symbol_caliber_mismatch"
+
+    missing_sample = (
+        joined.filter(missing_daily_flag).select("symbol")
+        .sort("symbol").head(SAMPLE_LIMIT)["symbol"].to_list()
+        if missing_count > 0 else []
+    )
+    unknown_sample = (
+        joined.filter(unknown_flag).select("symbol")
+        .sort("symbol").head(SAMPLE_LIMIT)["symbol"].to_list()
+        if unknown_count > 0 else []
+    )
 
     return {
         "trade_date": day_s,
@@ -301,10 +479,19 @@ def audit_minute_day_vs_daily(
         "matched_raw": int(row["raw"]),
         "matched_raw_missing_close_auction": int(row["auction"]),
         "matched_qfq": int(row["qfq"]),
-        "unknown": int(row["unknown"]) + int(row["missing_daily"]),
-        "missing_daily": int(row["missing_daily"]),
+        "unknown": unknown_count + missing_count,
+        "unknown_anchored": unknown_count,
+        "missing_daily": missing_count,
         "daily_only": int(daily_only),
         "suspended_zero_vol_count": suspended_count,
+        "missing_daily_ratio": float(missing_ratio),
+        "unknown_ratio": float(unknown_ratio),
+        "missing_daily_sample": missing_sample,
+        "unknown_sample": unknown_sample,
+        "physical_containment": int(row["physical_containment"]),
+        "raw_family": int(row["raw_family"]),
+        "scaled_only": int(row["scaled_only"]),
+        "raw_only": int(row["raw_only"]),
         "first_open_mismatch_count": int(row["first_open_mismatch"]),
         "placeholder_open_tolerated": int(row["placeholder"]),
         "close_mismatch": int(row["close_mismatch"]),
