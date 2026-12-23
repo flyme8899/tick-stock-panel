@@ -12,6 +12,7 @@ from datetime import date, timedelta
 import polars as pl
 import pytest
 
+from app.factors import dsl as factor_dsl
 from app.factors import store
 from app.factors.dsl import FACTOR_COLUMN, compile_formula
 from app.factors.registry import get_factor, unregister_factor
@@ -448,3 +449,249 @@ def test_composite_zscore_ignores_nonfinite_member() -> None:
     finally:
         if get_factor(factor_id) is not None:
             unregister_factor(factor_id)
+
+
+# ---------------------------------------------------------------- Grok Bot 第二轮复核回归
+
+@pytest.mark.parametrize(
+    "finite_fn",
+    [factor_dsl._finite_simple, scoring._finite_expr],
+    ids=["dsl__finite_simple", "scoring__finite_expr"],
+)
+def test_finite_helpers_cast_boolean_int_and_float32(finite_fn) -> None:
+    frame = pl.DataFrame({
+        "flag": [True, False, None],
+        "count": [5, -2, None],
+        "ratio": pl.Series([1.5, NAN, None], dtype=pl.Float32),
+    })
+    out = frame.select(
+        finite_fn(pl.col("flag")).alias("flag"),
+        finite_fn(pl.col("count")).alias("count"),
+        finite_fn(pl.col("ratio")).alias("ratio"),
+    )
+    assert out["flag"].dtype == pl.Float64
+    assert out["count"].dtype == pl.Float64
+    assert out["ratio"].dtype == pl.Float64
+    assert out["flag"].to_list() == [1.0, 0.0, None]
+    assert out["count"].to_list() == [5.0, -2.0, None]
+    assert out["ratio"].to_list() == [1.5, None, None]
+
+
+@pytest.mark.parametrize(
+    "finite_fn",
+    [factor_dsl._finite_simple, scoring._finite_expr],
+    ids=["dsl__finite_simple", "scoring__finite_expr"],
+)
+def test_finite_helpers_sanitize_float64_nonfinite(finite_fn) -> None:
+    frame = pl.DataFrame({"value": [1.0, NAN, INF, NINF, None]})
+    out = frame.select(finite_fn(pl.col("value")).alias("value"))
+    assert out["value"].dtype == pl.Float64
+    assert out["value"].to_list() == [1.0, None, None, None, None]
+
+
+def test_dsl_boolean_base_column_operand_is_sanitized_as_float() -> None:
+    panel = pl.DataFrame({"turnover_rate": [True, False, None]})
+    assert _eval("abs(turnover_rate)", panel) == [1.0, 0.0, None]
+    values = _eval("turnover_rate", panel)
+    assert values == [1.0, 0.0, None]
+
+
+def test_safe_division_plan_does_not_expand_denominator() -> None:
+    expression = factor_dsl._safe_div(pl.col("num"), pl.col("den"))
+    serialized = expression.meta.serialize(format="json")
+    assert serialized.count('"Column":"den"') == 1
+    assert serialized.count('"Column":"num"') == 1
+
+
+def test_safe_division_sanitizes_numerator_and_denominator() -> None:
+    frame = pl.DataFrame({
+        "num": [1.0, 1.0, 1.0, 1.0, 1.0, NAN, INF, NINF, 6.0],
+        "den": [0.0, NAN, INF, NINF, 2.0, 1.0, 1.0, 1.0, 3.0],
+    })
+    out = frame.select(factor_dsl._safe_div(pl.col("num"), pl.col("den")).alias("ratio"))
+    assert out["ratio"].to_list() == [None, None, None, None, 0.5, None, None, None, 2.0]
+
+
+def test_safe_division_nested_formula_is_linear_and_finite() -> None:
+    formula = "close / (close / (close / (close / (close / open))))"
+    panel = _bars([2.0, 0.0, NAN, 4.0, 8.0]).with_columns(pl.lit(1.0).alias("open"))
+    values = _eval(formula, panel)
+    _assert_finite_or_none(values, formula)
+    assert values[1] is None
+    assert values[2] is None
+    assert values[0] == pytest.approx(2.0)
+    assert values[3] == pytest.approx(4.0)
+    assert values[4] == pytest.approx(8.0)
+
+
+def test_zscore_and_ts_zscore_reject_infinite_std() -> None:
+    panel = _cross_panel([[1.0, 2.0, 3.0, 4.0], [1e200, -1e200, 0.0, 1.0]])
+    assert _eval("zscore(close)", panel)[4:] == [None, None, None, None]
+
+    single = _bars([1e200, -1e200, 0.0, 1.0])
+    values = _eval("ts_zscore(close, 3)", single)
+    _assert_finite_or_none(values, "ts_zscore")
+    assert values[0] is None and values[1] is None
+    assert values[2] is None
+
+
+def test_winsorize_handles_infinite_std_without_invalid_clip() -> None:
+    panel = _cross_panel([[1.0, 2.0, 3.0, 4.0], [1e200, -1e200, 0.0, 1.0]])
+    values = _eval("winsorize(close, 3)", panel)[4:]
+    assert values == pytest.approx([1e200, -1e200, 0.0, 1.0])
+
+
+def test_composite_zscore_rejects_infinite_std() -> None:
+    factor_id = "cf_item51_inf_std"
+    try:
+        store.register_definition({
+            "id": factor_id, "kind": "composite", "version": 1, "label": "复合 inf std",
+            "members": {"close": 0.6, "volume": 0.4}, "status": "draft",
+        })
+        panel = _cross_panel(
+            [[1.0, 2.0, 3.0, 4.0], [1e200, -1e200, 0.0, 1.0]],
+            columns={"volume": [
+                [100.0, 200.0, 300.0, 400.0],
+                [1e200, -1e200, 0.0, 1.0],
+            ]},
+        )
+        out = scoring.materialize_scoring_columns(panel, [factor_id])
+        _assert_frame_finite(out, [factor_id], "composite inf std")
+        assert out.filter(pl.col("date") == date(2026, 1, 2))[factor_id].to_list() == [
+            None, None, None, None,
+        ]
+    finally:
+        if get_factor(factor_id) is not None:
+            unregister_factor(factor_id)
+
+
+def test_if_else_null_comparison_takes_otherwise_branch() -> None:
+    start = date(2026, 1, 1)
+    rows = []
+    for index, close in enumerate([10.0, NAN, 8.0]):
+        rows.append({
+            "symbol": "AAA",
+            "date": start + timedelta(days=index),
+            "open": 9.0,
+            "high": 10.0,
+            "low": 8.0,
+            "close": close,
+            "raw_close": close,
+            "volume": 100.0,
+            "amount": 1000.0,
+        })
+    panel = _frame(rows)
+    assert _eval("if_else(close > open, 1, 0)", panel) == [1.0, 0.0, 0.0]
+
+
+def test_materialize_virtual_ret_skew_constant_window_is_null() -> None:
+    panel = _bars([10.0] * 25)
+    frame = scoring.materialize_scoring_columns(panel, {"ret_skew_20d"})
+    _assert_frame_finite(frame, ["ret_skew_20d"], "ret_skew_20d constant window")
+    assert frame["ret_skew_20d"].to_list()[-1] is None
+
+
+def _virtual_dirty_panel() -> pl.DataFrame:
+    start = date(2026, 1, 1)
+    rows = []
+    for symbol_index, symbol in enumerate(("AAA", "BBB", "CCC", "DDD")):
+        price = 10.0 + symbol_index * 5
+        for day in range(70):
+            open_ = price
+            close = price * (1.0 + ((day + symbol_index) % 7 - 3) * 0.008)
+            high = max(open_, close) * 1.01
+            low = min(open_, close) * 0.99
+            volume = 1000.0 + day * 13 + symbol_index * 17
+            turnover = 2.0 + (day % 5) * 0.4 + symbol_index
+            ma5 = price * (1.0 + ((day + 1) % 5 - 2) * 0.005)
+            if symbol == "BBB" and day in (20, 21, 22):
+                close = (NAN, INF, NINF)[day - 20]
+            if symbol == "CCC":
+                if day in (30, 31):
+                    volume = 0.0
+                elif day == 32:
+                    volume = INF
+                elif day == 33:
+                    turnover = 0.0
+                elif day == 34:
+                    turnover = INF
+                elif day == 35:
+                    turnover = -1.0
+                elif day == 36:
+                    turnover = NAN
+                elif day == 37:
+                    ma5 = 0.0
+                elif day == 38:
+                    ma5 = INF
+            if symbol == "DDD" and 15 <= day <= 45:
+                open_ = high = low = close = 12.0
+                price = 12.0
+            rows.append({
+                "symbol": symbol,
+                "date": start + timedelta(days=day),
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+                "raw_close": close,
+                "raw_high": high,
+                "raw_low": low,
+                "volume": volume,
+                "amount": close * volume,
+                "turnover_rate": turnover,
+                "ma5": ma5,
+            })
+            if math.isfinite(close) and close > 0:
+                price = close
+    return _frame(rows)
+
+
+def test_virtual_scoring_factors_sanitize_nonfinite() -> None:
+    panel = _virtual_dirty_panel()
+    names = [
+        "vwap_bias", "ma5_bias", "amihud_20d", "log_float_mv",
+        "downside_vol_20d", "max_ret_20d", "ret_skew_20d",
+    ]
+    frame = scoring.materialize_scoring_columns(panel, names)
+    _assert_frame_finite(frame, names, "virtual scoring")
+    ccc = frame.filter(pl.col("symbol") == "CCC")
+    assert ccc.filter(pl.col("date") == date(2026, 1, 31))["vwap_bias"][0] is None
+    assert ccc.filter(pl.col("date") == date(2026, 2, 7))["ma5_bias"][0] is None
+    assert ccc.filter(pl.col("date") == date(2026, 2, 8))["ma5_bias"][0] is None
+    ddd_tail = frame.filter(
+        (pl.col("symbol") == "DDD") & (pl.col("date") == date(2026, 2, 15))
+    )["ret_skew_20d"][0]
+    assert ddd_tail is None
+
+
+def test_turnover_z_rejects_infinite_std() -> None:
+    start = date(2026, 1, 1)
+    rows = []
+    for day in range(65):
+        turnover = 1e200 if day % 2 == 0 else -1e200
+        rows.append({
+            "symbol": "AAA",
+            "date": start + timedelta(days=day),
+            "open": 10.0,
+            "high": 10.0,
+            "low": 10.0,
+            "close": 10.0,
+            "raw_close": 10.0,
+            "volume": 100.0,
+            "amount": 1000.0,
+            "turnover_rate": turnover,
+        })
+    panel = _frame(rows)
+    frame = scoring.materialize_scoring_columns(panel, {"turnover_z_60d"})
+    _assert_frame_finite(frame, ["turnover_z_60d"], "turnover_z_60d")
+    assert frame["turnover_z_60d"].to_list()[-1] is None
+
+
+def test_scoring_ratio_sanitizes_numerator_and_denominator() -> None:
+    frame = pl.DataFrame({
+        "num": [1.0, NAN, INF, NINF, 6.0, 1.0, 1.0, 1.0],
+        "den": [0.0, 2.0, 2.0, 2.0, 3.0, NAN, INF, NINF],
+    })
+    out = frame.select(scoring._ratio(pl.col("num"), pl.col("den")).alias("ratio"))
+    values = out["ratio"].to_list()
+    assert values == [None, None, None, None, 2.0, None, None, None]

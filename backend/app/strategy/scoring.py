@@ -77,8 +77,9 @@ def scoring_dependencies(scoring: Mapping[str, Any]) -> set[str]:
 
 
 def _finite_expr(expr: pl.Expr) -> pl.Expr:
-    """NaN / ±inf 统一按缺失（null）处理。"""
-    return pl.when(expr.is_finite()).then(expr).otherwise(None)
+    """NaN / ±inf 统一按缺失（null）处理；先 cast(Float64) 兼容 Boolean/Int64/Float32。"""
+    casted = expr.cast(pl.Float64)
+    return pl.when(casted.is_finite()).then(casted).otherwise(None)
 
 
 def _composite_value_expr(available: set[str], name: str) -> pl.Expr | None:
@@ -98,7 +99,12 @@ def _composite_value_expr(available: set[str], name: str) -> pl.Expr | None:
         member_expr = _finite_expr(member_expr)
         mean = member_expr.mean().over("date")
         std = member_expr.std().over("date")
-        piece = pl.when(std > 0).then((member_expr - mean) / std).otherwise(None) * weight
+        piece = (
+            pl.when(std.is_finite() & (std > 0))
+            .then((member_expr - mean) / std)
+            .otherwise(None)
+            * weight
+        )
         total = piece if total is None else total + piece
     return _finite_expr(total) if total is not None else None
 
@@ -209,7 +215,8 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
         mean = baseline.rolling_mean(60, min_samples=60)
         std = baseline.rolling_std(60, min_samples=60)
         return (
-            pl.when(std > 0).then((pl.col("turnover_rate") - mean) / std)
+            pl.when(std.is_finite() & (std > 0))
+            .then((pl.col("turnover_rate") - mean) / std)
             .otherwise(None)
             .over("symbol")
         )
@@ -334,7 +341,7 @@ def materialize_scoring_columns(
         value = _finite_expr(pl.col(FACTOR_COLUMN))
         frame = transformed.with_columns(value.alias(str(name))).drop(FACTOR_COLUMN)
     expressions = [
-        expression.alias(name)
+        _finite_expr(expression).alias(name)
         for name in names
         if name not in frame.columns
         and (expression := scoring_value_expr(frame.columns, str(name))) is not None
@@ -343,9 +350,12 @@ def materialize_scoring_columns(
 
 
 def _ratio(numerator: pl.Expr, denominator: pl.Expr) -> pl.Expr:
-    return pl.when(denominator.is_not_null() & (denominator != 0)).then(
-        numerator / denominator
-    ).otherwise(None)
+    """安全比值：分子/分母非有限或分母为零一律为 null，且分母只展开一次。"""
+    denom = denominator.cast(pl.Float64).replace(
+        [0.0, float("nan"), float("inf"), float("-inf")],
+        [None, None, None, None],
+    )
+    return _finite_expr(_finite_expr(numerator) / denom)
 
 
 def _relative(numerator: pl.Expr, denominator: pl.Expr) -> pl.Expr:

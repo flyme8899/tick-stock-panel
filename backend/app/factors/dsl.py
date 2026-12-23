@@ -407,8 +407,11 @@ def _finite_simple(expr: pl.Expr) -> pl.Expr:
 
     ``when(is_finite)`` 对单列几乎零开销，明显快于 ``replace`` 的固定启动成本；
     复杂表达式不能用它，否则会把整棵表达式展开两次。
+    先 cast(Float64) 统一输出浮点类型并让 Boolean/Int64/Float32 也能判断有限性
+    （Boolean 列直接 ``is_finite()`` 会抛 InvalidOperationError）。
     """
-    return pl.when(expr.is_finite()).then(expr).otherwise(None)
+    casted = expr.cast(pl.Float64)
+    return pl.when(casted.is_finite()).then(casted).otherwise(None)
 
 
 def _is_simple_node(node: dict) -> bool:
@@ -418,8 +421,18 @@ def _is_simple_node(node: dict) -> bool:
 def _safe_div(
     numerator: pl.Expr, denominator: pl.Expr, *, simple_denominator: bool = False
 ) -> pl.Expr:
-    denom = _finite_simple(denominator) if simple_denominator else _finite(denominator)
-    return pl.when(denom.is_not_null() & (denom != 0)).then(numerator / denom).otherwise(None)
+    """安全除法: 零值/非有限分母与分子都在单遍内净化，输出只含有限值或 null。
+
+    ``denominator`` 只展开一次（cast + replace 单遍），避免把分母子树在
+    ``when/not_null/!=0/除法`` 里复制三份造成嵌套除法 3^d 的计划膨胀。
+    ``simple_denominator`` 仅为兼容既有调用保留，单遍 replace 已无分支成本差异。
+    """
+    del simple_denominator
+    denom = denominator.cast(pl.Float64).replace(
+        [0.0, float("nan"), float("inf"), float("-inf")],
+        [None, None, None, None],
+    )
+    return _finite(_finite(numerator) / denom)
 
 
 def _shift_weighted_sum(inner: pl.Expr, n: int) -> pl.Expr:
@@ -546,7 +559,7 @@ def _rolling_apply(inner: pl.Expr, op: str, n: int, extra: dict[str, float]) -> 
     if op == "ts_zscore":
         mean = inner.rolling_mean(n, min_samples=n)
         std = inner.rolling_std(n, min_samples=n)
-        return pl.when(std > 0).then((inner - mean) / std).otherwise(None)
+        return pl.when(std.is_finite() & (std > 0)).then((inner - mean) / std).otherwise(None)
     if op == "ts_quantile":
         return inner.rolling_quantile(extra.get("q", 0.5), window_size=n, min_samples=n)
     if op == "ts_qlinear":
@@ -704,12 +717,16 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
         if name == "zscore":
             mean = inner.mean().over("date")
             std = inner.std().over("date")
-            return pl.when(std > 0).then((inner - mean) / std).otherwise(None), False, False
+            return (
+                pl.when(std.is_finite() & (std > 0))
+                .then((inner - mean) / std)
+                .otherwise(None)
+            ), False, False
         k = constants.get("k", 3.0)
         mean = inner.mean().over("date")
         std = inner.std().over("date")
         return (
-            pl.when(std.is_not_null() & (std > 0))
+            pl.when(std.is_finite() & (std > 0))
             .then(inner.clip(mean - k * std, mean + k * std))
             .otherwise(inner)
         ), False, False
@@ -726,6 +743,8 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
             then_expr = then_expr.over("symbol")
         if else_window:
             else_expr = else_expr.over("symbol")
+        # 比较节点已把非有限值净化成 null；pl.when(null) 按 Polars/SQL 标准
+        # 走 otherwise 分支（条件为 null 既非 true 也不报错）。
         return pl.when(cond).then(then_expr).otherwise(else_expr), False, then_bool and else_bool
 
     args: list[pl.Expr | None] = []
