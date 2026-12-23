@@ -214,7 +214,10 @@ VISION_PROMPT = (
     "你是表格抽取器。下面这张图是公众号「ETF领航者」申赎表中的一张，正文几乎没有文字。\n"
     "只输出一个 JSON 对象，不要解释，不要编造看不清的数字。\n"
     "单位按图中印刷写入 unit（例如亿元、万份），不要把亿元换算成元。\n"
-    "净申购用正数，净赎回用负数。看不清就填 null。\n"
+    "净申购用正数，净赎回用负数。每格都必须按图上印刷数字原样保留全部小数位与小数点后的 0；"
+    "例如 0.01 必须写成 0.01，不得写成 0 或省略小数点后位；-0.01 必须保留负号，"
+    "不得写成 0.01 或 null。不要四舍五入，不要归零，不要取绝对值。"
+    "只有该格确实空白或完全被遮挡、无法辨认时才填 null。\n"
     "当日、5日、20日分别写入 net_1d、net_5d、net_20d。\n"
     "图上印的统计日写入 trade_date。只印了月和日就原样写成「M月D日」，不要补年份；"
     "印了完整年月日就写成 YYYY-MM-DD。看不清就留空字符串，不要猜。\n"
@@ -1593,30 +1596,87 @@ def _agreed_vision_date(left, right) -> str:
     return ""
 
 
-def agree_flow_signs(left: dict, right: dict) -> dict:
-    """两次抽取对同一格的正负号相反时，该格留空。只比较符号，不要求数值相等。"""
-    overview = _agree_fields(left.get("overview") or {}, right.get("overview") or {})
+def agree_flow_reads(
+    left: dict, right: dict, third: dict | None = None
+) -> tuple[dict, list[dict]]:
+    """合并两次抽取并逐格收集冲突。第三次只对冲突格多数决，不引入新行。"""
+    third_present = isinstance(third, dict)
+    conflicts: list[dict] = []
+    left_overview = left.get("overview") or {}
+    right_overview = right.get("overview") or {}
+    third_overview = (third.get("overview") or {}) if third_present else {}
+    overview = {}
+    for key in ("net_1d", "net_5d", "net_20d"):
+        lv, rv = _clean_num(left_overview.get(key)), _clean_num(right_overview.get(key))
+        if _values_conflict(lv, rv):
+            tv = third_overview.get(key)
+            candidates = [lv, rv, _clean_num(tv)]
+            value = _majority_value(candidates) if third_present else None
+            conflicts.append(
+                {
+                    "section": "overview",
+                    "code": "",
+                    "name": "overview",
+                    "field": key,
+                    "candidates": candidates,
+                    "value": value,
+                }
+            )
+            overview[key] = value
+        elif lv is not None:
+            overview[key] = lv
+        else:
+            overview[key] = rv
+    third_broad = (third.get("broad_index") or []) if third_present else None
+    third_categories = (third.get("categories") or []) if third_present else None
+    third_etfs = (third.get("etfs") or []) if third_present else None
     extracted = {
         "trade_date": _agreed_vision_date(left.get("trade_date"), right.get("trade_date")),
         "unit": left.get("unit") or right.get("unit") or "",
         "overview": overview,
         "broad_index": _cap_rows(
-            _agree_rows(left.get("broad_index") or [], right.get("broad_index") or []),
+            _agree_rows_with_conflicts(
+                left.get("broad_index") or [],
+                right.get("broad_index") or [],
+                third_broad,
+                section="broad_index",
+                conflicts=conflicts,
+            ),
             MAX_BROAD,
             label="宽基",
             cap_name="MAX_BROAD",
         ),
         "categories": _cap_rows(
-            _agree_rows(left.get("categories") or [], right.get("categories") or []),
+            _agree_rows_with_conflicts(
+                left.get("categories") or [],
+                right.get("categories") or [],
+                third_categories,
+                section="categories",
+                conflicts=conflicts,
+            ),
             MAX_CATEGORY,
             label="分类",
             cap_name="MAX_CATEGORY",
         ),
-        "etfs": _cap_etfs(_agree_rows(left.get("etfs") or [], right.get("etfs") or [])),
+        "etfs": _cap_etfs(
+            _agree_rows_with_conflicts(
+                left.get("etfs") or [],
+                right.get("etfs") or [],
+                third_etfs,
+                section="etfs",
+                conflicts=conflicts,
+            )
+        ),
     }
+    return _shrink(extracted), conflicts
+
+
+def agree_flow_signs(left: dict, right: dict) -> dict:
+    """两次抽取对同一格数值冲突时，该格留空；无冲突时保持首读优先。"""
+    extracted, _conflicts = agree_flow_reads(left, right)
     if not _has_number(extracted):
         raise ValueError("两次结果正负号不一致")
-    return _shrink(extracted)
+    return extracted
 
 
 def merge_flows(parts: list[dict]) -> dict:
@@ -2792,6 +2852,57 @@ def _vision_batch(
     return None, True
 
 
+def _warn_unresolved_flow_conflict(conflict: dict, reason: str) -> None:
+    logger.warning(
+        "ETF申赎核对冲突未定 section=%s code=%s name=%s field=%s candidates=%s reason=%s",
+        conflict.get("section") or "",
+        conflict.get("code") or "-",
+        conflict.get("name") or "-",
+        conflict.get("field") or "",
+        conflict.get("candidates"),
+        reason,
+    )
+
+
+def _resolve_flow_conflicts(
+    client,
+    images: list[str],
+    key: str,
+    model: str,
+    first: dict,
+    second: dict,
+    agreed: dict,
+    conflicts: list[dict],
+    *,
+    deadline: float | None,
+) -> dict:
+    """第三次读取只对冲突格多数决。读不到第三份或无多数时冲突格留空并告警。"""
+    third = None
+    reason = "budget_exhausted"
+    if not _deadline_expired(deadline):
+        try:
+            third, _third_empty, _third_stop = _read_vision(
+                client, images, key, model, deadline=deadline,
+            )
+        except ExtractBudgetExceededError:
+            reason = "budget_exhausted"
+        except ExtractFailedError:
+            reason = "third_read_failed"
+        except Exception:  # noqa: BLE001 - 第三读任何异常都按冲突落空，不沿用首读值
+            reason = "third_read_failed"
+        else:
+            reason = "third_read_empty" if third is None else ""
+    if third is None:
+        for conflict in conflicts:
+            _warn_unresolved_flow_conflict(conflict, reason)
+        return agreed
+    resolved, resolved_conflicts = agree_flow_reads(first, second, third)
+    for conflict in resolved_conflicts:
+        if conflict.get("value") is None:
+            _warn_unresolved_flow_conflict(conflict, "no_majority")
+    return resolved
+
+
 def _vision_batch_one(
     client, images: list[str], key: str, model: str, *, deadline: float | None = None,
 ) -> tuple[dict | None, bool]:
@@ -2838,11 +2949,16 @@ def _vision_batch_one(
     if second is None:
         logger.warning("ETF申赎正负号确认没有内容，沿用第一次结果")
         return first, True
-    try:
-        return agree_flow_signs(first, second), empty or confirm_empty
-    except ValueError:
+    agreed, conflicts = agree_flow_reads(first, second)
+    if conflicts:
+        agreed = _resolve_flow_conflicts(
+            client, images, key, model, first, second, agreed, conflicts,
+            deadline=deadline,
+        )
+    if not _has_number(agreed):
         logger.warning("ETF申赎两次结果正负号不一致")
         return None, empty or confirm_empty
+    return agreed, empty or confirm_empty
 
 
 def _read_vision(
@@ -3684,17 +3800,61 @@ def _signs_disagree(left, right) -> bool:
     return left_sign != right_sign
 
 
+_VOTE_TOL = 1e-9
+
+
+def _clean_num(value):
+    """_num 清洗并把 -0.0 归一为 0.0。"""
+    number = _num(value)
+    if number is None:
+        return None
+    return 0.0 if number == 0.0 else number
+
+
+def _values_conflict(left, right) -> bool:
+    """两格数值是否冲突：含 0 与非 0、异号、同号量级差；None 仍保持有值胜空值。"""
+    lv = _clean_num(left)
+    rv = _clean_num(right)
+    if lv is None or rv is None:
+        return False
+    if _signs_disagree(lv, rv):
+        return True
+    if (lv == 0.0) != (rv == 0.0):
+        return True
+    return lv != 0.0 and abs(lv - rv) > _VOTE_TOL
+
+
+def _majority_value(candidates):
+    """至少两个候选值互不冲突(1e-9 内一致)才取该值；单次有值或三者各异均返回 None。"""
+    values = []
+    for candidate in candidates:
+        number = _clean_num(candidate)
+        if number is not None:
+            values.append(number)
+    if len(values) < 2:
+        return None
+    for value in values:
+        if sum(1 for other in values if not _values_conflict(other, value)) >= 2:
+            return value
+    return None
+
+
 def _pick_num(row: dict, *keys: str):
+    """按显式 keys 顺序取首个数值；同周期别名冲突时返回 None。"""
+    if len(keys) == 1 and isinstance(keys[0], (tuple, list)):
+        keys = tuple(keys[0])
+    if not keys:
+        return None
     found = []
     for key in keys:
         if key not in row:
             continue
-        number = _num(row.get(key))
+        number = _clean_num(row.get(key))
         if number is not None:
             found.append(number)
     if not found:
         return None
-    if any(_signs_disagree(found[0], item) for item in found[1:]):
+    if any(_values_conflict(found[0], item) for item in found[1:]):
         return None
     return found[0]
 
@@ -3702,8 +3862,8 @@ def _pick_num(row: dict, *keys: str):
 def _agree_fields(left: dict, right: dict) -> dict:
     agreed = {}
     for key in ("net_1d", "net_5d", "net_20d"):
-        lv, rv = left.get(key), right.get(key)
-        if _signs_disagree(lv, rv):
+        lv, rv = _clean_num(left.get(key)), _clean_num(right.get(key))
+        if _values_conflict(lv, rv):
             agreed[key] = None
         elif lv is not None:
             agreed[key] = lv
@@ -3720,11 +3880,46 @@ def _row_identity(row: dict) -> str:
 
 
 def _agree_one(left: dict, right: dict) -> dict:
+    return _agree_one_with_conflicts(
+        left, right, None, section="", conflicts=None
+    )
+
+
+def _agree_one_with_conflicts(
+    left: dict,
+    right: dict,
+    third: dict | None,
+    *,
+    section: str,
+    conflicts: list[dict] | None,
+) -> dict:
     merged: dict = {"name": left.get("name") or right.get("name") or ""}
     if "code" in left or "code" in right:
         code = str(left.get("code") or right.get("code") or "")
         merged["code"] = code if re.fullmatch(r"\d{6}", code) else ""
-    merged.update(_agree_fields(left, right))
+    third_present = isinstance(third, dict)
+    for key in ("net_1d", "net_5d", "net_20d"):
+        lv, rv = _clean_num(left.get(key)), _clean_num(right.get(key))
+        if _values_conflict(lv, rv):
+            tv = third.get(key) if third_present else None
+            candidates = [lv, rv, _clean_num(tv)]
+            value = _majority_value(candidates) if third_present else None
+            if conflicts is not None:
+                conflicts.append(
+                    {
+                        "section": section,
+                        "code": str(merged.get("code") or ""),
+                        "name": str(merged.get("name") or ""),
+                        "field": key,
+                        "candidates": candidates,
+                        "value": value,
+                    }
+                )
+            merged[key] = value
+        elif lv is not None:
+            merged[key] = lv
+        else:
+            merged[key] = rv
     return merged
 
 
@@ -3733,19 +3928,45 @@ def _row_has_flow(row: dict) -> bool:
 
 
 def _agree_rows(left_rows: list, right_rows: list) -> list[dict]:
+    return _agree_rows_with_conflicts(
+        left_rows, right_rows, None, section="", conflicts=None
+    )
+
+
+def _agree_rows_with_conflicts(
+    left_rows: list,
+    right_rows: list,
+    third_rows: list | None,
+    *,
+    section: str,
+    conflicts: list[dict] | None,
+) -> list[dict]:
     right_map: dict[str, dict] = {}
     for row in right_rows:
         if isinstance(row, dict):
             right_map.setdefault(_row_identity(row), row)
+    third_map: dict[str, dict] = {}
+    if third_rows is not None:
+        for row in third_rows:
+            if isinstance(row, dict):
+                third_map.setdefault(_row_identity(row), row)
     seen: set[str] = set()
     agreed: list[dict] = []
     for row in left_rows:
         if not isinstance(row, dict):
             continue
         key = _row_identity(row)
+        if key in seen:
+            continue
         seen.add(key)
         other = right_map.get(key)
-        merged = _agree_one(row, other) if other is not None else row
+        if other is None:
+            merged = row
+        else:
+            third_row = third_map.get(key) if third_rows is not None else None
+            merged = _agree_one_with_conflicts(
+                row, other, third_row, section=section, conflicts=conflicts
+            )
         if _row_has_flow(merged):
             agreed.append(merged)
     for row in right_rows:

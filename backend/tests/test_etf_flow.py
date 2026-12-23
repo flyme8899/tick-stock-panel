@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 
 from app.config import settings
 from app.market_time import CN_TZ
+from app.news import etf_flow as ef
 from app.news.config import (
     VISION_OCR_MAX_TOKENS,
     source_configured,
@@ -54,6 +56,7 @@ from app.news.etf_flow import (
     is_check_morning,
     main,
     merge_flows,
+    next_business_day,
     normalize_flow,
     parse_netease_article,
     parse_netease_media,
@@ -61,7 +64,6 @@ from app.news.etf_flow import (
     parse_sogou_articles,
     parse_sogou_js_redirect,
     parse_vision_response,
-    next_business_day,
     parse_wechat_article,
     previous_trading_day,
     resolve_wechat_article_url,
@@ -801,10 +803,17 @@ def test_sign_mismatch_across_retries_clears_only_that_cell(news_db):
             {"name": "甲", "code": "510300.SH", "net_1d": -4.0, "net_5d": -1.2, "net_20d": 0.2},
         ],
     }
+    third = {
+        "overview": {"net_1d": 2.0, "net_5d": 2.0, "net_20d": -3.0},
+        "etfs": [
+            {"name": "甲", "code": "510300", "net_1d": 5.0, "net_5d": -1.0, "net_20d": 0.2},
+        ],
+    }
 
     answers = [
         _completion(json.dumps(first, ensure_ascii=False)),
         _completion(json.dumps(second, ensure_ascii=False)),
+        _completion(json.dumps(third, ensure_ascii=False)),
     ]
 
     class Seq(_ImageDownload):
@@ -817,7 +826,7 @@ def test_sign_mismatch_across_retries_clears_only_that_cell(news_db):
 
     client = Seq()
     extracted = _call_vision(client, ["https://nimg.ws.126.net/a.jpg"])
-    assert len(client.posts) == 2
+    assert len(client.posts) == 3
     assert extracted["overview"]["net_1d"] is None
     assert extracted["overview"]["net_5d"] == 2.0
     assert extracted["overview"]["net_20d"] == -3.0
@@ -2168,7 +2177,6 @@ def test_ingest_wechat_url_curl_cffi_fallback_still_extract_fail(news_db, monkey
 
 def test_ingest_wechat_url_curl_cffi_fallback_exception_not_swallowed(news_db, monkeypatch):
     """curl 自己抛错（网络/指纹不支持）不能吞成「HTTP 200 无事发生」。"""
-    published = datetime(2026, 10, 10, 7, 31, tzinfo=CN_TZ)
     client = Client(media="", wechat=_blocked_wechat_html())
 
     def boom(url: str):
@@ -2707,7 +2715,7 @@ def test_broad_sogou_search_can_confirm_a_mistitled_article(news_db):
         def get(self, url, params=None, headers=None):
             query = str((params or {}).get("query") or "")
             if "7月" in query or query == "ETF领航者 ETF基金申购和赎回":
-                self.sogou = wrong if "ETF基金申购和赎回" == query.split(" ", 1)[-1] else "<ul></ul>"
+                self.sogou = wrong if query.split(" ", 1)[-1] == "ETF基金申购和赎回" else "<ul></ul>"
                 if query == "ETF领航者 ETF基金申购和赎回":
                     self.sogou = wrong
                 elif "11月23日" in query:
@@ -2755,7 +2763,13 @@ def _vision_message(trade_date) -> dict:
 
 
 def test_printed_month_day_survives_vision_parse_and_store(news_db):
-    from app.news.etf_flow import ArticlePage, DateReviewError, _call_vision, _store_page, parse_vision_response
+    from app.news.etf_flow import (
+        ArticlePage,
+        DateReviewError,
+        _call_vision,
+        _store_page,
+        parse_vision_response,
+    )
 
     payload = _vision_message("11月23日")
     parsed = parse_vision_response(payload)
@@ -3342,3 +3356,483 @@ def test_cap_etfs_warning_reports_deduped_count(caplog):
     assert len(capped) == ef.MAX_ETF
     assert f"去重后抽取到 {ef.MAX_ETF + 10} 只 ETF" in caplog.text
     assert f"去重前 {len(rows)} 行" in caplog.text
+
+
+_CONFLICT_NAMES = {
+    "512980": "传媒ETF",
+    "159905": "深红利ETF",
+    "159859": "生物医药ETF",
+    "510230": "金融ETF",
+}
+
+
+def _conflict_doc(values: dict[str, dict]) -> dict:
+    """构造已规范化的 ETF 抽取结果；非冲突字段保持同值，避免额度裁剪干扰。"""
+    etfs = []
+    for code, fields in values.items():
+        row = {
+            "name": _CONFLICT_NAMES.get(code, f"ETF{code}"),
+            "code": code,
+            "net_1d": None,
+            "net_5d": -1.0,
+            "net_20d": -2.0,
+        }
+        row.update(fields)
+        etfs.append(row)
+    return {
+        "trade_date": "2026-12-22",
+        "unit": "亿元",
+        "overview": {"net_1d": 5.0, "net_5d": 6.0, "net_20d": 7.0},
+        "broad_index": [],
+        "categories": [],
+        "etfs": etfs,
+    }
+
+
+def _flow_by_code(extracted: dict) -> dict[str, dict]:
+    return {row["code"]: row for row in extracted["etfs"]}
+
+
+def _patch_reads(monkeypatch, answers):
+    calls: list[dict] = []
+
+    def fake(client, images, key, model, *, max_tokens=None, deadline=None):
+        index = len(calls)
+        calls.append({"model": model, "max_tokens": max_tokens, "deadline": deadline})
+        item = answers[index] if index < len(answers) else answers[-1]
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, tuple):
+            return item
+        return item, False, False
+
+    monkeypatch.setattr(ef, "_read_vision", fake)
+    return calls
+
+
+def _conflict_warnings(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and "ETF申赎核对冲突" in record.getMessage()
+    ]
+
+
+def test_values_conflict_rules():
+    assert ef._values_conflict(None, None) is False
+    assert ef._values_conflict(None, -0.01) is False
+    assert ef._values_conflict(-0.01, None) is False
+    assert ef._values_conflict(0.0, 0.0) is False
+    assert ef._values_conflict(0.01, 0.01) is False
+    assert ef._values_conflict(0.01, 0.0100000001) is False
+    assert ef._values_conflict(0.0, 0.01) is True
+    assert ef._values_conflict(0.01, 0.0) is True
+    assert ef._values_conflict(0.0, -0.04) is True
+    assert ef._values_conflict(0.01, -0.01) is True
+    assert ef._values_conflict(0.01, 0.07) is True
+    assert ef._values_conflict("0.0", "0.01") is True
+    assert ef._values_conflict(float("nan"), 0.01) is False
+    assert ef._values_conflict(float("inf"), 0.01) is False
+    assert ef._values_conflict("坏值", 0.01) is False
+
+
+def test_agree_fields_flags_zero_and_magnitude_conflicts():
+    agreed = ef._agree_fields({"net_1d": 0.0}, {"net_1d": 0.01})
+    assert agreed["net_1d"] is None
+    agreed = ef._agree_fields({"net_1d": 0.0}, {"net_1d": -0.04})
+    assert agreed["net_1d"] is None
+    agreed = ef._agree_fields({"net_1d": None}, {"net_1d": -0.01})
+    assert agreed["net_1d"] == -0.01
+    agreed = ef._agree_fields({"net_1d": 0.01}, {"net_1d": 0.07})
+    assert agreed["net_1d"] is None
+    agreed = ef._agree_fields({"net_1d": 0.01}, {"net_1d": 0.0100000001})
+    assert agreed["net_1d"] == 0.01
+    agreed = ef._agree_fields({"net_1d": 0.0}, {"net_1d": 0.0})
+    assert agreed["net_1d"] == 0.0
+
+
+def test_pick_num_rejects_tiny_value_conflicts():
+    assert ef._pick_num({"net_1d": 0, "day": 0.01}, "net_1d", "day") is None
+    assert ef._pick_num({"net_1d": 1, "day": -1}, "net_1d", "day") is None
+    assert ef._pick_num({"net_1d": 0.0, "day": -0.04}, "net_1d", "day") is None
+    assert ef._pick_num({"net_1d": 0.01, "day": 0.01}, "net_1d", "day") == 0.01
+    assert ef._pick_num({"net_1d": 0, "day": 0}, "net_1d", "day") == 0.0
+
+
+def test_majority_value_requires_two_matching_votes():
+    assert ef._majority_value([0.0, 0.0, 0.01]) == 0.0
+    assert ef._majority_value([0.0, 0.01, 0.01]) == 0.01
+    assert ef._majority_value([0.01, -0.01, -0.01]) == -0.01
+    assert ef._majority_value([0.01, 0.07, 0.07]) == 0.07
+    assert ef._majority_value([0.0, 0.01, None]) is None
+    assert ef._majority_value([0.01, -0.01, None]) is None
+    assert ef._majority_value([0.01, 0.07, None]) is None
+    assert ef._majority_value([0.01, 0.07, 0.02]) is None
+    assert ef._majority_value([None, None, None]) is None
+    assert ef._majority_value([0.01, None, None]) is None
+    assert ef._majority_value([0.01, 0.0100000001, 0.07]) == 0.01
+
+
+def test_majority_value_never_votes_conflicting_tiny_values():
+    assert ef._majority_value([0.0, 1e-10]) is None
+    assert ef._majority_value([0.0, 1e-10, 5.0]) is None
+    assert ef._majority_value([0.0, 1e-10, 1e-10]) == 1e-10
+    assert ef._majority_value([1e-10, -1e-10]) is None
+    assert ef._majority_value([1e-10, -1e-10, 5.0]) is None
+    assert ef._majority_value([1e-10, -1e-10, -1e-10]) == -1e-10
+    assert ef._majority_value([-0.0, 0.0]) == 0.0
+    assert repr(ef._majority_value([-0.0, 0.0])) == "0.0"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "third", "expected"),
+    [
+        (0.0, 1e-10, None, None),
+        (0.0, 1e-10, 5.0, None),
+        (0.0, 1e-10, 1e-10, 1e-10),
+        (1e-10, -1e-10, None, None),
+        (1e-10, -1e-10, 5.0, None),
+        (1e-10, -1e-10, -1e-10, -1e-10),
+    ],
+)
+def test_agree_flow_reads_tiny_value_conflict_end_to_end(first, second, third, expected):
+    left = _conflict_doc({"512980": {"net_1d": first}})
+    right = _conflict_doc({"512980": {"net_1d": second}})
+    left["overview"]["net_1d"] = first
+    right["overview"]["net_1d"] = second
+    if third is None:
+        agreed, conflicts = ef.agree_flow_reads(left, right)
+    else:
+        third_doc = _conflict_doc({"512980": {"net_1d": third}})
+        third_doc["overview"]["net_1d"] = third
+        agreed, conflicts = ef.agree_flow_reads(left, right, third_doc)
+    assert _flow_by_code(agreed)["512980"]["net_1d"] == expected
+    assert agreed["overview"]["net_1d"] == expected
+    last = [item for item in conflicts if item["field"] == "net_1d"]
+    assert {item["section"] for item in last} == {"overview", "etfs"}
+    assert all(item["value"] == expected for item in last)
+
+
+def test_agree_cleans_non_numeric_and_negative_zero():
+    for bad in (float("nan"), True, "N/A"):
+        agreed = ef._agree_fields({"net_1d": bad}, {"net_1d": 0.01})
+        assert agreed["net_1d"] == 0.01
+        merged = ef._agree_one_with_conflicts(
+            {"name": "A", "code": "512980", "net_1d": bad},
+            {"name": "A", "code": "512980", "net_1d": 0.01},
+            None,
+            section="etfs",
+            conflicts=None,
+        )
+        assert merged["net_1d"] == 0.01
+    agreed_zero = ef._agree_fields({"net_1d": -0.0}, {"net_1d": 0.0})
+    assert repr(agreed_zero["net_1d"]) == "0.0"
+    left = _conflict_doc({"512980": {"net_1d": None}})
+    right = _conflict_doc({"512980": {"net_1d": 0.01}})
+    left["overview"]["net_1d"] = float("nan")
+    right["overview"]["net_1d"] = 0.01
+    agreed, _ = ef.agree_flow_reads(left, right)
+    assert agreed["overview"]["net_1d"] == 0.01
+    assert _flow_by_code(agreed)["512980"]["net_1d"] == 0.01
+
+
+def test_agree_rows_dedupes_left_duplicate_identity():
+    left = [
+        {"code": "512980", "name": "A", "net_1d": 1.0},
+        {"code": "512980", "name": "A", "net_1d": 2.0},
+    ]
+    right = [{"code": "512980", "name": "A", "net_1d": 1.0}]
+    third = [{"code": "512980", "name": "A", "net_1d": 2.0}]
+    conflicts: list[dict] = []
+    agreed = ef._agree_rows_with_conflicts(
+        left, right, third, section="etfs", conflicts=conflicts
+    )
+    assert len(agreed) == 1
+    assert agreed[0]["net_1d"] == 1.0
+    assert conflicts == []
+
+
+def test_pick_num_requires_explicit_period_keys():
+    assert ef._pick_num({"net_1d": 1.0, "net_5d": 2.0}, ("net_1d",)) == 1.0
+    assert ef._pick_num({"net_1d": 1.0, "net_5d": 2.0}, "net_1d") == 1.0
+    assert ef._pick_num({"net_1d": 1.0, "net_5d": 2.0}) is None
+    assert ef._pick_num({"net_1d": 1.0, "day": 2.0}, "net_1d", "day") is None
+    assert ef._pick_num({"net_1d": 1.0, "day": 1.0}, "net_1d", "day") == 1.0
+
+
+def test_agree_flow_reads_collects_conflicts_and_third_votes():
+    first = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.0},
+            "159905": {"net_1d": 0.0},
+            "159859": {"net_1d": None},
+            "510230": {"net_1d": 0.0},
+        }
+    )
+    second = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.01},
+            "159905": {"net_1d": 0.07},
+            "159859": {"net_1d": -0.01},
+            "510230": {"net_1d": -0.04},
+        }
+    )
+    third = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.01},
+            "159905": {"net_1d": 0.07},
+            "159859": {"net_1d": 0.99},
+            "510230": {"net_1d": -0.04},
+        }
+    )
+
+    agreed, conflicts = ef.agree_flow_reads(first, second, third)
+    rows = _flow_by_code(agreed)
+    assert rows["512980"]["net_1d"] == 0.01
+    assert rows["159905"]["net_1d"] == 0.07
+    assert rows["159859"]["net_1d"] == -0.01
+    assert rows["510230"]["net_1d"] == -0.04
+    assert {(item["code"], item["field"]) for item in conflicts} == {
+        ("512980", "net_1d"),
+        ("159905", "net_1d"),
+        ("510230", "net_1d"),
+    }
+    assert all(item["value"] is not None for item in conflicts)
+
+    agreed_two, conflicts_two = ef.agree_flow_reads(first, second)
+    rows_two = _flow_by_code(agreed_two)
+    assert rows_two["512980"]["net_1d"] is None
+    assert rows_two["159905"]["net_1d"] is None
+    assert rows_two["159859"]["net_1d"] == -0.01
+    assert rows_two["510230"]["net_1d"] is None
+    assert len(conflicts_two) == 3
+    assert all(item["value"] is None for item in conflicts_two)
+    assert all(len(item["candidates"]) == 3 for item in conflicts_two)
+
+    signs = ef.agree_flow_signs(first, second)
+    signs_rows = _flow_by_code(signs)
+    assert signs_rows["512980"]["net_1d"] is None
+    assert signs_rows["159905"]["net_1d"] is None
+    assert signs_rows["159859"]["net_1d"] == -0.01
+    assert signs_rows["510230"]["net_1d"] is None
+
+
+def test_vision_batch_one_without_conflicts_calls_vision_twice(news_db, monkeypatch, caplog):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    first = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.01},
+            "159859": {"net_1d": None},
+            "510230": {"net_1d": -0.04},
+        }
+    )
+    second = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.0100000001},
+            "159859": {"net_1d": -0.01},
+            "510230": {"net_1d": -0.04},
+        }
+    )
+    calls = _patch_reads(monkeypatch, [first, second, AssertionError("不应有第三次读取")])
+
+    result, empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg"],
+        "vision-test-key",
+        "test-model",
+    )
+    assert len(calls) == 2
+    assert empty is False
+    rows = _flow_by_code(result)
+    assert rows["512980"]["net_1d"] == 0.01
+    assert rows["159859"]["net_1d"] == -0.01
+    assert rows["510230"]["net_1d"] == -0.04
+    assert _conflict_warnings(caplog) == []
+
+
+def test_vision_batch_one_resolves_conflict_cells_with_third_read(news_db, monkeypatch, caplog):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    first = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.0},
+            "159905": {"net_1d": 0.0},
+            "159859": {"net_1d": None},
+            "510230": {"net_1d": 0.0},
+        }
+    )
+    second = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.01},
+            "159905": {"net_1d": 0.07},
+            "159859": {"net_1d": -0.01},
+            "510230": {"net_1d": -0.04},
+        }
+    )
+    third = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.01},
+            "159905": {"net_1d": 0.07},
+            "159859": {"net_1d": 0.99},
+            "510230": {"net_1d": -0.04},
+        }
+    )
+    calls = _patch_reads(monkeypatch, [first, second, third])
+
+    result, empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg"],
+        "vision-test-key",
+        "test-model",
+    )
+    assert len(calls) == 3
+    assert empty is False
+    rows = _flow_by_code(result)
+    assert rows["512980"]["net_1d"] == 0.01
+    assert rows["159905"]["net_1d"] == 0.07
+    assert rows["159859"]["net_1d"] == -0.01
+    assert rows["510230"]["net_1d"] == -0.04
+    assert _conflict_warnings(caplog) == []
+
+
+def test_vision_batch_one_third_empty_clears_conflicts_and_warns(news_db, monkeypatch, caplog):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    first = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.0},
+            "159905": {"net_1d": 0.0},
+            "159859": {"net_1d": None},
+            "510230": {"net_1d": 0.0},
+        }
+    )
+    second = _conflict_doc(
+        {
+            "512980": {"net_1d": 0.01},
+            "159905": {"net_1d": 0.07},
+            "159859": {"net_1d": -0.01},
+            "510230": {"net_1d": -0.04},
+        }
+    )
+    calls = _patch_reads(monkeypatch, [first, second, (None, True, False)])
+
+    result, empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg"],
+        "vision-test-key",
+        "test-model",
+    )
+    assert len(calls) == 3
+    assert empty is False
+    rows = _flow_by_code(result)
+    assert rows["512980"]["net_1d"] is None
+    assert rows["159905"]["net_1d"] is None
+    assert rows["159859"]["net_1d"] == -0.01
+    assert rows["510230"]["net_1d"] is None
+
+    warnings = _conflict_warnings(caplog)
+    assert len(warnings) == 3
+    for code in ("512980", "159905", "510230"):
+        text = next(message for message in warnings if f"code={code}" in message)
+        assert "field=net_1d" in text
+        assert "candidates=[0.0," in text
+        assert "reason=third_read_empty" in text
+    assert "https://" not in caplog.text
+    assert "vision-test-key" not in caplog.text
+    assert "Bearer" not in caplog.text
+
+
+def test_vision_batch_one_third_failure_clears_conflicts_without_retry(
+    news_db, monkeypatch, caplog
+):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    first = _conflict_doc({"512980": {"net_1d": 0.0}, "159859": {"net_1d": None}})
+    second = _conflict_doc({"512980": {"net_1d": 0.01}, "159859": {"net_1d": -0.01}})
+    calls = _patch_reads(
+        monkeypatch,
+        [first, second, ef.ExtractFailedError("vision upstream HTTP 502 token=secret")],
+    )
+
+    result, empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg?token=secret"],
+        "vision-test-key",
+        "test-model",
+    )
+    assert len(calls) == 3
+    assert empty is False
+    rows = _flow_by_code(result)
+    assert rows["512980"]["net_1d"] is None
+    assert rows["159859"]["net_1d"] == -0.01
+    warnings = _conflict_warnings(caplog)
+    assert len(warnings) == 1
+    assert "code=512980" in warnings[0]
+    assert "field=net_1d" in warnings[0]
+    assert "candidates=[0.0, 0.01, None]" in warnings[0]
+    assert "reason=third_read_failed" in warnings[0]
+    assert "token=secret" not in caplog.text
+    assert "https://" not in caplog.text
+    assert "vision-test-key" not in caplog.text
+
+
+def test_vision_batch_one_third_budget_error_clears_conflicts_without_retry(
+    news_db, monkeypatch, caplog
+):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    first = _conflict_doc({"510230": {"net_1d": 0.0}})
+    second = _conflict_doc({"510230": {"net_1d": -0.04}})
+    calls = _patch_reads(
+        monkeypatch,
+        [first, second, ef.ExtractBudgetExceededError("单次抽取超出总时长预算")],
+    )
+
+    result, _empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg"],
+        "vision-test-key",
+        "test-model",
+    )
+    assert len(calls) == 3
+    assert _flow_by_code(result)["510230"]["net_1d"] is None
+    warnings = _conflict_warnings(caplog)
+    assert len(warnings) == 1
+    assert "code=510230" in warnings[0]
+    assert "candidates=[0.0, -0.04, None]" in warnings[0]
+    assert "reason=budget_exhausted" in warnings[0]
+
+
+def test_vision_batch_one_budget_exhausted_before_third_clears_conflicts(
+    news_db, monkeypatch, caplog
+):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    first = _conflict_doc({"159905": {"net_1d": 0.0}, "159859": {"net_1d": None}})
+    second = _conflict_doc({"159905": {"net_1d": 0.07}, "159859": {"net_1d": -0.01}})
+    calls = _patch_reads(monkeypatch, [first, second, AssertionError("预算耗尽不应读第三次")])
+
+    result, _empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg"],
+        "vision-test-key",
+        "test-model",
+        deadline=time.monotonic() - 1.0,
+    )
+    assert len(calls) == 2
+    rows = _flow_by_code(result)
+    assert rows["159905"]["net_1d"] is None
+    assert rows["159859"]["net_1d"] == -0.01
+    warnings = _conflict_warnings(caplog)
+    assert len(warnings) == 1
+    assert "code=159905" in warnings[0]
+    assert "field=net_1d" in warnings[0]
+    assert "candidates=[0.0, 0.07, None]" in warnings[0]
+    assert "reason=budget_exhausted" in warnings[0]
+
+
+def test_vision_prompt_keeps_tiny_decimals_and_negative_signs():
+    prompt = ef.VISION_PROMPT
+    assert "必须按图上印刷数字原样保留全部小数位与小数点后的 0" in prompt
+    assert "0.01 必须写成 0.01" in prompt
+    assert "不得写成 0 或省略小数点后位" in prompt
+    assert "-0.01 必须保留负号" in prompt
+    assert "不得写成 0.01 或 null" in prompt
+    assert "不要四舍五入，不要归零，不要取绝对值" in prompt
+    assert "只有该格确实空白或完全被遮挡、无法辨认时才填 null" in prompt
+    assert '"etfs":[{"name":"","code":"","net_1d":null,"net_5d":null,"net_20d":null}]' in prompt
