@@ -56,6 +56,7 @@ from app.news.etf_flow import (
     is_check_morning,
     main,
     merge_flows,
+    next_business_day,
     normalize_flow,
     parse_netease_article,
     parse_netease_media,
@@ -63,7 +64,6 @@ from app.news.etf_flow import (
     parse_sogou_articles,
     parse_sogou_js_redirect,
     parse_vision_response,
-    next_business_day,
     parse_wechat_article,
     previous_trading_day,
     resolve_wechat_article_url,
@@ -2177,7 +2177,6 @@ def test_ingest_wechat_url_curl_cffi_fallback_still_extract_fail(news_db, monkey
 
 def test_ingest_wechat_url_curl_cffi_fallback_exception_not_swallowed(news_db, monkeypatch):
     """curl 自己抛错（网络/指纹不支持）不能吞成「HTTP 200 无事发生」。"""
-    published = datetime(2026, 10, 10, 7, 31, tzinfo=CN_TZ)
     client = Client(media="", wechat=_blocked_wechat_html())
 
     def boom(url: str):
@@ -2716,7 +2715,7 @@ def test_broad_sogou_search_can_confirm_a_mistitled_article(news_db):
         def get(self, url, params=None, headers=None):
             query = str((params or {}).get("query") or "")
             if "7月" in query or query == "ETF领航者 ETF基金申购和赎回":
-                self.sogou = wrong if "ETF基金申购和赎回" == query.split(" ", 1)[-1] else "<ul></ul>"
+                self.sogou = wrong if query.split(" ", 1)[-1] == "ETF基金申购和赎回" else "<ul></ul>"
                 if query == "ETF领航者 ETF基金申购和赎回":
                     self.sogou = wrong
                 elif "11月23日" in query:
@@ -2764,7 +2763,13 @@ def _vision_message(trade_date) -> dict:
 
 
 def test_printed_month_day_survives_vision_parse_and_store(news_db):
-    from app.news.etf_flow import ArticlePage, DateReviewError, _call_vision, _store_page, parse_vision_response
+    from app.news.etf_flow import (
+        ArticlePage,
+        DateReviewError,
+        _call_vision,
+        _store_page,
+        parse_vision_response,
+    )
 
     payload = _vision_message("11月23日")
     parsed = parse_vision_response(payload)
@@ -3447,11 +3452,11 @@ def test_agree_fields_flags_zero_and_magnitude_conflicts():
 
 
 def test_pick_num_rejects_tiny_value_conflicts():
-    assert ef._pick_num({"net_1d": 0, "day": 0.01}) is None
-    assert ef._pick_num({"net_1d": 1, "day": -1}) is None
-    assert ef._pick_num({"net_1d": 0.0, "day": -0.04}) is None
-    assert ef._pick_num({"net_1d": 0.01, "day": 0.01}) == 0.01
-    assert ef._pick_num({"net_1d": 0, "day": 0}) == 0.0
+    assert ef._pick_num({"net_1d": 0, "day": 0.01}, "net_1d", "day") is None
+    assert ef._pick_num({"net_1d": 1, "day": -1}, "net_1d", "day") is None
+    assert ef._pick_num({"net_1d": 0.0, "day": -0.04}, "net_1d", "day") is None
+    assert ef._pick_num({"net_1d": 0.01, "day": 0.01}, "net_1d", "day") == 0.01
+    assert ef._pick_num({"net_1d": 0, "day": 0}, "net_1d", "day") == 0.0
 
 
 def test_majority_value_requires_two_matching_votes():
@@ -3466,6 +3471,93 @@ def test_majority_value_requires_two_matching_votes():
     assert ef._majority_value([None, None, None]) is None
     assert ef._majority_value([0.01, None, None]) is None
     assert ef._majority_value([0.01, 0.0100000001, 0.07]) == 0.01
+
+
+def test_majority_value_never_votes_conflicting_tiny_values():
+    assert ef._majority_value([0.0, 1e-10]) is None
+    assert ef._majority_value([0.0, 1e-10, 5.0]) is None
+    assert ef._majority_value([0.0, 1e-10, 1e-10]) == 1e-10
+    assert ef._majority_value([1e-10, -1e-10]) is None
+    assert ef._majority_value([1e-10, -1e-10, 5.0]) is None
+    assert ef._majority_value([1e-10, -1e-10, -1e-10]) == -1e-10
+    assert ef._majority_value([-0.0, 0.0]) == 0.0
+    assert repr(ef._majority_value([-0.0, 0.0])) == "0.0"
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "third", "expected"),
+    [
+        (0.0, 1e-10, None, None),
+        (0.0, 1e-10, 5.0, None),
+        (0.0, 1e-10, 1e-10, 1e-10),
+        (1e-10, -1e-10, None, None),
+        (1e-10, -1e-10, 5.0, None),
+        (1e-10, -1e-10, -1e-10, -1e-10),
+    ],
+)
+def test_agree_flow_reads_tiny_value_conflict_end_to_end(first, second, third, expected):
+    left = _conflict_doc({"512980": {"net_1d": first}})
+    right = _conflict_doc({"512980": {"net_1d": second}})
+    left["overview"]["net_1d"] = first
+    right["overview"]["net_1d"] = second
+    if third is None:
+        agreed, conflicts = ef.agree_flow_reads(left, right)
+    else:
+        third_doc = _conflict_doc({"512980": {"net_1d": third}})
+        third_doc["overview"]["net_1d"] = third
+        agreed, conflicts = ef.agree_flow_reads(left, right, third_doc)
+    assert _flow_by_code(agreed)["512980"]["net_1d"] == expected
+    assert agreed["overview"]["net_1d"] == expected
+    last = [item for item in conflicts if item["field"] == "net_1d"]
+    assert {item["section"] for item in last} == {"overview", "etfs"}
+    assert all(item["value"] == expected for item in last)
+
+
+def test_agree_cleans_non_numeric_and_negative_zero():
+    for bad in (float("nan"), True, "N/A"):
+        agreed = ef._agree_fields({"net_1d": bad}, {"net_1d": 0.01})
+        assert agreed["net_1d"] == 0.01
+        merged = ef._agree_one_with_conflicts(
+            {"name": "A", "code": "512980", "net_1d": bad},
+            {"name": "A", "code": "512980", "net_1d": 0.01},
+            None,
+            section="etfs",
+            conflicts=None,
+        )
+        assert merged["net_1d"] == 0.01
+    agreed_zero = ef._agree_fields({"net_1d": -0.0}, {"net_1d": 0.0})
+    assert repr(agreed_zero["net_1d"]) == "0.0"
+    left = _conflict_doc({"512980": {"net_1d": None}})
+    right = _conflict_doc({"512980": {"net_1d": 0.01}})
+    left["overview"]["net_1d"] = float("nan")
+    right["overview"]["net_1d"] = 0.01
+    agreed, _ = ef.agree_flow_reads(left, right)
+    assert agreed["overview"]["net_1d"] == 0.01
+    assert _flow_by_code(agreed)["512980"]["net_1d"] == 0.01
+
+
+def test_agree_rows_dedupes_left_duplicate_identity():
+    left = [
+        {"code": "512980", "name": "A", "net_1d": 1.0},
+        {"code": "512980", "name": "A", "net_1d": 2.0},
+    ]
+    right = [{"code": "512980", "name": "A", "net_1d": 1.0}]
+    third = [{"code": "512980", "name": "A", "net_1d": 2.0}]
+    conflicts: list[dict] = []
+    agreed = ef._agree_rows_with_conflicts(
+        left, right, third, section="etfs", conflicts=conflicts
+    )
+    assert len(agreed) == 1
+    assert agreed[0]["net_1d"] == 1.0
+    assert conflicts == []
+
+
+def test_pick_num_requires_explicit_period_keys():
+    assert ef._pick_num({"net_1d": 1.0, "net_5d": 2.0}, ("net_1d",)) == 1.0
+    assert ef._pick_num({"net_1d": 1.0, "net_5d": 2.0}, "net_1d") == 1.0
+    assert ef._pick_num({"net_1d": 1.0, "net_5d": 2.0}) is None
+    assert ef._pick_num({"net_1d": 1.0, "day": 2.0}, "net_1d", "day") is None
+    assert ef._pick_num({"net_1d": 1.0, "day": 1.0}, "net_1d", "day") == 1.0
 
 
 def test_agree_flow_reads_collects_conflicts_and_third_votes():

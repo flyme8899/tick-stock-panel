@@ -1607,10 +1607,10 @@ def agree_flow_reads(
     third_overview = (third.get("overview") or {}) if third_present else {}
     overview = {}
     for key in ("net_1d", "net_5d", "net_20d"):
-        lv, rv = left_overview.get(key), right_overview.get(key)
+        lv, rv = _clean_num(left_overview.get(key)), _clean_num(right_overview.get(key))
         if _values_conflict(lv, rv):
             tv = third_overview.get(key)
-            candidates = [_num(lv), _num(rv), _num(tv)]
+            candidates = [lv, rv, _clean_num(tv)]
             value = _majority_value(candidates) if third_present else None
             conflicts.append(
                 {
@@ -3801,13 +3801,20 @@ def _signs_disagree(left, right) -> bool:
 
 
 _VOTE_TOL = 1e-9
-_FLOW_NUM_KEYS = ("net_1d", "day", "d1", "net_5d", "d5", "net_20d", "d20")
+
+
+def _clean_num(value):
+    """_num 清洗并把 -0.0 归一为 0.0。"""
+    number = _num(value)
+    if number is None:
+        return None
+    return 0.0 if number == 0.0 else number
 
 
 def _values_conflict(left, right) -> bool:
     """两格数值是否冲突：含 0 与非 0、异号、同号量级差；None 仍保持有值胜空值。"""
-    lv = _num(left)
-    rv = _num(right)
+    lv = _clean_num(left)
+    rv = _clean_num(right)
     if lv is None or rv is None:
         return False
     if _signs_disagree(lv, rv):
@@ -3818,28 +3825,31 @@ def _values_conflict(left, right) -> bool:
 
 
 def _majority_value(candidates):
-    """至少两个候选值在 1e-9 内一致才取该值；单次有值或三者各异均返回 None。"""
+    """至少两个候选值互不冲突(1e-9 内一致)才取该值；单次有值或三者各异均返回 None。"""
     values = []
     for candidate in candidates:
-        number = _num(candidate)
+        number = _clean_num(candidate)
         if number is not None:
             values.append(number)
     if len(values) < 2:
         return None
     for value in values:
-        if sum(1 for other in values if abs(other - value) <= _VOTE_TOL) >= 2:
-            return 0.0 if value == 0.0 else value
+        if sum(1 for other in values if not _values_conflict(other, value)) >= 2:
+            return value
     return None
 
 
 def _pick_num(row: dict, *keys: str):
+    """按显式 keys 顺序取首个数值；同周期别名冲突时返回 None。"""
+    if len(keys) == 1 and isinstance(keys[0], (tuple, list)):
+        keys = tuple(keys[0])
     if not keys:
-        keys = _FLOW_NUM_KEYS
+        return None
     found = []
     for key in keys:
         if key not in row:
             continue
-        number = _num(row.get(key))
+        number = _clean_num(row.get(key))
         if number is not None:
             found.append(number)
     if not found:
@@ -3852,7 +3862,7 @@ def _pick_num(row: dict, *keys: str):
 def _agree_fields(left: dict, right: dict) -> dict:
     agreed = {}
     for key in ("net_1d", "net_5d", "net_20d"):
-        lv, rv = left.get(key), right.get(key)
+        lv, rv = _clean_num(left.get(key)), _clean_num(right.get(key))
         if _values_conflict(lv, rv):
             agreed[key] = None
         elif lv is not None:
@@ -3889,10 +3899,10 @@ def _agree_one_with_conflicts(
         merged["code"] = code if re.fullmatch(r"\d{6}", code) else ""
     third_present = isinstance(third, dict)
     for key in ("net_1d", "net_5d", "net_20d"):
-        lv, rv = left.get(key), right.get(key)
+        lv, rv = _clean_num(left.get(key)), _clean_num(right.get(key))
         if _values_conflict(lv, rv):
             tv = third.get(key) if third_present else None
-            candidates = [_num(lv), _num(rv), _num(tv)]
+            candidates = [lv, rv, _clean_num(tv)]
             value = _majority_value(candidates) if third_present else None
             if conflicts is not None:
                 conflicts.append(
@@ -3946,6 +3956,8 @@ def _agree_rows_with_conflicts(
         if not isinstance(row, dict):
             continue
         key = _row_identity(row)
+        if key in seen:
+            continue
         seen.add(key)
         other = right_map.get(key)
         if other is None:
