@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -388,12 +389,37 @@ def _semantic_walk(node: dict, errors: list[DslError], constants_by_call: dict[i
 _CMP_METHOD = {">": "gt", ">=": "ge", "<": "lt", "<=": "le", "==": "eq", "!=": "ne"}
 
 
-def _safe_div(numerator: pl.Expr, denominator: pl.Expr) -> pl.Expr:
-    return (
-        pl.when(denominator.is_not_null() & (denominator != 0))
-        .then(numerator / denominator)
-        .otherwise(None)
+def _finite(expr: pl.Expr) -> pl.Expr:
+    """把 NaN / ±inf 统一收敛为 null（缺失），有限值原样保留。
+
+    ``replace`` 在 Polars 原生单遍执行并对 null 原样保真；相比
+    ``when(expr.is_finite()).then(expr).otherwise(None)`` 会把 ``expr`` 展开两次，
+    ``replace`` 只保留一份表达式计划，显著降低深公式的编译与扫描开销。
+    ``cast(Float64)`` 让整数常量/整数列也能按浮点规则吸附 NaN / ±inf。
+    """
+    return expr.cast(pl.Float64).replace(
+        [float("nan"), float("inf"), float("-inf")], [None, None, None]
     )
+
+
+def _finite_simple(expr: pl.Expr) -> pl.Expr:
+    """单列/常量叶子的轻量非有限净化。
+
+    ``when(is_finite)`` 对单列几乎零开销，明显快于 ``replace`` 的固定启动成本；
+    复杂表达式不能用它，否则会把整棵表达式展开两次。
+    """
+    return pl.when(expr.is_finite()).then(expr).otherwise(None)
+
+
+def _is_simple_node(node: dict) -> bool:
+    return node.get("kind") in ("num", "col")
+
+
+def _safe_div(
+    numerator: pl.Expr, denominator: pl.Expr, *, simple_denominator: bool = False
+) -> pl.Expr:
+    denom = _finite_simple(denominator) if simple_denominator else _finite(denominator)
+    return pl.when(denom.is_not_null() & (denom != 0)).then(numerator / denom).otherwise(None)
 
 
 def _shift_weighted_sum(inner: pl.Expr, n: int) -> pl.Expr:
@@ -420,8 +446,8 @@ def _regression_parts(inner: pl.Expr, n: int) -> tuple[pl.Expr, pl.Expr, float, 
 def _extreme_index_numpy(values: pl.Series, n: int, *, high: bool) -> pl.Series:
     """一条序列一次算出全部窗口的极值位置。语义对齐 polars ``arg_max`` / ``arg_min``。
 
-    1-based，1 = 窗口最旧；并列取最先出现；窗口未满或含 null 则为空。
-    NaN 不计入 null，极值在有限值里找；整窗都是 NaN 时位置为 1（与 polars 一致）。
+    1-based，1 = 窗口最旧；并列取最先出现；窗口未满或含 null / NaN / ±inf 则为空。
+    非有限值统一视作缺失，不参与极值位置竞争。
     """
     length = values.len()
     if length == 0:
@@ -430,13 +456,16 @@ def _extreme_index_numpy(values: pl.Series, n: int, *, high: bool) -> pl.Series:
     empty = pl.Series(values.name, [None] * length, dtype=pl.Float64)
     if n <= 0 or length < n:
         return empty
-    array = np.ascontiguousarray(casted.to_numpy(), dtype=np.float64)
+    # 非有限值按缺失处理：窗口内含任一 NaN/±inf（或 null）时结果为空。
+    array = np.array(casted.to_numpy(), dtype=np.float64, copy=True)
+    finite_mask = np.isfinite(array)
+    array[~finite_mask] = np.nan
     out = np.full(length, np.nan, dtype=np.float64)
     windows = np.lib.stride_tricks.sliding_window_view(array, n)
-    if not np.isnan(array).any():
+    if finite_mask.all():
         index = np.argmax(windows, axis=1) if high else np.argmin(windows, axis=1)
     else:
-        nulls = np.ascontiguousarray(casted.is_null().to_numpy(), dtype=bool)
+        nulls = ~finite_mask
         has_null = np.lib.stride_tricks.sliding_window_view(nulls, n).any(axis=1)
         finite = ~np.isnan(windows)
         if high:
@@ -551,7 +580,7 @@ def _rolling_apply(inner: pl.Expr, op: str, n: int, extra: dict[str, float]) -> 
             term = (n - i) * inner.shift(i)
             weighted = term if weighted is None else weighted + term
         assert weighted is not None
-        return _safe_div(weighted, pl.lit(float(n * (n + 1) / 2)))
+        return _safe_div(weighted, pl.lit(float(n * (n + 1) / 2)), simple_denominator=True)
     raise AssertionError(op)
 
 
@@ -563,7 +592,11 @@ def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
     """
     kind = node["kind"]
     if kind == "num":
-        return pl.lit(node["value"]), False, False
+        value = node["value"]
+        literal = pl.lit(value)
+        if isinstance(value, (int, float)) and not math.isfinite(value):
+            literal = _finite(literal)
+        return literal, False, False
     if kind == "col":
         # 基准列/base 因子/虚拟因子统一以列引用; 虚拟因子由调用方物化 (运行期缺列 fail-closed)
         return pl.col(node["value"]), False, False
@@ -574,8 +607,8 @@ def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
         return -operand, needs_window, False
     if kind == "bin":
         op = node["value"]
-        left, left_window, _ = _compile_node(node["children"][0])
-        right, right_window, _ = _compile_node(node["children"][1])
+        left, left_window, left_bool = _compile_node(node["children"][0])
+        right, right_window, right_bool = _compile_node(node["children"][1])
         if left is None or right is None:
             return None, False, False
         if left_window:
@@ -589,8 +622,21 @@ def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
         if op == "*":
             return left * right, False, False
         if op == "/":
-            return _safe_div(left, right), False, False
+            right_simple = _is_simple_node(node["children"][1]) and not right_window
+            return _safe_div(left, right, simple_denominator=right_simple), False, False
         if op in _CMP_METHOD:
+            if not left_bool:
+                left = (
+                    _finite_simple(left)
+                    if _is_simple_node(node["children"][0]) and not left_window
+                    else _finite(left)
+                )
+            if not right_bool:
+                right = (
+                    _finite_simple(right)
+                    if _is_simple_node(node["children"][1]) and not right_window
+                    else _finite(right)
+                )
             return getattr(left, _CMP_METHOD[op])(right), False, True
         if op == "and":
             return left & right, False, True
@@ -614,17 +660,27 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
             return None, False, False
         if inner_bool:
             inner = inner.cast(pl.Float64)
+        inner = (
+            _finite_simple(inner)
+            if _is_simple_node(children[0]) and not inner_bool
+            else _finite(inner)
+        )
         if name in ("ts_corr", "ts_cov"):
             second, _, second_bool = _compile_node(children[1])
             if second is None:
                 return None, False, False
             if second_bool:
                 second = second.cast(pl.Float64)
+            second = (
+                _finite_simple(second)
+                if _is_simple_node(children[1]) and not second_bool
+                else _finite(second)
+            )
             n = int(constants.get("n", 0))
             expr = (
-                pl.rolling_corr(inner, second, window_size=n)
+                pl.rolling_corr(inner, second, window_size=n, min_samples=n)
                 if name == "ts_corr"
-                else pl.rolling_cov(inner, second, window_size=n)
+                else pl.rolling_cov(inner, second, window_size=n, min_samples=n)
             )
             return expr, True, False
         expr = _rolling_apply(inner, name, int(constants.get("n", 0)), constants)
@@ -636,9 +692,15 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
             return None, False, False
         if inner_window:
             inner = inner.over("symbol")
+        inner = (
+            _finite_simple(inner)
+            if _is_simple_node(children[0]) and not inner_window
+            else _finite(inner)
+        )
         if name == "rank":
             count = inner.count().over("date")
-            return inner.rank(method="average").over("date") / count, False, False
+            ranked = inner.rank(method="average").over("date")
+            return pl.when(count > 0).then(ranked / count).otherwise(None), False, False
         if name == "zscore":
             mean = inner.mean().over("date")
             std = inner.std().over("date")
@@ -646,12 +708,16 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
         k = constants.get("k", 3.0)
         mean = inner.mean().over("date")
         std = inner.std().over("date")
-        return inner.clip(mean - k * std, mean + k * std), False, False
+        return (
+            pl.when(std.is_not_null() & (std > 0))
+            .then(inner.clip(mean - k * std, mean + k * std))
+            .otherwise(inner)
+        ), False, False
 
     if name == "if_else":
         cond, cond_window, _ = _compile_node(children[0])
-        then_expr, then_window, _ = _compile_node(children[1])
-        else_expr, else_window, _ = _compile_node(children[2])
+        then_expr, then_window, then_bool = _compile_node(children[1])
+        else_expr, else_window, else_bool = _compile_node(children[2])
         if cond is None or then_expr is None or else_expr is None:
             return None, False, False
         if cond_window:
@@ -660,7 +726,7 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
             then_expr = then_expr.over("symbol")
         if else_window:
             else_expr = else_expr.over("symbol")
-        return pl.when(cond).then(then_expr).otherwise(else_expr), False, False
+        return pl.when(cond).then(then_expr).otherwise(else_expr), False, then_bool and else_bool
 
     args: list[pl.Expr | None] = []
     arg_windows: list[bool] = []
@@ -673,7 +739,11 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
     resolved: list[pl.Expr] = []
     for arg, arg_window in zip(args, arg_windows, strict=True):
         resolved.append(arg.over("symbol") if arg_window else arg)
-    first = resolved[0]
+    first = (
+        _finite_simple(resolved[0])
+        if _is_simple_node(children[0]) and not arg_windows[0]
+        else _finite(resolved[0])
+    )
     if name == "log":
         return pl.when(first > 0).then(first.log()).otherwise(None), False, False
     if name == "abs":
@@ -687,9 +757,19 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
     if name == "clamp":
         return first.clip(constants.get("lo"), constants.get("hi")), False, False
     if name == "min":
-        return pl.min_horizontal(*resolved), False, False
+        return pl.min_horizontal(*[
+            _finite_simple(arg)
+            if _is_simple_node(children[i]) and not arg_windows[i]
+            else _finite(arg)
+            for i, arg in enumerate(resolved)
+        ]), False, False
     if name == "max":
-        return pl.max_horizontal(*resolved), False, False
+        return pl.max_horizontal(*[
+            _finite_simple(arg)
+            if _is_simple_node(children[i]) and not arg_windows[i]
+            else _finite(arg)
+            for i, arg in enumerate(resolved)
+        ]), False, False
     return None, False, False
 
 
@@ -879,6 +959,11 @@ def compile_formula(text: str) -> CompiledFormula:
         compiled = compiled.over("symbol")
     if is_bool:
         compiled = compiled.cast(pl.Float64)
+    compiled = (
+        _finite_simple(compiled)
+        if _is_simple_node(final_ast) and not needs_window and not is_bool
+        else _finite(compiled)
+    )
 
     # 运行期帧变换: 检查全部引用列 (基准依赖 + 引用因子) 存在, 否则 None (E013 fail-closed)
     required_columns = set(dependencies) | set(referenced_factors)

@@ -76,6 +76,11 @@ def scoring_dependencies(scoring: Mapping[str, Any]) -> set[str]:
     return dependencies
 
 
+def _finite_expr(expr: pl.Expr) -> pl.Expr:
+    """NaN / ±inf 统一按缺失（null）处理。"""
+    return pl.when(expr.is_finite()).then(expr).otherwise(None)
+
+
 def _composite_value_expr(available: set[str], name: str) -> pl.Expr | None:
     """复合因子值 = Σ w_i * 截面 zscore(成员值); 成员可为已物化列或虚拟因子。"""
     spec = _registry_get_factor(name)
@@ -90,11 +95,12 @@ def _composite_value_expr(available: set[str], name: str) -> pl.Expr | None:
         )
         if member_expr is None:
             return None
+        member_expr = _finite_expr(member_expr)
         mean = member_expr.mean().over("date")
         std = member_expr.std().over("date")
         piece = pl.when(std > 0).then((member_expr - mean) / std).otherwise(None) * weight
         total = piece if total is None else total + piece
-    return total
+    return _finite_expr(total) if total is not None else None
 
 
 def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
@@ -322,17 +328,10 @@ def materialize_scoring_columns(
         transformed = compiled.frame_transform(frame)
         if transformed is None:
             continue
-        value = pl.col(FACTOR_COLUMN)
-        # gtja191 一族把 NaN 与 ±inf 统一收敛成 null。
-        # 该组部分公式用 ts_corr / ts_cov, 而 pl.rolling_corr 在窗口内方差为 0 或含 null
-        # 时会输出 NaN, 某些路径下还会吐出 ±inf。NaN 能穿过 `_calc_ic` 的 is_not_null
-        # 过滤, 把当天的 Rank IC 变成 NaN; ±inf 更糟, 它会作为极端值参与排序, 直接扭曲
-        # 分组。null 才是"这条样本无法定义"。
-        # `is_finite()` 对 null 返回 null, `when(...).then(...).otherwise(None)` 正好
-        # 把 null 保留为 null、把 NaN/±inf 一并变成 null。
-        # 只对本族生效: alpha158 等既有使用者的数值口径保持不变。
-        if str(name).startswith("gtja_"):
-            value = pl.when(value.is_finite()).then(value).otherwise(None)
+        # DSL 已在每个算子出口把 NaN / ±inf 收敛为 null；这里再统一兜底一次，
+        # 覆盖全部 custom 因子（不只 gtja_ 前缀），避免任何路径的漏网非有限值
+        # 穿过 is_not_null 过滤或作为极端值扭曲截面排序。
+        value = _finite_expr(pl.col(FACTOR_COLUMN))
         frame = transformed.with_columns(value.alias(str(name))).drop(FACTOR_COLUMN)
     expressions = [
         expression.alias(name)

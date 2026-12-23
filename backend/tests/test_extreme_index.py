@@ -1,8 +1,9 @@
-"""ts_argmax / ts_argmin 与旧 rolling_map 语义对齐。
+"""ts_argmax / ts_argmin 的窗口极值位置口径。
 
 旧实现每个窗口回调一次 Python，全市场会占满 polars 线程池。
 新实现每个 symbol 序列只进一次 numpy。这里用现有 Alpha158 因子和
-手写边界（NaN、null、窗口不足、并列极值）锁定结果不变。
+手写边界（NaN、±inf、null、窗口不足、并列极值）锁定结果：
+NaN/±inf/null 一律按缺失处理，窗口内含任一缺失则输出为空。
 """
 from __future__ import annotations
 
@@ -20,20 +21,31 @@ from app.strategy.scoring import materialize_scoring_columns
 
 
 def _legacy_index(frame: pl.DataFrame, column: str, n: int, *, high: bool) -> list[float | None]:
-    """旧 rolling_map 口径，只留在测试里当对照。"""
-
-    def _reduce(values: pl.Series) -> float | None:
-        if values.len() != n or values.null_count() > 0:
-            return None
-        index = values.arg_max() if high else values.arg_min()
-        if index is None:
-            return None
-        return float(index) + 1.0
-
-    series = frame.select(
-        pl.col(column).rolling_map(_reduce, window_size=n, min_samples=n).over("symbol").alias("v")
-    )["v"]
-    return [_none_if_nan(value) for value in series.to_list()]
+    """独立 Python 对照口径：非有限值按缺失，含缺失的窗口为空。"""
+    result: list[float | None] = [None] * frame.height
+    groups: dict[object, list[tuple[int, object]]] = {}
+    for row_index, (symbol, value) in enumerate(zip(frame["symbol"].to_list(), frame[column].to_list(), strict=True)):
+        groups.setdefault(symbol, []).append((row_index, value))
+    for items in groups.values():
+        for index, (row_index, _) in enumerate(items):
+            window = items[max(0, index - n + 1): index + 1]
+            if len(window) < n:
+                continue
+            numeric: list[float] = []
+            for _, value in window:
+                if value is None:
+                    break
+                number = float(value)  # type: ignore[arg-type]
+                if not math.isfinite(number):
+                    break
+                numeric.append(number)
+            else:
+                best = 0
+                for position in range(1, n):
+                    if (numeric[position] > numeric[best]) if high else (numeric[position] < numeric[best]):
+                        best = position
+                result[row_index] = float(best) + 1.0
+    return result
 
 
 def _none_if_nan(value: object) -> float | None:
@@ -115,9 +127,9 @@ def test_argmax_argmin_match_legacy_on_boundaries() -> None:
     assert _eval("ts_argmax(high, 3)", ties)[2] == pytest.approx(2.0)
     assert _eval("ts_argmin(low, 3)", ties)[2] == pytest.approx(2.0)
 
-    # 整窗 NaN：polars arg_max 返回 0，1-based 为 1。null 则整窗为空。
+    # 整窗 NaN 或 null：非有限值按缺失处理，结果均为空。
     nan_window = _frame(_bars("AAA", [float("nan"), float("nan"), float("nan")]))
-    assert _eval("ts_argmax(high, 3)", nan_window)[2] == pytest.approx(1.0)
+    assert _eval("ts_argmax(high, 3)", nan_window)[2] is None
     null_window = _frame(_bars("AAA", [None, None, None]))
     assert _eval("ts_argmax(high, 3)", null_window)[2] is None
 
