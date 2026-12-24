@@ -91,7 +91,14 @@ def _text(name: str) -> str:
 
 
 def _vision() -> dict:
-    return json.loads(_text("vision_ok.json"))
+    payload = json.loads(_text("vision_ok.json"))
+    message = payload["choices"][0]["message"]
+    message["content"] = message["content"].replace(
+        '"overview": {',
+        '"overview": {"has_total_row": true, "total_row_label": "全市场合计", ',
+        1,
+    )
+    return payload
 
 
 class Resp:
@@ -791,20 +798,38 @@ def test_non_empty_garbage_is_not_retried(news_db):
 
 def test_sign_mismatch_across_retries_clears_only_that_cell(news_db):
     first = {
-        "overview": {"net_1d": 1.0, "net_5d": 2.0, "net_20d": -3.0},
+        "overview": {
+            "has_total_row": True,
+            "total_row_label": "全市场合计",
+            "net_1d": 1.0,
+            "net_5d": 2.0,
+            "net_20d": -3.0,
+        },
         "etfs": [
             {"name": "甲", "code": "510300", "net_1d": 4.0, "net_5d": -1.0, "net_20d": 0.2},
             {"name": "坏代码", "code": "12345", "net_1d": 8},
         ],
     }
     second = {
-        "overview": {"net_1d": -1.0, "net_5d": 2.5, "net_20d": -3.0},
+        "overview": {
+            "has_total_row": True,
+            "total_row_label": "全市场合计",
+            "net_1d": -1.0,
+            "net_5d": 2.5,
+            "net_20d": -3.0,
+        },
         "etfs": [
             {"name": "甲", "code": "510300.SH", "net_1d": -4.0, "net_5d": -1.2, "net_20d": 0.2},
         ],
     }
     third = {
-        "overview": {"net_1d": 2.0, "net_5d": 2.0, "net_20d": -3.0},
+        "overview": {
+            "has_total_row": True,
+            "total_row_label": "全市场合计",
+            "net_1d": 2.0,
+            "net_5d": 2.0,
+            "net_20d": -3.0,
+        },
         "etfs": [
             {"name": "甲", "code": "510300", "net_1d": 5.0, "net_5d": -1.0, "net_20d": 0.2},
         ],
@@ -2575,7 +2600,7 @@ def test_manual_url_still_ingests_and_dedups_same_stat_day(news_db):
 
 
 def _vision_on(day: str) -> dict:
-    payload = json.loads(_text("vision_ok.json"))
+    payload = _vision()
     message = payload["choices"][0]["message"]
     message["content"] = message["content"].replace("1999-01-01", day)
     return payload
@@ -2754,7 +2779,13 @@ def _vision_message(trade_date) -> dict:
     body = {
         "trade_date": trade_date,
         "unit": "亿元",
-        "overview": {"net_1d": 1.5, "net_5d": 2, "net_20d": -1},
+        "overview": {
+            "has_total_row": True,
+            "total_row_label": "全市场合计",
+            "net_1d": 1.5,
+            "net_5d": 2,
+            "net_20d": -1,
+        },
         "broad_index": [],
         "categories": [{"name": "科技", "net_1d": 1, "net_5d": 1, "net_20d": 1}],
         "etfs": [{"name": "规模甲", "code": "510300", "net_1d": 1, "net_5d": 1, "net_20d": 1}],
@@ -3836,3 +3867,1152 @@ def test_vision_prompt_keeps_tiny_decimals_and_negative_signs():
     assert "不要四舍五入，不要归零，不要取绝对值" in prompt
     assert "只有该格确实空白或完全被遮挡、无法辨认时才填 null" in prompt
     assert '"etfs":[{"name":"","code":"","net_1d":null,"net_5d":null,"net_20d":null}]' in prompt
+
+
+def _major_five_categories() -> list[dict]:
+    """2026-12-23 总览图 5 大资产分类（净申赎合计：当日 217.51，5日 3378.06，20日 7124.27）。"""
+    return [
+        {"name": "货币型", "net_1d": 120.10, "net_5d": 1500.00, "net_20d": 3200.00},
+        {"name": "债券型", "net_1d": 45.20, "net_5d": 800.06, "net_20d": 1900.27},
+        {"name": "股票型", "net_1d": 30.11, "net_5d": 650.00, "net_20d": 1400.00},
+        {"name": "海外型", "net_1d": 15.05, "net_5d": 280.00, "net_20d": 420.00},
+        {"name": "商品型", "net_1d": 7.05, "net_5d": 148.00, "net_20d": 204.00},
+    ]
+
+
+def _sub_eight_categories() -> list[dict]:
+    return [
+        {"name": "科技", "net_1d": -9.17, "net_5d": 12.30, "net_20d": 40.50},
+        {"name": "高端制造", "net_1d": 3.40, "net_5d": 8.10, "net_20d": 15.20},
+        {"name": "医药", "net_1d": 1.25, "net_5d": -2.10, "net_20d": -5.60},
+        {"name": "消费", "net_1d": 2.23, "net_5d": 4.50, "net_20d": -1.80},
+        {"name": "商品", "net_1d": 0.90, "net_5d": 3.20, "net_20d": 6.40},
+        {"name": "金融地产", "net_1d": 5.60, "net_5d": 11.00, "net_20d": 22.00},
+        {"name": "红利", "net_1d": -1.10, "net_5d": 2.40, "net_20d": 9.80},
+        {"name": "港股通", "net_1d": 4.30, "net_5d": 7.60, "net_20d": 18.90},
+    ]
+
+
+def test_vision_prompt_guards_overview_categories_and_ocr_spaces():
+    prompt = ef.VISION_PROMPT
+    assert "has_total_row" in prompt
+    assert "total_row_label" in prompt
+    assert "严禁自行将货币型/债券型/股票型/海外型/商品型等各分类相加" in prompt
+    assert "严禁把「科技类」「高端制造类」「医药类」「消费类」" in prompt
+    assert "科创AIETF" in prompt
+    assert "科创AIE TF" in prompt
+
+
+def test_2026_12_23_regression_three_bugs_end_to_end(caplog):
+    """复现 2026-12-23 (id=259956) 三类解析缺陷的端到端归一化与合并回归。"""
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    overview_img = {
+        "trade_date": "12月23日",
+        "unit": "亿元",
+        "overview": {
+            "has_total_row": False,
+            "total_row_label": None,
+            "net_1d": 217.51,
+            "net_5d": 2378.06,
+            "net_20d": 7124.27,
+        },
+        "broad_index": [{"name": "沪深 300", "code": "000300", "net_1d": 12.3, "net_5d": 30.0, "net_20d": 80.0}],
+        "categories": _major_five_categories(),
+        "etfs": [],
+    }
+    category_img = {
+        "trade_date": "12月23日",
+        "unit": "亿元",
+        "overview": {"has_total_row": False, "total_row_label": None, "net_1d": None, "net_5d": None, "net_20d": None},
+        "broad_index": [],
+        "categories": [
+            *_sub_eight_categories(),
+            {"name": "科技类", "net_1d": -9.2, "net_5d": 12.0, "net_20d": 40.0},
+            {"name": "高端制造类", "net_1d": 3.5, "net_5d": 8.0, "net_20d": 15.0},
+            {"name": "医药类", "net_1d": 1.2, "net_5d": -2.0, "net_20d": -5.5},
+            {"name": "消费类", "net_1d": 2.15, "net_5d": 4.4, "net_20d": -1.7},
+        ],
+        "etfs": [
+            {"name": "科创AIE TF", "code": "588790", "net_1d": 0.36, "net_5d": 1.58, "net_20d": 0.88},
+            {"name": "中证 500 ETF", "code": "510500", "net_1d": 2.10, "net_5d": 5.00, "net_20d": 10.00},
+        ],
+    }
+
+    part1 = parse_vision_response(_completion(json.dumps(overview_img, ensure_ascii=False)))
+    part2 = parse_vision_response(_completion(json.dumps(category_img, ensure_ascii=False)))
+    merged = merge_flows([part1, part2])
+
+    # 漏洞 1：无合计行时 overview 全部置 None
+    assert part1["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert merged["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert "清空无合计行确认的 overview" in caplog.text
+
+    # 漏洞 2：17 条分类精确清洗为 13 条（5 大类 + 8 细分），4 条 XX类 分区标题剔除且留痕
+    cat_names = [row["name"] for row in merged["categories"]]
+    assert len(cat_names) == 13
+    assert set(cat_names) == {row["name"] for row in _major_five_categories()} | {
+        row["name"] for row in _sub_eight_categories()
+    }
+    for dirty in ("科技类", "高端制造类", "医药类", "消费类"):
+        assert dirty not in cat_names
+        assert f"name={dirty}" in caplog.text
+    by_cat = {row["name"]: row for row in merged["categories"]}
+    assert by_cat["科技"]["net_1d"] == -9.17
+    assert by_cat["消费"]["net_1d"] == 2.23
+
+    # 漏洞 3：OCR 断词空格清洗
+    etfs = {row["code"]: row for row in merged["etfs"]}
+    assert etfs["588790"]["name"] == "科创AIETF"
+    assert etfs["510500"]["name"] == "中证500ETF"
+    assert merged["broad_index"][0]["name"] == "沪深300"
+
+    # 内部临时标记不污染持久化载荷，摘要与提及正常
+    assert "_overview_has_total_row" not in merged
+    assert "_overview_total_row_label" not in merged
+    dated = apply_trade_date(
+        "12月23日ETF基金申购和赎回",
+        datetime(2026, 12, 24, 7, 35, tzinfo=CN_TZ),
+        part1,
+    )
+    assert "_overview_has_total_row" not in dated
+    assert "_overview_total_row_label" not in dated
+    summary = ef.flow_summary("12月23日ETF基金申购和赎回", merged)
+    assert "当日 —，5日 —，20日 —" in summary
+    stocks, sectors = flow_mentions(merged)
+    assert any(item.code == "588790" and item.name == "科创AIETF" for item in stocks)
+    assert not any(name.endswith("类") for name in sectors)
+
+
+def test_overview_valid_total_row_is_preserved_and_outlier_warns(caplog):
+    """图中明确印有合法合计行时完整保留数值；与五大类之和明显离群时告警但不误删。"""
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    consistent = {
+        "trade_date": "2026-12-23",
+        "unit": "亿元",
+        "overview": {
+            "has_total_row": True,
+            "total_row_label": "全市场合计",
+            "net_1d": 217.51,
+            "net_5d": 3378.06,
+            "net_20d": 7124.27,
+        },
+        "categories": _major_five_categories(),
+        "etfs": [],
+    }
+    parsed = parse_vision_response(_completion(json.dumps(consistent, ensure_ascii=False)))
+    assert parsed["overview"] == {"net_1d": 217.51, "net_5d": 3378.06, "net_20d": 7124.27}
+    assert "明显偏离" not in caplog.text
+
+    # 兼容其他合法标签、顶层字段与带空格标签
+    for label in ("市场合计", "合计", "总计", "全市场汇总", " 全 市 场 合 计 "):
+        top_level = {
+            "has_total_row": True,
+            "total_row_label": label,
+            "overview": {"net_1d": 12.5, "net_5d": 20.0, "net_20d": -3.0},
+            "categories": [{"name": "科技", "net_1d": 1.0}],
+        }
+        assert normalize_flow(top_level)["overview"] == {
+            "net_1d": 12.5,
+            "net_5d": 20.0,
+            "net_20d": -3.0,
+        }
+
+    # 合法合计行但 5 日明显离群（2378.06 vs 3378.06）：保留真实值 + 仅在合并/落盘层打一次 WARNING
+    caplog.clear()
+    outlier = {
+        "trade_date": "2026-12-23",
+        "unit": "亿元",
+        "overview": {
+            "has_total_row": True,
+            "total_row_label": "全市场合计",
+            "net_1d": 217.51,
+            "net_5d": 2378.06,
+            "net_20d": 7124.27,
+        },
+        "categories": _major_five_categories(),
+        "etfs": [],
+    }
+    parsed_outlier = parse_vision_response(_completion(json.dumps(outlier, ensure_ascii=False)))
+    assert parsed_outlier["overview"] == {"net_1d": 217.51, "net_5d": 2378.06, "net_20d": 7124.27}
+    assert "ETF申赎全市场合计与五大类之和明显偏离" not in caplog.text
+    merged_outlier = merge_flows([parsed_outlier])
+    assert merged_outlier["overview"] == {"net_1d": 217.51, "net_5d": 2378.06, "net_20d": 7124.27}
+    outlier_msgs = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "ETF申赎全市场合计与五大类之和明显偏离" in rec.getMessage()
+    ]
+    assert len(outlier_msgs) == 1
+    assert "field=net_5d" in outlier_msgs[0]
+
+    # 多图合并：总览图有合法合计行 + 行业 ETF 图 has_total_row=False，总览数值必须保留
+    etf_part = normalize_flow(
+        {
+            "overview": {"has_total_row": False, "total_row_label": None, "net_1d": None, "net_5d": None, "net_20d": None},
+            "etfs": [{"name": "半导体ETF", "code": "512480", "net_1d": 1.2}],
+        }
+    )
+    merged = merge_flows([parsed, etf_part])
+    assert merged["overview"] == {"net_1d": 217.51, "net_5d": 3378.06, "net_20d": 7124.27}
+
+
+def test_overview_rejects_false_flag_invalid_labels_and_unattested_major5(caplog):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    base_cats = [{"name": "科技", "net_1d": 1.0}]
+    bad_overviews = [
+        {"has_total_row": False, "total_row_label": "全市场合计", "net_1d": 10.0},
+        {"has_total_row": "false", "total_row_label": "全市场合计", "net_1d": 10.0},
+        {"has_total_row": "0", "total_row_label": "全市场合计", "net_1d": 10.0},
+        {"has_total_row": 0, "total_row_label": "全市场合计", "net_1d": 10.0},
+        {"has_total_row": True, "total_row_label": None, "net_1d": 10.0},
+        {"has_total_row": True, "total_row_label": "", "net_1d": 10.0},
+        {"has_total_row": True, "total_row_label": "股票型", "net_1d": 10.0},
+        {"has_total_row": True, "total_row_label": "无合计行", "net_1d": 10.0},
+        {"has_total_row": True, "total_row_label": "五大类合计估算", "net_1d": 10.0},
+        {"has_total_row": True, "total_row_label": 123, "net_1d": 10.0},
+        {"has_total_row": True, "total_row_label": float("nan"), "net_1d": 10.0},
+        {"has_total_row": True, "total_row_label": ["全市场合计"], "net_1d": 10.0},
+        {"has_total_row": "yes", "total_row_label": "全市场合计", "net_1d": 10.0},
+        {"has_total_row": 2, "total_row_label": "全市场合计", "net_1d": 10.0},
+        {"has_total_row": None, "total_row_label": "全市场合计", "net_1d": 10.0},
+        {"has_total_row": float("nan"), "total_row_label": "全市场合计", "net_1d": 10.0},
+    ]
+    for bad in bad_overviews:
+        caplog.clear()
+        extracted = normalize_flow({"overview": bad, "categories": base_cats})
+        assert extracted["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+        assert "清空无合计行确认的 overview" in caplog.text
+        resolved, vote, _label = ef._resolve_overview({"overview": bad}, [])
+        assert resolved == {"net_1d": None, "net_5d": None, "net_20d": None}
+        assert vote is False
+
+    # 视觉解析入口统一 strict_overview=True：无论是否含 5 大类，缺总计声明字段均清空 overview
+    for unattested in (
+        {
+            "trade_date": "12月23日",
+            "unit": "亿元",
+            "overview": {"net_1d": 217.51, "net_5d": 2378.06, "net_20d": 7124.27},
+            "categories": _major_five_categories(),
+        },
+        {
+            "trade_date": "12月23日",
+            "unit": "亿元",
+            "overview": {"net_1d": 99.0, "net_5d": 100.0, "net_20d": 200.0},
+            "etfs": [{"name": "半导体ETF", "code": "512480", "net_1d": 1.2}],
+        },
+        {
+            "trade_date": "12月23日",
+            "unit": "亿元",
+            "overview": {"net_1d": 88.0},
+            "broad_index": [{"name": "沪深300", "code": "000300", "net_1d": 5.0}],
+        },
+    ):
+        caplog.clear()
+        parsed = parse_vision_response(_completion(json.dumps(unattested, ensure_ascii=False)))
+        assert parsed["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+        assert "missing_total_row_meta" in caplog.text
+
+    # merge_flows 直接收到未规范化的 has_total_row=False 载荷时也不漏过
+    caplog.clear()
+    raw_part = {
+        "overview": {"has_total_row": False, "net_1d": 99.0, "net_5d": 100.0, "net_20d": 200.0},
+        "categories": base_cats,
+    }
+    assert merge_flows([raw_part])["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert "丢弃无合计行确认的 overview" in caplog.text
+
+
+def test_legacy_db_payload_without_total_row_meta_is_preserved():
+    """历史已入库记录不含 has_total_row / total_row_label 时，兼容归一化与合并不得误清。"""
+    legacy = {
+        "trade_date": "2026-10-09",
+        "unit": "亿元",
+        "overview": {"net_1d": 217.51, "net_5d": 3378.06, "net_20d": 7124.27},
+        "broad_index": [{"name": "沪深300", "code": "000300", "net_1d": 9.0, "net_5d": None, "net_20d": None}],
+        "categories": _major_five_categories(),
+        "etfs": [{"name": "沪深300ETF", "code": "510300", "net_1d": 5.2, "net_5d": 10.0, "net_20d": 20.0}],
+    }
+    normalized = normalize_flow(legacy)
+    assert normalized["overview"] == {"net_1d": 217.51, "net_5d": 3378.06, "net_20d": 7124.27}
+    assert "_overview_has_total_row" not in normalized
+    assert merge_flows([legacy])["overview"] == {"net_1d": 217.51, "net_5d": 3378.06, "net_20d": 7124.27}
+    assert "217.51亿元" in ef.flow_summary("10月9日ETF基金申购和赎回", normalized)
+    # 显式开启严格视觉模式时则拒绝缺少声明字段的 overview
+    strict = normalize_flow(legacy, strict_overview=True)
+    assert strict["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+
+
+def test_multiread_total_row_disagreement_prevents_single_hallucination(news_db, monkeypatch, caplog):
+    """多读对「是否存在合计行」分歧时：双读保守清空并触发第三读多数决。"""
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    hallucinated = normalize_flow(
+        {
+            "trade_date": "12月23日",
+            "unit": "亿元",
+            "overview": {
+                "has_total_row": True,
+                "total_row_label": "全市场合计",
+                "net_1d": 217.51,
+                "net_5d": 2378.06,
+                "net_20d": 7124.27,
+            },
+            "categories": _major_five_categories(),
+        }
+    )
+    clean_no_total = normalize_flow(
+        {
+            "trade_date": "12月23日",
+            "unit": "亿元",
+            "overview": {
+                "has_total_row": False,
+                "total_row_label": None,
+                "net_1d": None,
+                "net_5d": None,
+                "net_20d": None,
+            },
+            "categories": _major_five_categories(),
+        }
+    )
+
+    # 双读分歧：不让单次幻觉穿透
+    agreed_two, conflicts_two = ef.agree_flow_reads(hallucinated, clean_no_total)
+    assert agreed_two["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert any(item["section"] == "overview" and item["field"] == "has_total_row" for item in conflicts_two)
+
+    # 三读多数决 [True, False, False] → 彻底拦住单次幻觉
+    calls = _patch_reads(monkeypatch, [hallucinated, clean_no_total, clean_no_total])
+    result, _empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg"],
+        "vision-test-key",
+        "test-model",
+    )
+    assert len(calls) == 3
+    assert result["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert _conflict_warnings(caplog) == []
+
+    # 三读多数决 [True, False, True] → 2/3 确认存在合计行时保留一致格，冲突格仍留空
+    real_third = normalize_flow(
+        {
+            "trade_date": "12月23日",
+            "unit": "亿元",
+            "overview": {
+                "has_total_row": True,
+                "total_row_label": "全市场合计",
+                "net_1d": 217.51,
+                "net_5d": 3378.06,
+                "net_20d": 7124.27,
+            },
+            "categories": _major_five_categories(),
+        }
+    )
+    caplog.clear()
+    calls = _patch_reads(monkeypatch, [hallucinated, clean_no_total, real_third])
+    confirmed, _empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg"],
+        "vision-test-key",
+        "test-model",
+    )
+    assert len(calls) == 3
+    assert confirmed["overview"] == {"net_1d": 217.51, "net_5d": None, "net_20d": 7124.27}
+    assert any("field=net_5d" in msg for msg in _conflict_warnings(caplog))
+
+    # 第三读失败时保持保守清空并打冲突告警
+    caplog.clear()
+    calls = _patch_reads(monkeypatch, [hallucinated, clean_no_total, (None, True, False)])
+    fallback, _empty = ef._vision_batch_one(
+        object(),
+        ["https://nimg.ws.126.net/a.jpg"],
+        "vision-test-key",
+        "test-model",
+    )
+    assert len(calls) == 3
+    assert fallback["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert any("field=has_total_row" in msg for msg in _conflict_warnings(caplog))
+
+
+def test_category_section_header_cleanup_and_legitimate_preservation(caplog):
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    # 单图有基类时：带空格/全角空格/括号/繁体的分区标题先规范化再剔除；合法分类零误伤
+    single = normalize_flow(
+        {
+            "categories": [
+                *_major_five_categories(),
+                *_sub_eight_categories(),
+                {"name": "科技 类", "net_1d": -9.20},
+                {"name": "高 端 制 造\u3000类", "net_1d": 3.50},
+                {"name": "医药\u00a0类", "net_1d": 1.20},
+                {"name": "消\t费\n类", "net_1d": 2.15},
+                {"name": "【科技類】：", "net_1d": -9.30},
+                {"name": "科技类合计", "net_1d": -9.20},
+                {"name": "消费类（合计）", "net_1d": 2.15},
+                {"name": "科技类ETF", "net_1d": -9.20},
+                {"name": "科技板块", "net_1d": -9.20},
+                {"name": "另类", "net_1d": 0.50},
+                {"name": "固收类", "net_1d": 2.20},
+                {"name": "权益类", "net_1d": 3.30},
+                {"name": "大类资产", "net_1d": 1.10},
+                {"name": "宽基指数", "net_1d": 8.80},
+            ]
+        }
+    )
+    names = [row["name"] for row in single["categories"]]
+    assert names == [
+        "货币型",
+        "债券型",
+        "股票型",
+        "海外型",
+        "商品型",
+        "科技",
+        "高端制造",
+        "医药",
+        "消费",
+        "商品",
+        "金融地产",
+        "红利",
+        "港股通",
+        "另类",
+        "固收类",
+        "权益类",
+        "大类资产",
+        "宽基指数",
+    ]
+    for dropped in ("科技类", "高端制造类", "医药类", "消费类", "科技类合计", "消费类（合计）", "科技类ETF", "科技板块"):
+        assert f"name={dropped}" in caplog.text
+
+    # 跨图合并清洗：新主题「机器人」在图 1、「机器人类」在图 2，以及「股票类」撞「股票型」
+    caplog.clear()
+    part_a = normalize_flow(
+        {"categories": [{"name": "股票型", "net_1d": 30.0}, {"name": "机器人", "net_1d": 2.5}]}
+    )
+    part_b = normalize_flow(
+        {"categories": [{"name": "机器人类", "net_1d": 2.4}, {"name": "股票类", "net_1d": 29.0}]}
+    )
+    merged = merge_flows([part_a, part_b])
+    assert [row["name"] for row in merged["categories"]] == ["股票型", "机器人"]
+    assert "name=机器人类" in caplog.text
+    assert "name=股票类" in caplog.text
+
+
+def test_clean_name_ocr_spaces_and_non_string_defense():
+    assert ef._clean_name("科创AIE TF") == "科创AIETF"
+    assert ef._clean_name("科创 AI E T F") == "科创AIETF"
+    assert ef._clean_name("中证 500 ETF") == "中证500ETF"
+    assert ef._clean_name("标普 500") == "标普500"
+    assert ef._clean_name("科技 类") == "科技类"
+    assert ef._clean_name("  \u3000科创\u00a0AI\u200bETF\t\n ") == "科创AIETF"
+    assert ef._clean_name("科创\u2060ＡＩ\u3000ＥＴＦ") == "科创AIETF"
+    assert ef._clean_name("5G 通信 E TF") == "5G通信ETF"
+    assert ef._clean_name("H 股 ETF") == "H股ETF"
+    # 纯英文、中英混排与正常单词左边界保护
+    assert ef._clean_name("S&P 500") == "S&P 500"
+    assert ef._clean_name("MSCI China") == "MSCI China"
+    assert ef._clean_name("Tech ETF") == "Tech ETF"
+    assert ef._clean_name("S&P 500 E TF") == "S&P 500 ETF"
+    assert ef._clean_name("TARGET F") == "TARGET F"
+    assert ef._clean_name("SPACE TF") == "SPACE TF"
+    assert ef._clean_name("易方达 MSCI China A50 ETF") == "易方达MSCI China A50 ETF"
+    assert ef._clean_name("300") == "300"
+    # 非字符串 / NaN / None / 空白防御
+    for bad in (None, True, False, 123, float("nan"), float("inf"), ["科创AIETF"], {"a": 1}, " \u3000\u00a0\t\n "):
+        assert ef._clean_name(bad) == ""
+
+    # _rows 遇到非字符串/NaN 名称安全跳过，并正确清洗合法行（含纯数字字符串与先清洗再 [:40] 截断）
+    padded = "  " + "科 创 " + "AIE TF"
+    normalized = normalize_flow(
+        {
+            "etfs": [
+                {"name": None, "code": "588790", "net_1d": 1.0},
+                {"name": float("nan"), "code": "588791", "net_1d": 1.0},
+                {"name": 12345, "code": "588792", "net_1d": 1.0},
+                {"name": ["bad"], "code": "588793", "net_1d": 1.0},
+                {"name": padded, "code": "588790", "net_1d": 0.36},
+                {"name": "S&P 500", "code": "513500", "net_1d": 0.50},
+                {"name": "300", "code": "", "net_1d": 1.10},
+            ]
+        }
+    )
+    assert [(row["code"], row["name"]) for row in normalized["etfs"]] == [
+        ("588790", "科创AIETF"),
+        ("513500", "S&P 500"),
+        ("", "300"),
+    ]
+
+
+def test_p2_1_merge_flows_prefers_verified_overview_whole_group():
+    """[P2-1] 未声明合计的图不得覆盖或混拼已声明合计图的 overview 周期。"""
+    unflagged_first = {
+        "overview": {"net_1d": 999.0, "net_5d": 888.0, "net_20d": 777.0},
+        "etfs": [{"name": "半导体ETF", "code": "512480", "net_1d": 1.0}],
+    }
+    verified_second = normalize_flow(
+        {
+            "overview": {
+                "has_total_row": True,
+                "total_row_label": "全市场合计",
+                "net_1d": 56.0,
+                "net_5d": None,
+                "net_20d": 120.0,
+            },
+            "categories": [{"name": "科技", "net_1d": 2.0}],
+        }
+    )
+    merged = merge_flows([unflagged_first, verified_second])
+    assert merged["overview"] == {"net_1d": 56.0, "net_5d": None, "net_20d": 120.0}
+
+    # 顺序反过来同样绝不从 unflagged 图补齐 verified 图缺省的 net_5d
+    merged_rev = merge_flows([verified_second, unflagged_first])
+    assert merged_rev["overview"] == {"net_1d": 56.0, "net_5d": None, "net_20d": 120.0}
+
+
+def test_p2_2_total_row_label_whole_string_whitelist_and_adversarial_rejects():
+    """[P2-2] total_row_label 仅放行剥离单位/标点与繁转简后的全市场总计白名单，拒绝一切分项小计。"""
+    cats = [{"name": "科技", "net_1d": 1.0}]
+    accepted_labels = [
+        "全市场合计",
+        "市场合计",
+        "合计",
+        "总计",
+        "汇总",
+        "总和",
+        "全市场总计",
+        "全市场汇总",
+        "全市场ETF合计",
+        "全市场基金合计",
+        "全部ETF合计",
+        "所有ETF总计",
+        "全体基金汇总",
+        "合計",
+        "總計",
+        "總計（億元）",
+        "全市场合计（亿元）",
+        "全市场合计(亿元)",
+        "全市场合计亿元",
+        "【全市场合计】：",
+        "Total",
+        "TOTAL",
+        "Total (亿元)",
+        "Market Total",
+        "Grand Total",
+    ]
+    for label in accepted_labels:
+        res = normalize_flow(
+            {
+                "overview": {"has_total_row": True, "total_row_label": label, "net_1d": 12.5},
+                "categories": cats,
+            }
+        )
+        assert res["overview"]["net_1d"] == 12.5, f"合法标签被误杀: {label!r}"
+
+    rejected_labels = [
+        "科技类合计",
+        "股票型合计",
+        "宽基合计",
+        "行业合计",
+        "本页合计",
+        "五大类合计",
+        "各分类合计",
+        "计算合计",
+        "估计合计",
+        "非货币ETF合计",
+        "全市场合计(不含货币)",
+        "全市场合计（不含货币）",
+        "小计",
+        "科技小计",
+        "无合计行",
+        "全市场",
+    ]
+    for label in rejected_labels:
+        res = normalize_flow(
+            {
+                "overview": {"has_total_row": True, "total_row_label": label, "net_1d": 12.5},
+                "categories": cats,
+            }
+        )
+        assert res["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}, (
+            f"非法分项/自算标签未拦截: {label!r}"
+        )
+
+
+def test_p2_3_has_total_row_truthy_orphan_xx_class_and_empty_image_skip(news_db, caplog):
+    """[P2-3] has_total_row 白名单真值、无基类 XX类 跨图安全消解、单图清洗变空跳过不中止整篇。"""
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    cats = [{"name": "科技", "net_1d": 1.0}]
+    for truthy in (True, "true", " TRUE ", "1", " 1 ", 1):
+        res = normalize_flow(
+            {
+                "overview": {"has_total_row": truthy, "total_row_label": "全市场合计", "net_1d": 15.0},
+                "categories": cats,
+            }
+        )
+        assert res["overview"]["net_1d"] == 15.0, f"真值 {truthy!r} 不应被清"
+
+    # 跨图 XX类 安全消解：图 1 只有「科技类(-9.2)」，图 2 有真实「科技(-9.17)」→ 合并后删脏行保真实行
+    img_dirty_first = parse_vision_response(
+        _completion(
+            json.dumps(
+                {
+                    "overview": {"has_total_row": False, "total_row_label": None},
+                    "categories": [{"name": "科技类", "net_1d": -9.2}],
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+    img_real_second = parse_vision_response(
+        _completion(
+            json.dumps(
+                {
+                    "overview": {"has_total_row": False, "total_row_label": None},
+                    "categories": [{"name": "科技", "net_1d": -9.17}],
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+    merged_cross = merge_flows([img_dirty_first, img_real_second])
+    assert merged_cross["categories"] == [
+        {"name": "科技", "net_1d": -9.17, "net_5d": None, "net_20d": None}
+    ]
+
+    # 全图无对应基类时：已知分区名「科技类」去「类」保留，自带类字的「固收类/权益类/另类」原样保留
+    img_etf_only = parse_vision_response(
+        _completion(
+            json.dumps(
+                {
+                    "overview": {"has_total_row": False, "total_row_label": None},
+                    "categories": [
+                        {"name": "固收类", "net_1d": 1.0},
+                        {"name": "权益类", "net_1d": 2.0},
+                        {"name": "另类", "net_1d": 0.5},
+                    ],
+                    "etfs": [{"name": "半导体ETF", "code": "512480", "net_1d": 1.2}],
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+    merged_orphan = merge_flows([img_dirty_first, img_etf_only])
+    assert [row["name"] for row in merged_orphan["categories"]] == ["科技", "固收类", "权益类", "另类"]
+    # 单图独立调用 normalize_flow 无基类时同样去「类」保留
+    single_orphan = normalize_flow({"categories": [{"name": "医药类", "net_1d": 1.5}]})
+    assert single_orphan["categories"] == [
+        {"name": "医药", "net_1d": 1.5, "net_5d": None, "net_20d": None}
+    ]
+
+    # 多图文章中图 1 清洗后无有效数值（仅幻觉总览 + 脏标题）→ 打 WARNING 跳过并继续提取图 2
+    caplog.clear()
+    empty_after_clean = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None, "net_1d": 217.51},
+                "categories": [{"name": "科技类合计", "net_1d": -9.2}],
+                "etfs": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+    valid_etf_img = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "etfs": [{"name": "科创AIE TF", "code": "588790", "net_1d": 0.36}],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    class TwoImg(_ImageDownload):
+        def __init__(self):
+            self.posts = []
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            self.posts.append(json)
+            img = _posted_image(json)
+            if img == _data_url("https://nimg.ws.126.net/a.jpg"):
+                return Resp("", url, payload=empty_after_clean)
+            return Resp("", url, payload=valid_etf_img)
+
+    client = TwoImg()
+    extracted = _call_vision(
+        client,
+        ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"],
+    )
+    assert extracted["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert extracted["etfs"] == [
+        {"name": "科创AIETF", "code": "588790", "net_1d": 0.36, "net_5d": None, "net_20d": None}
+    ]
+    assert "清洗后无有效数值，跳过" in caplog.text
+
+
+def test_p2_4_overview_only_image_no_total_row_participates_in_third_read(news_db):
+    """[P2-4] 仅含总览的图上，合法 has_total_row=false 回复作为有效投票触发第三读多数决。"""
+    ov_yes = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {
+                    "has_total_row": True,
+                    "total_row_label": "全市场合计",
+                    "net_1d": 217.51,
+                    "net_5d": 3378.06,
+                    "net_20d": 7124.27,
+                },
+                "broad_index": [],
+                "categories": [],
+                "etfs": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+    ov_no = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {
+                    "has_total_row": False,
+                    "total_row_label": None,
+                    "net_1d": None,
+                    "net_5d": None,
+                    "net_20d": None,
+                },
+                "broad_index": [],
+                "categories": [],
+                "etfs": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+    etf_img = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "etfs": [{"name": "半导体ETF", "code": "512480", "net_1d": 1.2}],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    # 读 1 有合计 vs 读 2 无合计 → 必须触发读 3；读 3 无合计 → 主模型无数值后继续尝试备用模型，全部无合计则跳过图 1 继续图 2
+    class RejectClient(_ImageDownload):
+        def __init__(self):
+            self.a_by_model: dict[str, int] = {}
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if _posted_image(json) == _data_url("https://nimg.ws.126.net/a.jpg"):
+                model = str(json["model"])
+                count = self.a_by_model.get(model, 0) + 1
+                self.a_by_model[model] = count
+                primary = ef.vision_model_chain()[0]
+                if model == primary and count == 1:
+                    return Resp("", url, payload=ov_yes)
+                return Resp("", url, payload=ov_no)
+            return Resp("", url, payload=etf_img)
+
+    c1 = RejectClient()
+    res_reject = _call_vision(
+        c1,
+        ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"],
+    )
+    primary_model = ef.vision_model_chain()[0]
+    assert c1.a_by_model[primary_model] == 3
+    assert len(c1.a_by_model) == 2
+    assert res_reject["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert res_reject["etfs"][0]["code"] == "512480"
+
+    # 读 1 有合计 vs 读 2 无合计 → 触发读 3；读 3 有合计 → 多数决保留真实总览
+    class ConfirmClient(_ImageDownload):
+        def __init__(self):
+            self.a_calls = 0
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if _posted_image(json) == _data_url("https://nimg.ws.126.net/a.jpg"):
+                self.a_calls += 1
+                return Resp("", url, payload=ov_no if self.a_calls == 2 else ov_yes)
+            return Resp("", url, payload=etf_img)
+
+    c2 = ConfirmClient()
+    res_confirm = _call_vision(
+        c2,
+        ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"],
+    )
+    assert c2.a_calls == 3
+    assert res_confirm["overview"] == {"net_1d": 217.51, "net_5d": 3378.06, "net_20d": 7124.27}
+
+
+def test_p3_row_alignment_dead_overview_removed_and_single_outlier_warning(news_db, caplog):
+    """[P3-3/4/5] 无代码名称对齐键、死代码 _overview 已删除、两读+合并离群告警仅打一次。"""
+    assert not hasattr(ef, "_overview")
+
+    # P3-3: 无 6 位代码按去空格+半/全角括号归一化对齐，不拆成两行
+    left = {
+        "broad_index": [
+            {"name": "HS 300", "code": "", "net_1d": 10.0},
+            {"name": "A500 ETF", "code": "", "net_1d": 5.0},
+            {"name": "沪深300（LOF）", "code": "", "net_1d": 3.0},
+        ],
+        "categories": [],
+        "etfs": [],
+    }
+    right = {
+        "broad_index": [
+            {"name": "HS300", "code": "", "net_1d": 10.0},
+            {"name": "A500ETF", "code": "", "net_1d": 5.0},
+            {"name": "沪深300(LOF)", "code": "", "net_1d": 3.0},
+        ],
+        "categories": [],
+        "etfs": [],
+    }
+    agreed, conflicts = ef.agree_flow_reads(left, right)
+    assert conflicts == []
+    assert len(agreed["broad_index"]) == 3
+    merged = merge_flows([left, right])
+    assert len(merged["broad_index"]) == 3
+
+    # P3-5: 同一笔异常合计经完整双读 + merge_flows 全流程仅打一次离群告警
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    caplog.clear()
+    outlier_completion = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {
+                    "has_total_row": True,
+                    "total_row_label": "全市场合计",
+                    "net_1d": 217.51,
+                    "net_5d": 2378.06,
+                    "net_20d": 7124.27,
+                },
+                "categories": _major_five_categories(),
+                "etfs": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    class SameOutlier(_ImageDownload):
+        def post(self, url, headers=None, json=None, timeout=None):
+            return Resp("", url, payload=outlier_completion)
+
+    extracted = _call_vision(SameOutlier(), ["https://nimg.ws.126.net/a.jpg"])
+    assert extracted["overview"]["net_5d"] == 2378.06
+    outlier_msgs = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "ETF申赎全市场合计与五大类之和明显偏离" in rec.getMessage()
+    ]
+    assert len(outlier_msgs) == 1
+
+
+def test_r3_p2_primary_empty_skeleton_falls_back_to_backup_model(news_db, caplog):
+    """[P2-新1] 主模型返回空骨架/全 null ETF/1:1 第三读失败时必须继续尝试备用模型；全模型无合计才跳过。"""
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    primary, backup = ef.vision_model_chain()[:2]
+    empty_skeleton = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "broad_index": [],
+                "categories": [],
+                "etfs": [{"name": "芯片ETF", "code": "159995", "net_1d": None, "net_5d": None, "net_20d": None}],
+            },
+            ensure_ascii=False,
+        )
+    )
+    img1_backup_etf = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "etfs": [{"name": "芯片ETF", "code": "159995", "net_1d": 1.88}],
+            },
+            ensure_ascii=False,
+        )
+    )
+    img2_etf = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "etfs": [{"name": "半导体ETF", "code": "512480", "net_1d": 0.96}],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    # 场景 1：图 1 主模型返回全 null ETF 空骨架，备用模型返回正常 ETF，图 2 正常
+    class SkeletonFallbackClient(_ImageDownload):
+        def __init__(self):
+            self.img1_models: list[str] = []
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if _posted_image(json) == _data_url("https://nimg.ws.126.net/a.jpg"):
+                model = str(json["model"])
+                self.img1_models.append(model)
+                return Resp("", url, payload=empty_skeleton if model == primary else img1_backup_etf)
+            return Resp("", url, payload=img2_etf)
+
+    c1 = SkeletonFallbackClient()
+    res1 = _call_vision(c1, ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"])
+    assert primary in c1.img1_models and backup in c1.img1_models
+    assert {row["code"] for row in res1["etfs"]} == {"159995", "512480"}
+
+    # 场景 2：纯总览图主模型真/假 1:1 且第三读失败，备用模型成功读出数据 → 必须回落到备用模型
+    ov_yes = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {
+                    "has_total_row": True,
+                    "total_row_label": "全市场合计",
+                    "net_1d": 217.51,
+                    "net_5d": 3378.06,
+                    "net_20d": 7124.27,
+                },
+                "broad_index": [],
+                "categories": [],
+                "etfs": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+    ov_no = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "broad_index": [],
+                "categories": [],
+                "etfs": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    class TieThirdFailFallback(_ImageDownload):
+        def __init__(self):
+            self.primary_calls = 0
+            self.backup_calls = 0
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            model = str(json["model"])
+            if model == primary:
+                self.primary_calls += 1
+                if self.primary_calls == 1:
+                    return Resp("", url, payload=ov_yes)
+                if self.primary_calls == 2:
+                    return Resp("", url, payload=ov_no)
+                return Resp("", url, payload=_completion(""))
+            self.backup_calls += 1
+            return Resp("", url, payload=ov_yes)
+
+    c2 = TieThirdFailFallback()
+    res2 = _call_vision(c2, ["https://nimg.ws.126.net/a.jpg"])
+    assert c2.primary_calls == 3
+    assert c2.backup_calls == 2
+    assert res2["overview"] == {"net_1d": 217.51, "net_5d": 3378.06, "net_20d": 7124.27}
+
+    # 场景 3：主备模型全部合法返回 has_total_row=false 空总览图 + 图 2 正常 → 安全跳过图 1 不中止整篇
+    caplog.clear()
+
+    class BothModelsNoTotal(_ImageDownload):
+        def __init__(self):
+            self.img1_models: set[str] = set()
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if _posted_image(json) == _data_url("https://nimg.ws.126.net/a.jpg"):
+                self.img1_models.add(str(json["model"]))
+                return Resp("", url, payload=ov_no)
+            return Resp("", url, payload=img2_etf)
+
+    c3 = BothModelsNoTotal()
+    res3 = _call_vision(c3, ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"])
+    assert c3.img1_models == {primary, backup}
+    assert res3["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert res3["etfs"][0]["code"] == "512480"
+    assert "清洗后无有效数值，跳过" in caplog.text
+
+
+def test_r3_p3a_etf_token_followed_by_cjk_fund_company():
+    """[P3-A] ETF 断词正则右边界支持紧跟中文基金公司名，同时保护正常英文单词。"""
+    assert ef._clean_name("科创AIE TF华夏") == "科创AIETF华夏"
+    assert ef._clean_name("沪深300E TF易方达") == "沪深300ETF易方达"
+    assert ef._clean_name("沪深300 ETF华夏") == "沪深300ETF华夏"
+    assert ef._clean_name("中证A500E TF易方达") == "中证A500ETF易方达"
+    assert ef._clean_name("TARGET F") == "TARGET F"
+    assert ef._clean_name("SPACE TF") == "SPACE TF"
+    assert ef._clean_name("易方达 MSCI China A50 ETF") == "易方达MSCI China A50 ETF"
+
+
+def test_r3_p3b_total_row_label_trad_market_variants_and_unit_suffixes():
+    """[P3-B] 扩充繁转简、两市/沪深/All Market Total 白名单与单位后缀剥离。"""
+    cats = [{"name": "科技", "net_1d": 1.0}]
+    for label in (
+        "全市場彙總",
+        "兩市合計",
+        "两市合计",
+        "沪深合计",
+        "沪深两市合计",
+        "沪深两市ETF总计",
+        "All Market Total",
+        "Total (RMB 100M)",
+        "全市场合计（单位：亿元）",
+        "全市场合计(单位:亿元)",
+        "全市场合计(亿份)",
+        "全市場合計（單位：億元）",
+    ):
+        res = normalize_flow(
+            {
+                "overview": {"has_total_row": True, "total_row_label": label, "net_1d": 25.0},
+                "categories": cats,
+            }
+        )
+        assert res["overview"]["net_1d"] == 25.0, f"合法标签未放行: {label!r}"
+
+    for bad_label in (
+        "非货币ETF合计",
+        "科技类合计",
+        "股票型合计",
+        "本页合计",
+        "小计",
+        "全市场合计(不含货币)",
+        "Tech Total",
+    ):
+        res = normalize_flow(
+            {
+                "overview": {"has_total_row": True, "total_row_label": bad_label, "net_1d": 25.0},
+                "categories": cats,
+            }
+        )
+        assert res["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}, (
+            f"非法标签未拦截: {bad_label!r}"
+        )
+
+
+def test_r3_p3c_merge_flows_prefers_qualified_market_total_over_bare_total():
+    """[P3-C] merge_flows 优先采信带全市场/市场/两市限定的合计行，不被前面裸「合计」抢占。"""
+    bare_first = normalize_flow(
+        {
+            "overview": {"has_total_row": True, "total_row_label": "合计", "net_1d": 10.0, "net_5d": 20.0},
+            "categories": [{"name": "科技", "net_1d": 1.0}],
+        }
+    )
+    market_second = normalize_flow(
+        {
+            "overview": {
+                "has_total_row": True,
+                "total_row_label": "全市场合计",
+                "net_1d": 217.51,
+                "net_5d": None,
+                "net_20d": 7124.27,
+            },
+            "categories": [{"name": "医药", "net_1d": 2.0}],
+        }
+    )
+    assert merge_flows([bare_first, market_second])["overview"] == {
+        "net_1d": 217.51,
+        "net_5d": None,
+        "net_20d": 7124.27,
+    }
+    assert merge_flows([market_second, bare_first])["overview"] == {
+        "net_1d": 217.51,
+        "net_5d": None,
+        "net_20d": 7124.27,
+    }
+
+    bare_en = normalize_flow(
+        {
+            "overview": {"has_total_row": True, "total_row_label": "Total", "net_1d": 5.0},
+            "categories": [{"name": "科技", "net_1d": 1.0}],
+        }
+    )
+    all_market_en = normalize_flow(
+        {
+            "overview": {"has_total_row": True, "total_row_label": "All Market Total", "net_1d": 88.0},
+            "categories": [{"name": "医药", "net_1d": 2.0}],
+        }
+    )
+    assert merge_flows([bare_en, all_market_en])["overview"]["net_1d"] == 88.0
+
+
+def test_r3_p3d_orphan_sector_and_class_etf_category_variants(caplog):
+    """[P3-D] 科技板块/医药板块/消费类ETF/科技类ETF：有基类时丢弃，全图无基类时去后缀归一保留；小计类始终丢弃。"""
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+
+    # 无基类单图归一化：科技板块→科技、医药板块→医药、消费类ETF→消费；科技类合计/消费类（合计）仍丢弃
+    orphan_single = normalize_flow(
+        {
+            "categories": [
+                {"name": "科技板块", "net_1d": -9.2},
+                {"name": "医药板块", "net_1d": 1.25},
+                {"name": "消费类ETF", "net_1d": 2.15},
+                {"name": "科技类合计", "net_1d": -9.9},
+                {"name": "消费类（合计）", "net_1d": 2.9},
+            ]
+        }
+    )
+    assert [(row["name"], row["net_1d"]) for row in orphan_single["categories"]] == [
+        ("科技", -9.2),
+        ("医药", 1.25),
+        ("消费", 2.15),
+    ]
+    assert "去后缀保留 raw=科技板块 normalized=科技" in caplog.text
+    assert "去后缀保留 raw=消费类ETF normalized=消费" in caplog.text
+    assert "name=科技类合计" in caplog.text
+
+    # 跨图有基类：图 1 只有「科技板块(-9.2)」与「消费类ETF(2.15)」，图 2 有真实「科技(-9.17)」与「消费(2.23)」→ 丢脏行保真实行
+    caplog.clear()
+    part1 = parse_vision_response(
+        _completion(
+            json.dumps(
+                {
+                    "overview": {"has_total_row": False, "total_row_label": None},
+                    "categories": [
+                        {"name": "科技板块", "net_1d": -9.2},
+                        {"name": "消费类ETF", "net_1d": 2.15},
+                        {"name": "医药板块", "net_1d": 1.25},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+    part2 = parse_vision_response(
+        _completion(
+            json.dumps(
+                {
+                    "overview": {"has_total_row": False, "total_row_label": None},
+                    "categories": [
+                        {"name": "科技", "net_1d": -9.17},
+                        {"name": "消费", "net_1d": 2.23},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+    merged = merge_flows([part1, part2])
+    assert {row["name"]: row["net_1d"] for row in merged["categories"]} == {
+        "科技": -9.17,
+        "消费": 2.23,
+        "医药": 1.25,
+    }
+    assert "name=科技板块" in caplog.text
+    assert "name=消费类ETF" in caplog.text
+    assert "去后缀保留 raw=医药板块 normalized=医药" in caplog.text

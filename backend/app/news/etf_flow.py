@@ -210,6 +210,117 @@ _OUTCOME_TEXT = {
     "unconfirmed": "现有渠道没有看到这篇",
     "body_error": "正文或地址无效",
 }
+_MAJOR_ASSET_CLASSES = frozenset({"货币型", "债券型", "股票型", "海外型", "商品型"})
+_CANONICAL_SUBCATEGORIES = frozenset(
+    {"科技", "高端制造", "医药", "消费", "商品", "金融地产", "红利", "港股通"}
+)
+_CANONICAL_CATEGORIES = _MAJOR_ASSET_CLASSES | _CANONICAL_SUBCATEGORIES
+_SECTION_HEADER_CATEGORIES = frozenset(f"{name}类" for name in _CANONICAL_SUBCATEGORIES)
+_TRAD_TO_SIMP = str.maketrans(
+    {
+        "類": "类",
+        "醫": "医",
+        "藥": "药",
+        "費": "费",
+        "製": "制",
+        "產": "产",
+        "紅": "红",
+        "貨": "货",
+        "幣": "币",
+        "債": "债",
+        "體": "体",
+        "計": "计",
+        "匯": "汇",
+        "彙": "汇",
+        "總": "总",
+        "場": "场",
+        "兩": "两",
+        "滬": "沪",
+        "單": "单",
+        "萬": "万",
+        "億": "亿",
+        "資": "资",
+        "無": "无",
+        "塊": "块",
+        "國": "国",
+        "銀": "银",
+        "證": "证",
+        "網": "网",
+        "創": "创",
+        "業": "业",
+        "軍": "军",
+        "電": "电",
+        "車": "车",
+        "機": "机",
+        "軟": "软",
+        "導": "导",
+        "傳": "传",
+    }
+)
+_FULLWIDTH_ALNUM = str.maketrans(
+    {
+        **{chr(0xFF10 + i): chr(ord("0") + i) for i in range(10)},
+        **{chr(0xFF21 + i): chr(ord("A") + i) for i in range(26)},
+        **{chr(0xFF41 + i): chr(ord("a") + i) for i in range(26)},
+    }
+)
+_ALIGN_BRACKETS = str.maketrans("（）【】「」『』", "()[]\"\"''")
+_WRAPPER_PAIRS = (
+    ("【", "】"),
+    ("「", "」"),
+    ("『", "』"),
+    ("《", "》"),
+    ("[", "]"),
+    ("(", ")"),
+    ("（", "）"),
+    ('"', '"'),
+    ("'", "'"),
+)
+_TOTAL_ROW_UNIT_SUFFIX = re.compile(
+    r"(?:\s*[（(]\s*(?:单位\s*[:：]\s*)?(?:亿元|亿份|万份|万元|亿|元|(?:rmb|cny)(?:\s*\d+[mkb]?)?)\s*[）)]"
+    r"|\s*(?:单位\s*[:：]\s*)?(?:亿元|亿份|万份|万元|亿))+$",
+    re.I,
+)
+_VALID_TOTAL_ROW_ZH = re.compile(
+    r"^(?:全市场|市场|全部|所有|全体|沪深两市|沪深|两市)?(?:ETF|基金|市场)?(?:合计|总计|汇总|总和)$",
+    re.I,
+)
+_VALID_TOTAL_ROW_EN = re.compile(
+    r"^(?:(?:all(?:\s+market)?|market|grand)\s+)?total$",
+    re.I,
+)
+_QUALIFIED_TOTAL_ROW_LABEL = re.compile(
+    r"(?:全市场|市场|全部|所有|全体|沪深|两市|\ball\b|\bmarket\b|\bgrand\b)",
+    re.I,
+)
+_DIRTY_CATEGORY_SUBTOTAL = re.compile(
+    r"(?:类\s*[（(]?\s*(?:合计|总计|汇总|小计)\s*[）)]?|[（(]\s*(?:合计|总计|汇总|小计)\s*[）)])$"
+)
+_DIRTY_CATEGORY_ETF_FULL_HEADER = re.compile(r"类ETF(?:申购|赎回|统计)", re.I)
+_CATEGORY_CLASS_ETF_SUFFIX = re.compile(r"^(?P<base>.+?)类ETF$", re.I)
+_ZERO_WIDTH_CHARS = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]+")
+_HAS_CJK = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_CJK_ADJACENT_SPACE = re.compile(
+    r"(?<=[\u4e00-\u9fff\u3400-\u4dbf])\s+|\s+(?=[\u4e00-\u9fff\u3400-\u4dbf])"
+)
+_BROKEN_ETF_TOKEN = re.compile(r"(?<![A-Za-z])(?:E\s+TF|ET\s+F|E\s+T\s+F)(?![A-Za-z0-9])")
+_BROKEN_CJK_PREFIX_ETF_TOKEN = re.compile(
+    r"([\u4e00-\u9fff\u3400-\u4dbf][A-Z0-9]{1,4})(?:E\s+TF|ET\s+F|E\s+T\s+F)(?![A-Za-z0-9])"
+)
+_BROKEN_AI_ETF_TOKEN = re.compile(r"(?<![A-Za-z])AI(?:E\s+TF|ET\s+F|E\s+T\s+F)(?![A-Za-z0-9])")
+_CJK_LETTER_DIGIT_SPACE = re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf][A-Z])\s+(\d)")
+_CJK_SHORT_ETF_SPACE = re.compile(
+    r"([\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9]{1,6})\s+(ETF(?![A-Za-z0-9]))"
+)
+_LEADING_SHORT_ETF_CJK_SPACE = re.compile(
+    r"^([A-Z]?\d{1,4}|AI|5G)\s+(ETF[\u4e00-\u9fff\u3400-\u4dbf])"
+)
+_FLOW_SCHEMA_KEYS = frozenset(
+    {"overview", "broad_index", "broad", "categories", "etfs", "broad_etfs", "rows", "items", "has_total_row", "total_row_label"}
+)
+_OVERVIEW_SUM_ABS_TOL = 1.0
+_OVERVIEW_SUM_REL_TOL = 0.05
+
 VISION_PROMPT = (
     "你是表格抽取器。下面这张图是公众号「ETF领航者」申赎表中的一张，正文几乎没有文字。\n"
     "只输出一个 JSON 对象，不要解释，不要编造看不清的数字。\n"
@@ -221,9 +332,18 @@ VISION_PROMPT = (
     "当日、5日、20日分别写入 net_1d、net_5d、net_20d。\n"
     "图上印的统计日写入 trade_date。只印了月和日就原样写成「M月D日」，不要补年份；"
     "印了完整年月日就写成 YYYY-MM-DD。看不清就留空字符串，不要猜。\n"
-    "overview 是全市场汇总。broad_index 只放指数名称。categories 是行业或主题。\n"
-    "带 6 位基金代码的 ETF 写入 etfs，包括宽基 ETF。code 不是 6 位数字就留空字符串。\n"
-    '{"trade_date":"YYYY-MM-DD","unit":"","overview":{"net_1d":null,"net_5d":null,"net_20d":null},'
+    "overview 仅在配图表格中明确印有「全市场合计」「市场合计」「合计」「总计」一行时才填写该行印刷的 "
+    "net_1d、net_5d、net_20d，同时置 has_total_row 为 true、total_row_label 为图中印刷的该行名称"
+    "（例如「全市场合计」）；若图上未印出合计或总计行，必须将 overview 的 net_1d、net_5d、net_20d "
+    "全部填 null，has_total_row 填 false，total_row_label 填 null，"
+    "严禁自行将货币型/债券型/股票型/海外型/商品型等各分类相加。\n"
+    "broad_index 只放指数名称。categories 只放图表中实际数据行的资产大类或行业/主题名称，"
+    "严禁把「科技类」「高端制造类」「医药类」「消费类」「商品类」「金融地产类」「红利类」「港股通类」"
+    "等分区大标题行写入 categories。\n"
+    "带 6 位基金代码的 ETF 写入 etfs，包括宽基 ETF。code 不是 6 位数字就留空字符串。"
+    "名称字段不要在中文或英文简称中间插入多余空格（例如应写「科创AIETF」，不要拆成「科创AIE TF」）。\n"
+    '{"trade_date":"YYYY-MM-DD","unit":"",'
+    '"overview":{"has_total_row":false,"total_row_label":null,"net_1d":null,"net_5d":null,"net_20d":null},'
     '"broad_index":[{"name":"","code":"","net_1d":null,"net_5d":null,"net_20d":null}],'
     '"categories":[{"name":"","net_1d":null,"net_5d":null,"net_20d":null}],'
     '"etfs":[{"name":"","code":"","net_1d":null,"net_5d":null,"net_20d":null}]}'
@@ -583,7 +703,14 @@ def apply_trade_date(title: str, published: datetime, extracted: dict) -> dict:
     out = {
         key: value
         for key, value in extracted.items()
-        if key not in {"image_trade_dates", "body_trade_dates", "_stat_decision"}
+        if key not in {
+            "image_trade_dates",
+            "body_trade_dates",
+            "_stat_decision",
+            "_overview_has_total_row",
+            "_overview_total_row_label",
+            "_cleaned_empty",
+        }
     }
     out["trade_date"] = "" if decision["review"] else decision["trade_date"]
     out["_stat_decision"] = decision
@@ -1525,8 +1652,15 @@ def _stopped_for_length(payload: dict) -> bool:
     return isinstance(reason, str) and reason.strip().lower() == "length"
 
 
-def parse_vision_response(payload: dict) -> dict:
-    return normalize_flow(parse_json_object(_message_text(payload)))
+def parse_vision_response(payload: dict, *, allow_cleaned_empty: bool = False) -> dict:
+    parsed = parse_json_object(_message_text(payload))
+    return normalize_flow(
+        parsed,
+        strict_overview=True,
+        defer_orphan_category_suffix=True,
+        warn_outlier=False,
+        allow_cleaned_empty=allow_cleaned_empty,
+    )
 
 
 def parse_json_object(text: str) -> dict:
@@ -1544,11 +1678,23 @@ def parse_json_object(text: str) -> dict:
     return payload
 
 
-def normalize_flow(payload: dict) -> dict:
+def normalize_flow(
+    payload: dict,
+    *,
+    strict_overview: bool = False,
+    defer_orphan_category_suffix: bool = False,
+    warn_outlier: bool = True,
+    allow_cleaned_empty: bool = False,
+) -> dict:
     payload = _canonicalize_payload(payload)
-    overview = _overview(payload.get("overview"))
+    has_flow_shape = any(key in payload for key in _FLOW_SCHEMA_KEYS)
     broad = _rows(payload.get("broad_index"), with_code=True)
-    categories = _rows(payload.get("categories"), with_code=False)
+    raw_categories = _rows(payload.get("categories"), with_code=False)
+    categories = _filter_category_section_headers(
+        raw_categories,
+        defer_orphan_suffix=defer_orphan_category_suffix,
+    )
+    dropped_dirty_categories = len(categories) < len(raw_categories)
     etfs = _rows(payload.get("etfs"), with_code=True)
     kept_broad: list[dict] = []
     for row in broad:
@@ -1556,7 +1702,13 @@ def normalize_flow(payload: dict) -> dict:
             etfs.append(row)
         else:
             kept_broad.append(row)
-    extracted = {
+    overview, overview_vote, overview_label = _resolve_overview(
+        payload,
+        categories,
+        strict=strict_overview,
+        warn_outlier=warn_outlier,
+    )
+    extracted: dict = {
         "trade_date": _vision_date_token(payload.get("trade_date")),
         "unit": _unit(payload.get("unit")),
         "overview": overview,
@@ -1568,7 +1720,18 @@ def normalize_flow(payload: dict) -> dict:
         ),
         "etfs": _cap_etfs(etfs),
     }
+    if overview_vote is not None:
+        extracted["_overview_has_total_row"] = overview_vote
+        if overview_label:
+            extracted["_overview_total_row_label"] = overview_label
     if not _has_number(extracted):
+        if (
+            allow_cleaned_empty
+            and has_flow_shape
+            and (overview_vote is False or dropped_dirty_categories)
+        ):
+            extracted["_cleaned_empty"] = True
+            return _shrink(extracted)
         raise ValueError("视觉模型没有抽出申赎数字")
     return _shrink(extracted)
 
@@ -1597,40 +1760,32 @@ def _agreed_vision_date(left, right) -> str:
 
 
 def agree_flow_reads(
-    left: dict, right: dict, third: dict | None = None
+    left: dict,
+    right: dict,
+    third: dict | None = None,
+    *,
+    defer_orphan_category_suffix: bool = False,
 ) -> tuple[dict, list[dict]]:
     """合并两次抽取并逐格收集冲突。第三次只对冲突格多数决，不引入新行。"""
     third_present = isinstance(third, dict)
     conflicts: list[dict] = []
-    left_overview = left.get("overview") or {}
-    right_overview = right.get("overview") or {}
-    third_overview = (third.get("overview") or {}) if third_present else {}
-    overview = {}
-    for key in ("net_1d", "net_5d", "net_20d"):
-        lv, rv = _clean_num(left_overview.get(key)), _clean_num(right_overview.get(key))
-        if _values_conflict(lv, rv):
-            tv = third_overview.get(key)
-            candidates = [lv, rv, _clean_num(tv)]
-            value = _majority_value(candidates) if third_present else None
-            conflicts.append(
-                {
-                    "section": "overview",
-                    "code": "",
-                    "name": "overview",
-                    "field": key,
-                    "candidates": candidates,
-                    "value": value,
-                }
-            )
-            overview[key] = value
-        elif lv is not None:
-            overview[key] = lv
-        else:
-            overview[key] = rv
+    overview, overview_vote, overview_label = _agree_overview(
+        left, right, third, conflicts=conflicts
+    )
     third_broad = (third.get("broad_index") or []) if third_present else None
     third_categories = (third.get("categories") or []) if third_present else None
     third_etfs = (third.get("etfs") or []) if third_present else None
-    extracted = {
+    agreed_categories = _filter_category_section_headers(
+        _agree_rows_with_conflicts(
+            left.get("categories") or [],
+            right.get("categories") or [],
+            third_categories,
+            section="categories",
+            conflicts=conflicts,
+        ),
+        defer_orphan_suffix=defer_orphan_category_suffix,
+    )
+    extracted: dict = {
         "trade_date": _agreed_vision_date(left.get("trade_date"), right.get("trade_date")),
         "unit": left.get("unit") or right.get("unit") or "",
         "overview": overview,
@@ -1647,13 +1802,7 @@ def agree_flow_reads(
             cap_name="MAX_BROAD",
         ),
         "categories": _cap_rows(
-            _agree_rows_with_conflicts(
-                left.get("categories") or [],
-                right.get("categories") or [],
-                third_categories,
-                section="categories",
-                conflicts=conflicts,
-            ),
+            agreed_categories,
             MAX_CATEGORY,
             label="分类",
             cap_name="MAX_CATEGORY",
@@ -1668,6 +1817,10 @@ def agree_flow_reads(
             )
         ),
     }
+    if overview_vote is not None:
+        extracted["_overview_has_total_row"] = overview_vote
+        if overview_label:
+            extracted["_overview_total_row_label"] = overview_label
     return _shrink(extracted), conflicts
 
 
@@ -1683,27 +1836,70 @@ def merge_flows(parts: list[dict]) -> dict:
     """把每张表的抽取结果按代码拼起来。同一只基金只留先看到的一行。"""
     if not parts:
         raise ValueError("视觉模型没有抽出申赎数字")
-    overview = {"net_1d": None, "net_5d": None, "net_20d": None}
+    verified_overview: dict | None = None
+    verified_label = ""
+    verified_priority = 0
+    legacy_overview: dict | None = None
     trade_date = ""
     unit = ""
     buckets: dict[str, list] = {key: [] for key in ("broad_index", "categories", "etfs")}
     for part in parts:
+        if not isinstance(part, dict):
+            continue
         if not trade_date and part.get("trade_date"):
             trade_date = str(part["trade_date"])
         if not unit and part.get("unit"):
             unit = str(part["unit"])
-        part_overview = part.get("overview") or {}
-        for key in overview:
-            if overview[key] is None and part_overview.get(key) is not None:
-                overview[key] = part_overview[key]
+        vote, label = _read_total_row_vote(part)
+        raw_ov = _raw_overview_nums(part.get("overview"))
+        if vote is False:
+            if _overview_has_number(raw_ov):
+                logger.warning(
+                    "ETF申赎合并阶段丢弃无合计行确认的 overview label=%s dropped=%s",
+                    label or "-",
+                    raw_ov,
+                )
+        elif vote is True:
+            if _overview_has_number(raw_ov):
+                priority = 2 if _is_qualified_market_total_label(label) else 1
+                if verified_overview is None or priority > verified_priority:
+                    verified_overview = dict(raw_ov)
+                    verified_label = label
+                    verified_priority = priority
+        elif _overview_has_number(raw_ov):
+            if legacy_overview is None:
+                legacy_overview = dict(raw_ov)
+            else:
+                for key in ("net_1d", "net_5d", "net_20d"):
+                    if legacy_overview[key] is None and raw_ov[key] is not None:
+                        legacy_overview[key] = raw_ov[key]
         for key in buckets:
-            buckets[key].extend(part.get(key) or [])
+            for row in part.get(key) or []:
+                cleaned = _normalize_row_name(row)
+                if cleaned is not None:
+                    buckets[key].append(cleaned)
+    if verified_overview is not None:
+        overview = verified_overview
+        merged_label = verified_label
+    elif legacy_overview is not None:
+        overview = legacy_overview
+        merged_label = ""
+    else:
+        overview = _empty_overview()
+        merged_label = ""
+    merged_categories = _cap_rows(
+        _filter_category_section_headers(buckets["categories"], defer_orphan_suffix=False),
+        MAX_CATEGORY,
+        label="分类",
+        cap_name="MAX_CATEGORY",
+    )
+    _warn_overview_major_sum_outlier(overview, merged_categories, label=merged_label)
     extracted = {
         "trade_date": trade_date,
         "unit": unit,
         "overview": overview,
         "broad_index": _cap_rows(buckets["broad_index"], MAX_BROAD, label="宽基", cap_name="MAX_BROAD"),
-        "categories": _cap_rows(buckets["categories"], MAX_CATEGORY, label="分类", cap_name="MAX_CATEGORY"),
+        "categories": merged_categories,
         "etfs": _cap_etfs(buckets["etfs"]),
     }
     if not _has_number(extracted):
@@ -2787,7 +2983,10 @@ def _call_vision(client, images: list[str], *, budget_s: float | None = None) ->
             continue
         saw_empty = saw_empty or empty
         if parsed is not None:
-            parts.append(parsed)
+            if _has_number(parsed):
+                parts.append(parsed)
+            else:
+                logger.warning("ETF申赎单张图片清洗后无有效数值，跳过继续其余图片")
     if not parts:
         if timed_out:
             raise ExtractFailedError("视觉模型请求失败")
@@ -2825,6 +3024,8 @@ def _vision_batch(
     """空内容、解析失败或 HTTP 错误时换备用模型。超时和连接失败不换。"""
     last_error: ExtractFailedError | None = None
     saw_empty = False
+    cleaned_empty_fallback: dict | None = None
+    cleaned_empty_flag = False
     for index, model in enumerate(vision_model_chain()):
         if _deadline_expired(deadline):
             raise ExtractBudgetExceededError("单次抽取超出总时长预算")
@@ -2845,8 +3046,15 @@ def _vision_batch(
                 raise ExtractBudgetExceededError("单次抽取超出总时长预算") from exc
             continue
         if parsed is not None:
-            return parsed, empty or saw_empty
+            if _has_number(parsed):
+                return parsed, empty or saw_empty
+            if cleaned_empty_fallback is None:
+                cleaned_empty_fallback = parsed
+            cleaned_empty_flag = cleaned_empty_flag or empty
+            continue
         saw_empty = True
+    if cleaned_empty_fallback is not None:
+        return cleaned_empty_fallback, cleaned_empty_flag or saw_empty
     if last_error is not None and not saw_empty:
         raise last_error
     return None, True
@@ -2896,7 +3104,9 @@ def _resolve_flow_conflicts(
         for conflict in conflicts:
             _warn_unresolved_flow_conflict(conflict, reason)
         return agreed
-    resolved, resolved_conflicts = agree_flow_reads(first, second, third)
+    resolved, resolved_conflicts = agree_flow_reads(
+        first, second, third, defer_orphan_category_suffix=True
+    )
     for conflict in resolved_conflicts:
         if conflict.get("value") is None:
             _warn_unresolved_flow_conflict(conflict, "no_majority")
@@ -2906,7 +3116,7 @@ def _resolve_flow_conflicts(
 def _vision_batch_one(
     client, images: list[str], key: str, model: str, *, deadline: float | None = None,
 ) -> tuple[dict | None, bool]:
-    """空内容再试一次。第一次已有数字时，再用一次结果核对正负号。"""
+    """空内容再试一次。第一次已有数字或合法无合计投票时，再用一次结果核对。"""
     first, empty, length_stop = _read_vision(
         client, images, key, model, deadline=deadline,
     )
@@ -2949,13 +3159,21 @@ def _vision_batch_one(
     if second is None:
         logger.warning("ETF申赎正负号确认没有内容，沿用第一次结果")
         return first, True
-    agreed, conflicts = agree_flow_reads(first, second)
+    agreed, conflicts = agree_flow_reads(
+        first, second, defer_orphan_category_suffix=True
+    )
     if conflicts:
         agreed = _resolve_flow_conflicts(
             client, images, key, model, first, second, agreed, conflicts,
             deadline=deadline,
         )
     if not _has_number(agreed):
+        cleaned_empty_consensus = (
+            agreed.get("_overview_has_total_row") is False
+            and not (agreed.get("broad_index") or agreed.get("categories") or agreed.get("etfs"))
+        ) or (not _has_number(first) and not _has_number(second))
+        if cleaned_empty_consensus:
+            return agreed, empty or confirm_empty
         logger.warning("ETF申赎两次结果正负号不一致")
         return None, empty or confirm_empty
     return agreed, empty or confirm_empty
@@ -2977,7 +3195,7 @@ def _read_vision(
         deadline=deadline,
     )
     try:
-        return parse_vision_response(payload), False, False
+        return parse_vision_response(payload, allow_cleaned_empty=True), False, False
     except EmptyVisionError:
         return None, True, _stopped_for_length(payload)
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
@@ -3710,13 +3928,501 @@ def _canonicalize_payload(payload: dict) -> dict:
     return data
 
 
-def _overview(value) -> dict:
+def _clean_name(value) -> str:
+    """清洗 ETF/分类/宽基名称中的异常空白、全角字母数字与 OCR 断词空格。"""
+    if not isinstance(value, str):
+        return ""
+    text = _ZERO_WIDTH_CHARS.sub("", value).translate(_FULLWIDTH_ALNUM)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+    if _HAS_CJK.search(text):
+        text = _CJK_ADJACENT_SPACE.sub("", text)
+        text = _BROKEN_CJK_PREFIX_ETF_TOKEN.sub(r"\1ETF", text)
+        text = _BROKEN_ETF_TOKEN.sub("ETF", text)
+        text = _BROKEN_AI_ETF_TOKEN.sub("AIETF", text)
+        text = _CJK_LETTER_DIGIT_SPACE.sub(r"\1\2", text)
+        text = _CJK_SHORT_ETF_SPACE.sub(r"\1\2", text)
+        text = _LEADING_SHORT_ETF_CJK_SPACE.sub(r"\1\2", text)
+    else:
+        text = _BROKEN_ETF_TOKEN.sub("ETF", text)
+        text = _BROKEN_AI_ETF_TOKEN.sub("AIETF", text)
+    return text.strip()
+
+
+def _strip_outer_wrappers(text: str) -> str:
+    current = text.strip()
+    for _ in range(4):
+        updated = current.strip("：:;；·•—- \t")
+        for left, right in _WRAPPER_PAIRS:
+            if len(updated) >= 2 and updated.startswith(left) and updated.endswith(right):
+                updated = updated[len(left) : -len(right)].strip()
+        if updated == current:
+            break
+        current = updated
+    return current
+
+
+def _normalize_row_name(row) -> dict | None:
+    if not isinstance(row, dict):
+        return None
+    name = _clean_name(row.get("name"))[:40]
+    if not name:
+        return None
+    if name == row.get("name"):
+        return row
+    return {**row, "name": name}
+
+
+def _name_align_key(value) -> str:
+    text = _clean_name(value)[:40]
+    if not text:
+        return ""
+    return re.sub(r"\s+", "", text.translate(_ALIGN_BRACKETS)).lower()
+
+
+def _clean_total_row_label(value) -> str:
+    text = _clean_name(value)
+    if not text or text.lower() in {"null", "none", "n/a", "false", "true", "-", "—"}:
+        return ""
+    text = _strip_outer_wrappers(text.translate(_TRAD_TO_SIMP))
+    text = _TOTAL_ROW_UNIT_SUFFIX.sub("", text).strip()
+    text = _strip_outer_wrappers(text)
+    return text[:40]
+
+
+def _is_valid_total_row_label(label: str) -> bool:
+    if not label or len(label) > 20:
+        return False
+    return bool(_VALID_TOTAL_ROW_ZH.fullmatch(label) or _VALID_TOTAL_ROW_EN.fullmatch(label))
+
+
+def _is_qualified_market_total_label(label: str) -> bool:
+    return bool(label and _QUALIFIED_TOTAL_ROW_LABEL.search(label))
+
+
+def _parse_has_total_row(value) -> bool:
+    """严格白名单解析 has_total_row：True / "true" / "1" / 1 视为真，其余一律假。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1"}
+    return False
+
+
+def _empty_overview() -> dict:
+    return {"net_1d": None, "net_5d": None, "net_20d": None}
+
+
+def _raw_overview_nums(value) -> dict:
     row = value if isinstance(value, dict) else {}
     return {
         "net_1d": _pick_num(row, "net_1d", "day", "d1"),
         "net_5d": _pick_num(row, "net_5d", "d5"),
         "net_20d": _pick_num(row, "net_20d", "d20"),
     }
+
+
+def _overview_has_number(overview: dict) -> bool:
+    return any(overview.get(key) is not None for key in ("net_1d", "net_5d", "net_20d"))
+
+
+def _extract_total_row_meta(payload: dict) -> tuple[bool, bool | None, str]:
+    """提取总计行声明元数据，返回 (has_meta, has_total_row, label)。
+
+    优先读取 overview 子对象字段，兼容顶层字段；两者皆缺席时返回 (False, None, "")，
+    供历史已入库载荷保持向后兼容。
+    """
+    if not isinstance(payload, dict):
+        return False, None, ""
+    raw_overview = payload.get("overview")
+    ov_dict = raw_overview if isinstance(raw_overview, dict) else {}
+    has_flag_key = "has_total_row" in ov_dict or "has_total_row" in payload
+    has_label_key = "total_row_label" in ov_dict or "total_row_label" in payload
+    if not has_flag_key and not has_label_key:
+        return False, None, ""
+    raw_flag = (
+        ov_dict["has_total_row"]
+        if "has_total_row" in ov_dict
+        else payload.get("has_total_row")
+    )
+    raw_label = (
+        ov_dict["total_row_label"]
+        if "total_row_label" in ov_dict
+        else payload.get("total_row_label")
+    )
+    label = _clean_total_row_label(raw_label)
+    flag = _parse_has_total_row(raw_flag) if has_flag_key else _is_valid_total_row_label(label)
+    return True, flag, label
+
+
+def _read_total_row_vote(doc: dict) -> tuple[bool | None, str]:
+    if not isinstance(doc, dict):
+        return None, ""
+    if "_overview_has_total_row" in doc:
+        raw_vote = doc.get("_overview_has_total_row")
+        label = _clean_total_row_label(doc.get("_overview_total_row_label"))
+        if raw_vote is True and _is_valid_total_row_label(label):
+            return True, label
+        if isinstance(raw_vote, bool):
+            return False, ""
+        return None, ""
+    has_meta, flag, label = _extract_total_row_meta(doc)
+    if not has_meta:
+        return None, ""
+    if flag is True and _is_valid_total_row_label(label):
+        return True, label
+    return False, ""
+
+
+def _effective_overview(doc: dict, vote: bool | None) -> dict:
+    if vote is False:
+        return _empty_overview()
+    return _raw_overview_nums(doc.get("overview") if isinstance(doc, dict) else None)
+
+
+def _major_asset_sums(categories: list[dict]) -> dict[str, float]:
+    by_name: dict[str, dict] = {}
+    for row in categories:
+        if not isinstance(row, dict):
+            continue
+        name = _clean_name(row.get("name"))
+        if name in _MAJOR_ASSET_CLASSES and name not in by_name:
+            by_name[name] = row
+    if len(by_name) < len(_MAJOR_ASSET_CLASSES):
+        return {}
+    sums: dict[str, float] = {}
+    for field in ("net_1d", "net_5d", "net_20d"):
+        values = [_clean_num(by_name[name].get(field)) for name in _MAJOR_ASSET_CLASSES]
+        if all(value is not None for value in values):
+            sums[field] = round(sum(values), 6)
+    return sums
+
+
+def _warn_overview_major_sum_outlier(
+    overview: dict,
+    categories: list[dict],
+    *,
+    label: str = "",
+) -> list[str]:
+    if not isinstance(overview, dict) or not isinstance(categories, list):
+        return []
+    sums = _major_asset_sums(categories)
+    if not sums:
+        return []
+    outliers: list[str] = []
+    for field, major_sum in sums.items():
+        ov_val = _clean_num(overview.get(field))
+        if ov_val is None:
+            continue
+        diff = abs(ov_val - major_sum)
+        scale = max(abs(ov_val), abs(major_sum))
+        tol = max(_OVERVIEW_SUM_ABS_TOL, _OVERVIEW_SUM_REL_TOL * scale)
+        if diff > tol:
+            outliers.append(field)
+            logger.warning(
+                "ETF申赎全市场合计与五大类之和明显偏离 field=%s overview=%.4f major5_sum=%.4f diff=%.4f label=%s",
+                field,
+                ov_val,
+                major_sum,
+                diff,
+                label or "-",
+            )
+    return outliers
+
+
+def _resolve_overview(
+    payload: dict,
+    categories: list[dict],
+    *,
+    strict: bool = False,
+    warn_outlier: bool = True,
+) -> tuple[dict, bool | None, str]:
+    raw_ov = _raw_overview_nums(payload.get("overview"))
+    has_meta, flag, label = _extract_total_row_meta(payload)
+    if has_meta:
+        if flag is True and _is_valid_total_row_label(label):
+            if warn_outlier:
+                _warn_overview_major_sum_outlier(raw_ov, categories, label=label)
+            return raw_ov, True, label
+        reason = "has_total_row_false" if flag is not True else "invalid_total_row_label"
+        if _overview_has_number(raw_ov):
+            logger.warning(
+                "ETF申赎清空无合计行确认的 overview reason=%s label=%s dropped=%s",
+                reason,
+                label or "-",
+                raw_ov,
+            )
+        return _empty_overview(), False, ""
+    if strict:
+        if _overview_has_number(raw_ov):
+            logger.warning(
+                "ETF申赎清空无合计行确认的 overview reason=missing_total_row_meta label=- dropped=%s",
+                raw_ov,
+            )
+        return _empty_overview(), False, ""
+    if warn_outlier:
+        _warn_overview_major_sum_outlier(raw_ov, categories)
+    return raw_ov, None, ""
+
+
+def _agree_overview_cells(
+    left_overview: dict,
+    right_overview: dict,
+    third_overview: dict,
+    *,
+    third_present: bool,
+    conflicts: list[dict],
+) -> dict:
+    overview = {}
+    for key in ("net_1d", "net_5d", "net_20d"):
+        lv, rv = _clean_num(left_overview.get(key)), _clean_num(right_overview.get(key))
+        if _values_conflict(lv, rv):
+            tv = third_overview.get(key) if third_present else None
+            candidates = [lv, rv, _clean_num(tv)]
+            value = _majority_value(candidates) if third_present else None
+            conflicts.append(
+                {
+                    "section": "overview",
+                    "code": "",
+                    "name": "overview",
+                    "field": key,
+                    "candidates": candidates,
+                    "value": value,
+                }
+            )
+            overview[key] = value
+        elif lv is not None:
+            overview[key] = lv
+        else:
+            overview[key] = rv
+    return overview
+
+
+def _agree_overview(
+    left: dict,
+    right: dict,
+    third: dict | None,
+    *,
+    conflicts: list[dict],
+) -> tuple[dict, bool | None, str]:
+    third_present = isinstance(third, dict)
+    lv_vote, left_label = _read_total_row_vote(left)
+    rv_vote, right_label = _read_total_row_vote(right)
+    tv_vote, third_label = _read_total_row_vote(third) if third_present else (None, "")
+    left_ov = _effective_overview(left, lv_vote)
+    right_ov = _effective_overview(right, rv_vote)
+    third_ov = _effective_overview(third, tv_vote) if third_present else _empty_overview()
+
+    if lv_vote is None and rv_vote is None:
+        return (
+            _agree_overview_cells(
+                left_ov, right_ov, third_ov, third_present=third_present, conflicts=conflicts
+            ),
+            None,
+            "",
+        )
+    if lv_vote is False and rv_vote is False:
+        return _empty_overview(), False, ""
+    if lv_vote is True and rv_vote is True:
+        return (
+            _agree_overview_cells(
+                left_ov, right_ov, third_ov, third_present=third_present, conflicts=conflicts
+            ),
+            True,
+            left_label or right_label,
+        )
+    if (lv_vote is False and rv_vote is None and not _overview_has_number(right_ov)) or (
+        rv_vote is False and lv_vote is None and not _overview_has_number(left_ov)
+    ):
+        return _empty_overview(), False, ""
+
+    votes = [lv_vote, rv_vote, tv_vote if third_present else None]
+    if not third_present:
+        conflicts.append(
+            {
+                "section": "overview",
+                "code": "",
+                "name": "overview",
+                "field": "has_total_row",
+                "candidates": votes,
+                "value": None,
+            }
+        )
+        return _empty_overview(), False, ""
+
+    true_votes = sum(1 for vote in votes if vote is True)
+    false_votes = sum(1 for vote in votes if vote is False)
+    if true_votes >= 2:
+        chosen_label = next(
+            (
+                label
+                for vote, label in (
+                    (lv_vote, left_label),
+                    (rv_vote, right_label),
+                    (tv_vote, third_label),
+                )
+                if vote is True and label
+            ),
+            "",
+        )
+        conflicts.append(
+            {
+                "section": "overview",
+                "code": "",
+                "name": "overview",
+                "field": "has_total_row",
+                "candidates": votes,
+                "value": True,
+            }
+        )
+        supporting = [
+            ov
+            for ov, vote in ((left_ov, lv_vote), (right_ov, rv_vote), (third_ov, tv_vote))
+            if vote is True
+        ]
+        agreed_ov = _agree_overview_cells(
+            supporting[0],
+            supporting[1],
+            _empty_overview(),
+            third_present=False,
+            conflicts=conflicts,
+        )
+        return agreed_ov, True, chosen_label
+
+    conflicts.append(
+        {
+            "section": "overview",
+            "code": "",
+            "name": "overview",
+            "field": "has_total_row",
+            "candidates": votes,
+            "value": False if false_votes >= 2 else None,
+        }
+    )
+    return _empty_overview(), False, ""
+
+
+def _normalize_category_name(value) -> str:
+    text = _clean_name(value)
+    if not text:
+        return ""
+    text = _strip_outer_wrappers(text.translate(_TRAD_TO_SIMP))
+    return text[:40]
+
+
+def _is_category_subtotal_header(name: str, existing_names: set[str]) -> bool:
+    if _DIRTY_CATEGORY_SUBTOTAL.search(name):
+        return True
+    if len(name) >= 3 and name.endswith(("合计", "总计", "汇总", "小计")):
+        base = name[:-2]
+        if base in _CANONICAL_CATEGORIES or base in existing_names:
+            return True
+    return False
+
+
+def _extract_category_variant_base(name: str) -> tuple[str, str]:
+    if _DIRTY_CATEGORY_ETF_FULL_HEADER.search(name):
+        return "", "section_etf_header"
+    match = _CATEGORY_CLASS_ETF_SUFFIX.fullmatch(name)
+    if match:
+        return match.group("base"), "section_etf_header"
+    if len(name) >= 3 and name.endswith("板块"):
+        return name[:-2], "section_sector_header"
+    if len(name) >= 2 and name.endswith("类"):
+        return name[:-1], "matches_existing_category"
+    return "", ""
+
+
+def _filter_category_section_headers(
+    rows: list[dict],
+    *,
+    defer_orphan_suffix: bool = False,
+) -> list[dict]:
+    """剔除分区大标题/小计变体脏行；全图无对应基类时将已知分区变体去后缀保留。"""
+    if not rows:
+        return []
+    cleaned_rows: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = _normalize_category_name(row.get("name"))
+        if not name:
+            continue
+        cleaned_rows.append(row if name == row.get("name") else {**row, "name": name})
+    existing_names = {
+        row["name"]
+        for row in cleaned_rows
+        if row["name"]
+        and not _is_category_subtotal_header(row["name"], set())
+        and not _extract_category_variant_base(row["name"])[1]
+    }
+    kept: list[dict] = []
+    for row in cleaned_rows:
+        name = row["name"]
+        if _is_category_subtotal_header(name, existing_names):
+            logger.warning(
+                "ETF申赎剔除分类分区标题脏行 name=%s reason=section_subtotal_header net_1d=%s net_5d=%s net_20d=%s",
+                name,
+                row.get("net_1d"),
+                row.get("net_5d"),
+                row.get("net_20d"),
+            )
+            continue
+        base, reason = _extract_category_variant_base(name)
+        if reason:
+            if not base:
+                logger.warning(
+                    "ETF申赎剔除分类分区标题脏行 name=%s reason=%s net_1d=%s net_5d=%s net_20d=%s",
+                    name,
+                    reason,
+                    row.get("net_1d"),
+                    row.get("net_5d"),
+                    row.get("net_20d"),
+                )
+                continue
+            if base in existing_names:
+                logger.warning(
+                    "ETF申赎剔除分类分区标题脏行 name=%s reason=%s net_1d=%s net_5d=%s net_20d=%s",
+                    name,
+                    reason,
+                    row.get("net_1d"),
+                    row.get("net_5d"),
+                    row.get("net_20d"),
+                )
+                continue
+            if f"{base}型" in _MAJOR_ASSET_CLASSES and f"{base}型" in existing_names:
+                logger.warning(
+                    "ETF申赎剔除分类分区标题脏行 name=%s reason=matches_major_asset_class net_1d=%s net_5d=%s net_20d=%s",
+                    name,
+                    row.get("net_1d"),
+                    row.get("net_5d"),
+                    row.get("net_20d"),
+                )
+                continue
+            if base in _CANONICAL_SUBCATEGORIES:
+                if not defer_orphan_suffix:
+                    logger.warning(
+                        "ETF申赎全图无对应基类，将已知分区名去后缀保留 raw=%s normalized=%s",
+                        name,
+                        base,
+                    )
+                    kept.append({**row, "name": base})
+                    continue
+            elif reason == "section_etf_header":
+                logger.warning(
+                    "ETF申赎剔除分类分区标题脏行 name=%s reason=%s net_1d=%s net_5d=%s net_20d=%s",
+                    name,
+                    reason,
+                    row.get("net_1d"),
+                    row.get("net_5d"),
+                    row.get("net_20d"),
+                )
+                continue
+        kept.append(row)
+    return kept
 
 
 def _rows(value, limit: int | None = None, *, with_code: bool) -> list[dict]:
@@ -3731,7 +4437,7 @@ def _rows(value, limit: int | None = None, *, with_code: bool) -> list[dict]:
             continue
         if len(rows) >= cap:
             break
-        name = str(item.get("name") or "").strip()[:40]
+        name = _clean_name(item.get("name"))[:40]
         if not name:
             continue
         row = {
@@ -3876,7 +4582,7 @@ def _row_identity(row: dict) -> str:
     code = str(row.get("code") or "")
     if re.fullmatch(r"\d{6}", code):
         return f"c:{code}"
-    return f"n:{row.get('name') or ''}"
+    return f"n:{_name_align_key(row.get('name'))}"
 
 
 def _agree_one(left: dict, right: dict) -> dict:
@@ -3893,7 +4599,8 @@ def _agree_one_with_conflicts(
     section: str,
     conflicts: list[dict] | None,
 ) -> dict:
-    merged: dict = {"name": left.get("name") or right.get("name") or ""}
+    name = _clean_name(left.get("name"))[:40] or _clean_name(right.get("name"))[:40]
+    merged: dict = {"name": name}
     if "code" in left or "code" in right:
         code = str(left.get("code") or right.get("code") or "")
         merged["code"] = code if re.fullmatch(r"\d{6}", code) else ""
@@ -3961,12 +4668,16 @@ def _agree_rows_with_conflicts(
         seen.add(key)
         other = right_map.get(key)
         if other is None:
-            merged = row
+            merged = _normalize_row_name(row)
+            if merged is None:
+                continue
         else:
             third_row = third_map.get(key) if third_rows is not None else None
             merged = _agree_one_with_conflicts(
                 row, other, third_row, section=section, conflicts=conflicts
             )
+            if not merged.get("name"):
+                continue
         if _row_has_flow(merged):
             agreed.append(merged)
     for row in right_rows:
@@ -3975,7 +4686,9 @@ def _agree_rows_with_conflicts(
         key = _row_identity(row)
         if key in seen or not _row_has_flow(row):
             continue
-        agreed.append(row)
+        cleaned = _normalize_row_name(row)
+        if cleaned is not None:
+            agreed.append(cleaned)
     return agreed
 
 
@@ -3989,8 +4702,7 @@ def _dedupe_rows(rows: list[dict]) -> list[dict]:
     kept: list[dict] = []
     for row in rows:
         code = str(row.get("code") or "")
-        name = str(row.get("name") or "")
-        key = f"c:{code}" if code else f"n:{name}"
+        key = f"c:{code}" if code else f"n:{_name_align_key(row.get('name'))}"
         if key in seen:
             continue
         seen.add(key)
