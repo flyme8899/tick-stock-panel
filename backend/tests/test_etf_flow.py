@@ -4602,15 +4602,20 @@ def test_p2_4_overview_only_image_no_total_row_participates_in_third_read(news_d
         )
     )
 
-    # 读 1 有合计 vs 读 2 无合计 → 必须触发读 3；读 3 无合计 → 清空幻觉总览并跳过图 1 继续图 2
+    # 读 1 有合计 vs 读 2 无合计 → 必须触发读 3；读 3 无合计 → 主模型无数值后继续尝试备用模型，全部无合计则跳过图 1 继续图 2
     class RejectClient(_ImageDownload):
         def __init__(self):
-            self.a_calls = 0
+            self.a_by_model: dict[str, int] = {}
 
         def post(self, url, headers=None, json=None, timeout=None):
             if _posted_image(json) == _data_url("https://nimg.ws.126.net/a.jpg"):
-                self.a_calls += 1
-                return Resp("", url, payload=ov_yes if self.a_calls == 1 else ov_no)
+                model = str(json["model"])
+                count = self.a_by_model.get(model, 0) + 1
+                self.a_by_model[model] = count
+                primary = ef.vision_model_chain()[0]
+                if model == primary and count == 1:
+                    return Resp("", url, payload=ov_yes)
+                return Resp("", url, payload=ov_no)
             return Resp("", url, payload=etf_img)
 
     c1 = RejectClient()
@@ -4618,7 +4623,9 @@ def test_p2_4_overview_only_image_no_total_row_participates_in_third_read(news_d
         c1,
         ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"],
     )
-    assert c1.a_calls == 3
+    primary_model = ef.vision_model_chain()[0]
+    assert c1.a_by_model[primary_model] == 3
+    assert len(c1.a_by_model) == 2
     assert res_reject["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
     assert res_reject["etfs"][0]["code"] == "512480"
 
@@ -4705,3 +4712,307 @@ def test_p3_row_alignment_dead_overview_removed_and_single_outlier_warning(news_
         if "ETF申赎全市场合计与五大类之和明显偏离" in rec.getMessage()
     ]
     assert len(outlier_msgs) == 1
+
+
+def test_r3_p2_primary_empty_skeleton_falls_back_to_backup_model(news_db, caplog):
+    """[P2-新1] 主模型返回空骨架/全 null ETF/1:1 第三读失败时必须继续尝试备用模型；全模型无合计才跳过。"""
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+    primary, backup = ef.vision_model_chain()[:2]
+    empty_skeleton = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "broad_index": [],
+                "categories": [],
+                "etfs": [{"name": "芯片ETF", "code": "159995", "net_1d": None, "net_5d": None, "net_20d": None}],
+            },
+            ensure_ascii=False,
+        )
+    )
+    img1_backup_etf = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "etfs": [{"name": "芯片ETF", "code": "159995", "net_1d": 1.88}],
+            },
+            ensure_ascii=False,
+        )
+    )
+    img2_etf = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "etfs": [{"name": "半导体ETF", "code": "512480", "net_1d": 0.96}],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    # 场景 1：图 1 主模型返回全 null ETF 空骨架，备用模型返回正常 ETF，图 2 正常
+    class SkeletonFallbackClient(_ImageDownload):
+        def __init__(self):
+            self.img1_models: list[str] = []
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if _posted_image(json) == _data_url("https://nimg.ws.126.net/a.jpg"):
+                model = str(json["model"])
+                self.img1_models.append(model)
+                return Resp("", url, payload=empty_skeleton if model == primary else img1_backup_etf)
+            return Resp("", url, payload=img2_etf)
+
+    c1 = SkeletonFallbackClient()
+    res1 = _call_vision(c1, ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"])
+    assert primary in c1.img1_models and backup in c1.img1_models
+    assert {row["code"] for row in res1["etfs"]} == {"159995", "512480"}
+
+    # 场景 2：纯总览图主模型真/假 1:1 且第三读失败，备用模型成功读出数据 → 必须回落到备用模型
+    ov_yes = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {
+                    "has_total_row": True,
+                    "total_row_label": "全市场合计",
+                    "net_1d": 217.51,
+                    "net_5d": 3378.06,
+                    "net_20d": 7124.27,
+                },
+                "broad_index": [],
+                "categories": [],
+                "etfs": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+    ov_no = _completion(
+        json.dumps(
+            {
+                "trade_date": "12月23日",
+                "unit": "亿元",
+                "overview": {"has_total_row": False, "total_row_label": None},
+                "broad_index": [],
+                "categories": [],
+                "etfs": [],
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    class TieThirdFailFallback(_ImageDownload):
+        def __init__(self):
+            self.primary_calls = 0
+            self.backup_calls = 0
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            model = str(json["model"])
+            if model == primary:
+                self.primary_calls += 1
+                if self.primary_calls == 1:
+                    return Resp("", url, payload=ov_yes)
+                if self.primary_calls == 2:
+                    return Resp("", url, payload=ov_no)
+                return Resp("", url, payload=_completion(""))
+            self.backup_calls += 1
+            return Resp("", url, payload=ov_yes)
+
+    c2 = TieThirdFailFallback()
+    res2 = _call_vision(c2, ["https://nimg.ws.126.net/a.jpg"])
+    assert c2.primary_calls == 3
+    assert c2.backup_calls == 2
+    assert res2["overview"] == {"net_1d": 217.51, "net_5d": 3378.06, "net_20d": 7124.27}
+
+    # 场景 3：主备模型全部合法返回 has_total_row=false 空总览图 + 图 2 正常 → 安全跳过图 1 不中止整篇
+    caplog.clear()
+
+    class BothModelsNoTotal(_ImageDownload):
+        def __init__(self):
+            self.img1_models: set[str] = set()
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            if _posted_image(json) == _data_url("https://nimg.ws.126.net/a.jpg"):
+                self.img1_models.add(str(json["model"]))
+                return Resp("", url, payload=ov_no)
+            return Resp("", url, payload=img2_etf)
+
+    c3 = BothModelsNoTotal()
+    res3 = _call_vision(c3, ["https://nimg.ws.126.net/a.jpg", "https://nimg.ws.126.net/b.jpg"])
+    assert c3.img1_models == {primary, backup}
+    assert res3["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}
+    assert res3["etfs"][0]["code"] == "512480"
+    assert "清洗后无有效数值，跳过" in caplog.text
+
+
+def test_r3_p3a_etf_token_followed_by_cjk_fund_company():
+    """[P3-A] ETF 断词正则右边界支持紧跟中文基金公司名，同时保护正常英文单词。"""
+    assert ef._clean_name("科创AIE TF华夏") == "科创AIETF华夏"
+    assert ef._clean_name("沪深300E TF易方达") == "沪深300ETF易方达"
+    assert ef._clean_name("沪深300 ETF华夏") == "沪深300ETF华夏"
+    assert ef._clean_name("中证A500E TF易方达") == "中证A500ETF易方达"
+    assert ef._clean_name("TARGET F") == "TARGET F"
+    assert ef._clean_name("SPACE TF") == "SPACE TF"
+    assert ef._clean_name("易方达 MSCI China A50 ETF") == "易方达MSCI China A50 ETF"
+
+
+def test_r3_p3b_total_row_label_trad_market_variants_and_unit_suffixes():
+    """[P3-B] 扩充繁转简、两市/沪深/All Market Total 白名单与单位后缀剥离。"""
+    cats = [{"name": "科技", "net_1d": 1.0}]
+    for label in (
+        "全市場彙總",
+        "兩市合計",
+        "两市合计",
+        "沪深合计",
+        "沪深两市合计",
+        "沪深两市ETF总计",
+        "All Market Total",
+        "Total (RMB 100M)",
+        "全市场合计（单位：亿元）",
+        "全市场合计(单位:亿元)",
+        "全市场合计(亿份)",
+        "全市場合計（單位：億元）",
+    ):
+        res = normalize_flow(
+            {
+                "overview": {"has_total_row": True, "total_row_label": label, "net_1d": 25.0},
+                "categories": cats,
+            }
+        )
+        assert res["overview"]["net_1d"] == 25.0, f"合法标签未放行: {label!r}"
+
+    for bad_label in (
+        "非货币ETF合计",
+        "科技类合计",
+        "股票型合计",
+        "本页合计",
+        "小计",
+        "全市场合计(不含货币)",
+        "Tech Total",
+    ):
+        res = normalize_flow(
+            {
+                "overview": {"has_total_row": True, "total_row_label": bad_label, "net_1d": 25.0},
+                "categories": cats,
+            }
+        )
+        assert res["overview"] == {"net_1d": None, "net_5d": None, "net_20d": None}, (
+            f"非法标签未拦截: {bad_label!r}"
+        )
+
+
+def test_r3_p3c_merge_flows_prefers_qualified_market_total_over_bare_total():
+    """[P3-C] merge_flows 优先采信带全市场/市场/两市限定的合计行，不被前面裸「合计」抢占。"""
+    bare_first = normalize_flow(
+        {
+            "overview": {"has_total_row": True, "total_row_label": "合计", "net_1d": 10.0, "net_5d": 20.0},
+            "categories": [{"name": "科技", "net_1d": 1.0}],
+        }
+    )
+    market_second = normalize_flow(
+        {
+            "overview": {
+                "has_total_row": True,
+                "total_row_label": "全市场合计",
+                "net_1d": 217.51,
+                "net_5d": None,
+                "net_20d": 7124.27,
+            },
+            "categories": [{"name": "医药", "net_1d": 2.0}],
+        }
+    )
+    assert merge_flows([bare_first, market_second])["overview"] == {
+        "net_1d": 217.51,
+        "net_5d": None,
+        "net_20d": 7124.27,
+    }
+    assert merge_flows([market_second, bare_first])["overview"] == {
+        "net_1d": 217.51,
+        "net_5d": None,
+        "net_20d": 7124.27,
+    }
+
+    bare_en = normalize_flow(
+        {
+            "overview": {"has_total_row": True, "total_row_label": "Total", "net_1d": 5.0},
+            "categories": [{"name": "科技", "net_1d": 1.0}],
+        }
+    )
+    all_market_en = normalize_flow(
+        {
+            "overview": {"has_total_row": True, "total_row_label": "All Market Total", "net_1d": 88.0},
+            "categories": [{"name": "医药", "net_1d": 2.0}],
+        }
+    )
+    assert merge_flows([bare_en, all_market_en])["overview"]["net_1d"] == 88.0
+
+
+def test_r3_p3d_orphan_sector_and_class_etf_category_variants(caplog):
+    """[P3-D] 科技板块/医药板块/消费类ETF/科技类ETF：有基类时丢弃，全图无基类时去后缀归一保留；小计类始终丢弃。"""
+    caplog.set_level("WARNING", logger="app.news.etf_flow")
+
+    # 无基类单图归一化：科技板块→科技、医药板块→医药、消费类ETF→消费；科技类合计/消费类（合计）仍丢弃
+    orphan_single = normalize_flow(
+        {
+            "categories": [
+                {"name": "科技板块", "net_1d": -9.2},
+                {"name": "医药板块", "net_1d": 1.25},
+                {"name": "消费类ETF", "net_1d": 2.15},
+                {"name": "科技类合计", "net_1d": -9.9},
+                {"name": "消费类（合计）", "net_1d": 2.9},
+            ]
+        }
+    )
+    assert [(row["name"], row["net_1d"]) for row in orphan_single["categories"]] == [
+        ("科技", -9.2),
+        ("医药", 1.25),
+        ("消费", 2.15),
+    ]
+    assert "去后缀保留 raw=科技板块 normalized=科技" in caplog.text
+    assert "去后缀保留 raw=消费类ETF normalized=消费" in caplog.text
+    assert "name=科技类合计" in caplog.text
+
+    # 跨图有基类：图 1 只有「科技板块(-9.2)」与「消费类ETF(2.15)」，图 2 有真实「科技(-9.17)」与「消费(2.23)」→ 丢脏行保真实行
+    caplog.clear()
+    part1 = parse_vision_response(
+        _completion(
+            json.dumps(
+                {
+                    "overview": {"has_total_row": False, "total_row_label": None},
+                    "categories": [
+                        {"name": "科技板块", "net_1d": -9.2},
+                        {"name": "消费类ETF", "net_1d": 2.15},
+                        {"name": "医药板块", "net_1d": 1.25},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+    part2 = parse_vision_response(
+        _completion(
+            json.dumps(
+                {
+                    "overview": {"has_total_row": False, "total_row_label": None},
+                    "categories": [
+                        {"name": "科技", "net_1d": -9.17},
+                        {"name": "消费", "net_1d": 2.23},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+    merged = merge_flows([part1, part2])
+    assert {row["name"]: row["net_1d"] for row in merged["categories"]} == {
+        "科技": -9.17,
+        "消费": 2.23,
+        "医药": 1.25,
+    }
+    assert "name=科技板块" in caplog.text
+    assert "name=消费类ETF" in caplog.text
+    assert "去后缀保留 raw=医药板块 normalized=医药" in caplog.text

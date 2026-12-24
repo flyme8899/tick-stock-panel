@@ -231,8 +231,12 @@ _TRAD_TO_SIMP = str.maketrans(
         "體": "体",
         "計": "计",
         "匯": "汇",
+        "彙": "汇",
         "總": "总",
         "場": "场",
+        "兩": "两",
+        "滬": "沪",
+        "單": "单",
         "萬": "万",
         "億": "亿",
         "資": "资",
@@ -273,31 +277,40 @@ _WRAPPER_PAIRS = (
     ("'", "'"),
 )
 _TOTAL_ROW_UNIT_SUFFIX = re.compile(
-    r"(?:\s*[（(]\s*(?:亿元|亿|万份|万元|元|rmb|cny)\s*[）)]|\s*(?:亿元|万份|万元|亿))+$",
+    r"(?:\s*[（(]\s*(?:单位\s*[:：]\s*)?(?:亿元|亿份|万份|万元|亿|元|(?:rmb|cny)(?:\s*\d+[mkb]?)?)\s*[）)]"
+    r"|\s*(?:单位\s*[:：]\s*)?(?:亿元|亿份|万份|万元|亿))+$",
     re.I,
 )
 _VALID_TOTAL_ROW_ZH = re.compile(
-    r"^(?:全市场|市场|全部|所有|全体)?(?:ETF|基金|市场)?(?:合计|总计|汇总|总和)$",
+    r"^(?:全市场|市场|全部|所有|全体|沪深两市|沪深|两市)?(?:ETF|基金|市场)?(?:合计|总计|汇总|总和)$",
     re.I,
 )
-_VALID_TOTAL_ROW_EN = re.compile(r"^(?:(?:market|grand)\s+)?total$", re.I)
+_VALID_TOTAL_ROW_EN = re.compile(
+    r"^(?:(?:all(?:\s+market)?|market|grand)\s+)?total$",
+    re.I,
+)
+_QUALIFIED_TOTAL_ROW_LABEL = re.compile(
+    r"(?:全市场|市场|全部|所有|全体|沪深|两市|\ball\b|\bmarket\b|\bgrand\b)",
+    re.I,
+)
 _DIRTY_CATEGORY_SUBTOTAL = re.compile(
     r"(?:类\s*[（(]?\s*(?:合计|总计|汇总|小计)\s*[）)]?|[（(]\s*(?:合计|总计|汇总|小计)\s*[）)])$"
 )
-_DIRTY_CATEGORY_ETF_HEADER = re.compile(r"类ETF(?:$|申购|赎回|统计)", re.I)
+_DIRTY_CATEGORY_ETF_FULL_HEADER = re.compile(r"类ETF(?:申购|赎回|统计)", re.I)
+_CATEGORY_CLASS_ETF_SUFFIX = re.compile(r"^(?P<base>.+?)类ETF$", re.I)
 _ZERO_WIDTH_CHARS = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]+")
 _HAS_CJK = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 _CJK_ADJACENT_SPACE = re.compile(
     r"(?<=[\u4e00-\u9fff\u3400-\u4dbf])\s+|\s+(?=[\u4e00-\u9fff\u3400-\u4dbf])"
 )
-_BROKEN_ETF_TOKEN = re.compile(r"(?<![A-Za-z])(?:E\s+TF|ET\s+F|E\s+T\s+F)\b")
+_BROKEN_ETF_TOKEN = re.compile(r"(?<![A-Za-z])(?:E\s+TF|ET\s+F|E\s+T\s+F)(?![A-Za-z0-9])")
 _BROKEN_CJK_PREFIX_ETF_TOKEN = re.compile(
-    r"([\u4e00-\u9fff\u3400-\u4dbf][A-Z0-9]{1,3})(?:E\s+TF|ET\s+F|E\s+T\s+F)\b"
+    r"([\u4e00-\u9fff\u3400-\u4dbf][A-Z0-9]{1,4})(?:E\s+TF|ET\s+F|E\s+T\s+F)(?![A-Za-z0-9])"
 )
-_BROKEN_AI_ETF_TOKEN = re.compile(r"(?<![A-Za-z])AI(?:E\s+TF|ET\s+F|E\s+T\s+F)\b")
+_BROKEN_AI_ETF_TOKEN = re.compile(r"(?<![A-Za-z])AI(?:E\s+TF|ET\s+F|E\s+T\s+F)(?![A-Za-z0-9])")
 _CJK_LETTER_DIGIT_SPACE = re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf][A-Z])\s+(\d)")
 _CJK_SHORT_ETF_SPACE = re.compile(
-    r"([\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9]{1,6})\s+(ETF\b)"
+    r"([\u4e00-\u9fff\u3400-\u4dbf][A-Za-z0-9]{1,6})\s+(ETF(?![A-Za-z0-9]))"
 )
 _LEADING_SHORT_ETF_CJK_SPACE = re.compile(
     r"^([A-Z]?\d{1,4}|AI|5G)\s+(ETF[\u4e00-\u9fff\u3400-\u4dbf])"
@@ -1825,6 +1838,7 @@ def merge_flows(parts: list[dict]) -> dict:
         raise ValueError("视觉模型没有抽出申赎数字")
     verified_overview: dict | None = None
     verified_label = ""
+    verified_priority = 0
     legacy_overview: dict | None = None
     trade_date = ""
     unit = ""
@@ -1846,9 +1860,12 @@ def merge_flows(parts: list[dict]) -> dict:
                     raw_ov,
                 )
         elif vote is True:
-            if verified_overview is None and _overview_has_number(raw_ov):
-                verified_overview = dict(raw_ov)
-                verified_label = label
+            if _overview_has_number(raw_ov):
+                priority = 2 if _is_qualified_market_total_label(label) else 1
+                if verified_overview is None or priority > verified_priority:
+                    verified_overview = dict(raw_ov)
+                    verified_label = label
+                    verified_priority = priority
         elif _overview_has_number(raw_ov):
             if legacy_overview is None:
                 legacy_overview = dict(raw_ov)
@@ -3007,6 +3024,8 @@ def _vision_batch(
     """空内容、解析失败或 HTTP 错误时换备用模型。超时和连接失败不换。"""
     last_error: ExtractFailedError | None = None
     saw_empty = False
+    cleaned_empty_fallback: dict | None = None
+    cleaned_empty_flag = False
     for index, model in enumerate(vision_model_chain()):
         if _deadline_expired(deadline):
             raise ExtractBudgetExceededError("单次抽取超出总时长预算")
@@ -3027,8 +3046,15 @@ def _vision_batch(
                 raise ExtractBudgetExceededError("单次抽取超出总时长预算") from exc
             continue
         if parsed is not None:
-            return parsed, empty or saw_empty
+            if _has_number(parsed):
+                return parsed, empty or saw_empty
+            if cleaned_empty_fallback is None:
+                cleaned_empty_fallback = parsed
+            cleaned_empty_flag = cleaned_empty_flag or empty
+            continue
         saw_empty = True
+    if cleaned_empty_fallback is not None:
+        return cleaned_empty_fallback, cleaned_empty_flag or saw_empty
     if last_error is not None and not saw_empty:
         raise last_error
     return None, True
@@ -3971,6 +3997,10 @@ def _is_valid_total_row_label(label: str) -> bool:
     return bool(_VALID_TOTAL_ROW_ZH.fullmatch(label) or _VALID_TOTAL_ROW_EN.fullmatch(label))
 
 
+def _is_qualified_market_total_label(label: str) -> bool:
+    return bool(label and _QUALIFIED_TOTAL_ROW_LABEL.search(label))
+
+
 def _parse_has_total_row(value) -> bool:
     """严格白名单解析 has_total_row：True / "true" / "1" / 1 视为真，其余一律假。"""
     if isinstance(value, bool):
@@ -4283,20 +4313,27 @@ def _normalize_category_name(value) -> str:
     return text[:40]
 
 
-def _unambiguous_dirty_category_reason(name: str, existing_names: set[str]) -> str:
+def _is_category_subtotal_header(name: str, existing_names: set[str]) -> bool:
     if _DIRTY_CATEGORY_SUBTOTAL.search(name):
-        return "section_subtotal_header"
-    if _DIRTY_CATEGORY_ETF_HEADER.search(name):
-        return "section_etf_header"
-    if len(name) >= 3 and name.endswith("板块"):
-        base = name[:-2]
-        if base in _CANONICAL_SUBCATEGORIES or base in existing_names:
-            return "section_sector_header"
+        return True
     if len(name) >= 3 and name.endswith(("合计", "总计", "汇总", "小计")):
         base = name[:-2]
         if base in _CANONICAL_CATEGORIES or base in existing_names:
-            return "section_subtotal_header"
-    return ""
+            return True
+    return False
+
+
+def _extract_category_variant_base(name: str) -> tuple[str, str]:
+    if _DIRTY_CATEGORY_ETF_FULL_HEADER.search(name):
+        return "", "section_etf_header"
+    match = _CATEGORY_CLASS_ETF_SUFFIX.fullmatch(name)
+    if match:
+        return match.group("base"), "section_etf_header"
+    if len(name) >= 3 and name.endswith("板块"):
+        return name[:-2], "section_sector_header"
+    if len(name) >= 2 and name.endswith("类"):
+        return name[:-1], "matches_existing_category"
+    return "", ""
 
 
 def _filter_category_section_headers(
@@ -4304,7 +4341,7 @@ def _filter_category_section_headers(
     *,
     defer_orphan_suffix: bool = False,
 ) -> list[dict]:
-    """剔除分区大标题/小计变体脏行；全图无对应基类时将已知 XX类 去「类」保留。"""
+    """剔除分区大标题/小计变体脏行；全图无对应基类时将已知分区变体去后缀保留。"""
     if not rows:
         return []
     cleaned_rows: list[dict] = []
@@ -4316,28 +4353,41 @@ def _filter_category_section_headers(
             continue
         cleaned_rows.append(row if name == row.get("name") else {**row, "name": name})
     existing_names = {
-        row["name"] for row in cleaned_rows if row["name"] and not row["name"].endswith("类")
+        row["name"]
+        for row in cleaned_rows
+        if row["name"]
+        and not _is_category_subtotal_header(row["name"], set())
+        and not _extract_category_variant_base(row["name"])[1]
     }
     kept: list[dict] = []
     for row in cleaned_rows:
         name = row["name"]
-        dirty_reason = _unambiguous_dirty_category_reason(name, existing_names)
-        if dirty_reason:
+        if _is_category_subtotal_header(name, existing_names):
             logger.warning(
-                "ETF申赎剔除分类分区标题脏行 name=%s reason=%s net_1d=%s net_5d=%s net_20d=%s",
+                "ETF申赎剔除分类分区标题脏行 name=%s reason=section_subtotal_header net_1d=%s net_5d=%s net_20d=%s",
                 name,
-                dirty_reason,
                 row.get("net_1d"),
                 row.get("net_5d"),
                 row.get("net_20d"),
             )
             continue
-        if len(name) >= 2 and name.endswith("类"):
-            base = name[:-1]
+        base, reason = _extract_category_variant_base(name)
+        if reason:
+            if not base:
+                logger.warning(
+                    "ETF申赎剔除分类分区标题脏行 name=%s reason=%s net_1d=%s net_5d=%s net_20d=%s",
+                    name,
+                    reason,
+                    row.get("net_1d"),
+                    row.get("net_5d"),
+                    row.get("net_20d"),
+                )
+                continue
             if base in existing_names:
                 logger.warning(
-                    "ETF申赎剔除分类分区标题脏行 name=%s reason=matches_existing_category net_1d=%s net_5d=%s net_20d=%s",
+                    "ETF申赎剔除分类分区标题脏行 name=%s reason=%s net_1d=%s net_5d=%s net_20d=%s",
                     name,
+                    reason,
                     row.get("net_1d"),
                     row.get("net_5d"),
                     row.get("net_20d"),
@@ -4352,13 +4402,24 @@ def _filter_category_section_headers(
                     row.get("net_20d"),
                 )
                 continue
-            if name in _SECTION_HEADER_CATEGORIES and not defer_orphan_suffix:
+            if base in _CANONICAL_SUBCATEGORIES:
+                if not defer_orphan_suffix:
+                    logger.warning(
+                        "ETF申赎全图无对应基类，将已知分区名去后缀保留 raw=%s normalized=%s",
+                        name,
+                        base,
+                    )
+                    kept.append({**row, "name": base})
+                    continue
+            elif reason == "section_etf_header":
                 logger.warning(
-                    "ETF申赎全图无对应基类，将已知分区名去后缀保留 raw=%s normalized=%s",
+                    "ETF申赎剔除分类分区标题脏行 name=%s reason=%s net_1d=%s net_5d=%s net_20d=%s",
                     name,
-                    base,
+                    reason,
+                    row.get("net_1d"),
+                    row.get("net_5d"),
+                    row.get("net_20d"),
                 )
-                kept.append({**row, "name": base})
                 continue
         kept.append(row)
     return kept
