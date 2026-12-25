@@ -348,6 +348,28 @@ def test_sanitize_stage_error_covers_all_credential_formats_without_false_positi
     assert "Authorization: ApiKey ***" in out_bearer
     assert "Bearer ***" in out_bearer
 
+    # (c-2) 截断未闭合引号的 Authorization（单双引号 / Bearer / Basic / Digest 含逗号 / ApiKey / 带尾随 }）
+    truncated_auth_cases = [
+        ('{"Authorization": "Bearer S3cr3tVal', ("S3cr3tVal",), '{"Authorization": "Bearer ***'),
+        ("'Authorization': 'Basic dXNlcjpwYXNz", ("dXNlcjpwYXNz",), "'Authorization': 'Basic ***"),
+        (
+            '{"authorization": "Digest username=u, response=abc',
+            ("username=u", "response=abc"),
+            '{"authorization": "Digest ***',
+        ),
+        ('{"Authorization": "ApiKey k123', ("k123",), '{"Authorization": "ApiKey ***'),
+        (
+            '{"Authorization": "Bearer S3cr3tVal}',
+            ("S3cr3tVal",),
+            '{"Authorization": "Bearer ***}',
+        ),
+    ]
+    for raw, leaks, expected in truncated_auth_cases:
+        masked = fn(raw)
+        for leak in leaks:
+            assert leak not in masked, f"leaked {leak} in: {masked}"
+        assert masked == expected
+
     # (d) 非 http(s) 协议 URI 凭据，含密码内含 @ 直到最后一个 @；不误伤 query/fragment 中的 @
     uris = "postgres://user:p@ss:w0rd@db.internal:5432/app redis://:r3d@pw@127.0.0.1:6379/0"
     out_uris = fn(uris)
@@ -370,16 +392,21 @@ def test_sanitize_stage_error_linear_time_on_40k_adversarial_inputs() -> None:
 
     fn = pipeline_jobs.sanitize_stage_error
     cases = [
-        ("pure_letters", "a" * 40_000),
-        ("underscored", "a_b_c_" * 6_667),
-        ("long_url_path", "https://example.com/" + "a" * 40_000),
-        ("long_url_no_at", "https://" + "a" * 40_000),
+        ("pure_letters", "a" * 40_000, "a" * 40_000),
+        ("underscored", "a_b_c_" * 6_667, "a_b_c_" * 6_667),
+        ("long_url_path", "https://example.com/" + "a" * 40_000, "https://example.com/" + "a" * 40_000),
+        ("long_url_no_at", "https://" + "a" * 40_000, "https://" + "a" * 40_000),
+        (
+            "truncated_auth_bearer_40k",
+            '{"Authorization": "Bearer ' + "a" * 40_000,
+            '{"Authorization": "Bearer ***',
+        ),
     ]
-    for label, payload in cases:
+    for label, payload, expected in cases:
         t0 = time.perf_counter()
         out = fn(payload)
         elapsed = time.perf_counter() - t0
-        assert out == payload
+        assert out == expected
         assert elapsed < 0.2, f"{label} took {elapsed:.3f}s (>= 0.2s)"
 
 

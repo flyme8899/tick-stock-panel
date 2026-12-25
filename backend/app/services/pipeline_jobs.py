@@ -34,11 +34,13 @@ JobStatus = Literal["pending", "running", "succeeded", "failed"]
 # 1. 任意协议 URI userinfo（scheme 有界，userinfo 绝不跨越 / ? # 空白，避免误伤 ?email=foo@bar.com）
 _URI_CRED_RE = re.compile(r"(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,30}://)([^/?#\s]+)@")
 
-# 2. Authorization / Proxy-Authorization（支持 Bearer/Basic/Digest/ApiKey/Token 及引号/截断引号）
+# 2. Authorization / Proxy-Authorization（支持 Bearer/Basic/Digest/ApiKey/Token 及闭合/截断引号；
+#    双/单引号均用无重叠展开循环保证严格 O(N)，截断未闭合引号不遇空格停止，完整遮蔽空格后凭据）
 _AUTH_HEADER_RE = re.compile(
     r"""(?<![A-Za-z0-9_-])(?P<prefix>(?:["']?)(?:proxy[-_])?authorization(?:["']?)\s{0,8}[:=]\s{0,8})"""
-    r"""(?P<val>"(?:\\.|[^"\\\r\n]){0,512}"|'(?:\\.|[^'\\\r\n]){0,512}'|"""
-    r"""(?:(?:bearer|basic|digest|api[-_]?key|token)\s{1,8})?(?:["'][^\s&,;}\]'"\r\n]+|[^\s&,;}\]'"\r\n]+))""",
+    r"""(?P<val>"[^"\\\r\n]*(?:\\.[^"\\\r\n]*)*"|'[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*'|"""
+    r""""[^"\r\n}]*|'[^'\r\n}]*|"""
+    r"""(?:(?:bearer|basic|digest|api[-_]?key|token)\s{1,8})?[^\s&,;}\]'"\r\n]+)""",
     re.IGNORECASE,
 )
 _AUTH_SCHEME_RE = re.compile(r"^(?P<scheme>(?:bearer|basic|digest|api[-_]?key|token)\s{1,8})(?P<rest>.+)$", re.IGNORECASE)
@@ -184,6 +186,13 @@ def _mask_auth_header(match: re.Match[str]) -> str:
         if scheme_m:
             return f"{prefix}{val[0]}{scheme_m.group('scheme')}***{val[0]}"
         return f"{prefix}{val[0]}***{val[0]}"
+    if val and val[0] in ("'", '"'):
+        # 截断未闭合引号，如 {"Authorization": "Bearer S3cr3tVal -> {"Authorization": "Bearer ***
+        inner = val[1:]
+        scheme_m = _AUTH_SCHEME_RE.match(inner)
+        if scheme_m:
+            return f"{prefix}{val[0]}{scheme_m.group('scheme')}***"
+        return f"{prefix}{val[0]}***"
     scheme_m = _AUTH_SCHEME_RE.match(val)
     if scheme_m:
         return f"{prefix}{scheme_m.group('scheme')}{_mask_value_token(scheme_m.group('rest'))}"
