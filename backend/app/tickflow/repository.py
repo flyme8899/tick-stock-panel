@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import threading
 import time
@@ -35,6 +36,7 @@ from app.enriched_generation import (
 from app.market_time import cn_today
 from app.parquet import scan_enriched_parquet
 from app.polars_guard import guarded_collect
+from app.services.fs_utils import atomic_write_parquet, partition_writer
 from app.services.minute_adjust import (
     apply_minute_adjustment,
     has_any_day_basis,
@@ -2559,13 +2561,22 @@ class KlineRepository:
         """保存指数标的维表。"""
         if df.is_empty() or "symbol" not in df.columns:
             return
+        normalized = df.unique(subset=["symbol"], keep="last").sort("symbol")
         out = self.store.data_dir / "instruments_index" / "instruments_index.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        self._atomic_write_parquet(df.unique(subset=["symbol"], keep="last").sort("symbol"), out)
-        self._index_instruments_cache = None
-        self._etf_instruments_cache = None
-        self._name_map_cache = None
-        self._refresh_index_instruments()
+        with partition_writer(
+            self.store.data_dir,
+            "instruments_index",
+            retry_s=0.2,
+            attempts=10,
+            on_busy="info",
+        ):
+            with self._write_lock:
+                self._atomic_write_parquet(normalized, out)
+                self._index_instruments_cache = None
+                self._etf_instruments_cache = None
+                self._name_map_cache = None
+            self._refresh_index_instruments()
 
     def save_etf_instruments(self, df: pl.DataFrame) -> None:
         """保存 ETF 标的维表到独立目录。"""
@@ -2573,12 +2584,21 @@ class KlineRepository:
             return
         if "asset_type" not in df.columns:
             df = df.with_columns(pl.lit("etf").alias("asset_type"))
+        normalized = df.unique(subset=["symbol"], keep="last").sort("symbol")
         out = self.store.data_dir / "instruments_etf" / "instruments_etf.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        self._atomic_write_parquet(df.unique(subset=["symbol"], keep="last").sort("symbol"), out)
-        self._etf_instruments_cache = None
-        self._name_map_cache = None
-        self._refresh_etf_instruments()
+        with partition_writer(
+            self.store.data_dir,
+            "instruments_etf",
+            retry_s=0.2,
+            attempts=10,
+            on_busy="info",
+        ):
+            with self._write_lock:
+                self._atomic_write_parquet(normalized, out)
+                self._etf_instruments_cache = None
+                self._name_map_cache = None
+            self._refresh_etf_instruments()
 
     def refresh_index_views(self) -> None:
         """刷新指数相关 DuckDB 视图。"""
@@ -2650,16 +2670,13 @@ class KlineRepository:
 
     @staticmethod
     def _atomic_write_parquet(df: pl.DataFrame, out: Path) -> None:
-        """先写临时文件再原子替换, 避免进程中断留下损坏的 parquet。
+        """先写唯一临时文件再原子替换, 委托 fs_utils.atomic_write_parquet。
 
-        直接 write_parquet(out) 在进程被 kill (dev.sh 清端口用 kill -9)
-        或断电时会留下半截文件, 之后 scan_parquet glob 整条链路报错。
-        临时文件后缀 .tmp 不匹配 *.parquet glob, 不会被扫描误读。
-        Windows 下目标正被并发读取时由 replace_with_retry 短退避穿过。
+        直接 write_parquet(out) 在进程被 kill 或断电时会留下半截文件;
+        固定 `.tmp` 临时名在并发写时会互相搬走源文件。统一走 fs_utils 的
+        唯一临时文件 + replace_with_retry + finally 清理, 兼顾跨平台读锁穿透。
         """
-        tmp = out.with_name(out.name + ".tmp")
-        df.write_parquet(tmp)
-        replace_with_retry(tmp, out)
+        atomic_write_parquet(df, out)
 
     def _write_daily_partition(self, df: pl.DataFrame, table: str) -> None:
         """按 date 分区写入 parquet，每个日期一个文件，支持 merge-upsert。"""
@@ -2683,13 +2700,59 @@ class KlineRepository:
             self._optimistic_upsert_partition(out, date_df, publication)
 
     @staticmethod
-    def _partition_fingerprint(path: Path) -> tuple[int, int] | None:
-        """分区文件的修改指纹 (mtime_ns, size); 不存在返回 None。"""
+    def _stat_fingerprint(st: os.stat_result) -> tuple[int, int, int, int]:
+        """从 stat_result 提取文件身份四元组 (st_dev, st_ino, st_mtime_ns, st_size)。"""
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    @staticmethod
+    def _partition_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
+        """分区文件的身份指纹 (st_dev, st_ino, st_mtime_ns, st_size); 不存在返回 None。
+
+        相比仅用 (mtime_ns, size), 纳入 (st_dev, st_ino) 可在外部并发 os.replace
+        写出同大小且同时间戳的新文件时仍可靠检出冲突 (POSIX 与 Windows NTFS 均有效)。
+        """
         try:
             st = path.stat()
         except FileNotFoundError:
             return None
-        return (st.st_mtime_ns, st.st_size)
+        return KlineRepository._stat_fingerprint(st)
+
+    @staticmethod
+    def _read_partition_snapshot(
+        path: Path,
+    ) -> tuple[pl.DataFrame | None, tuple[int, int, int, int] | None]:
+        """在单个文件句柄上原子获取身份指纹与字节流, 关闭句柄后再交 Polars 解析。
+
+        消除「先 stat 再 exists/read_parquet」的 TOCTOU 窗口, 并确保读完字节即释放
+        OS 文件句柄, 再以 pl.read_parquet(data, glob=False) 解析内存字节流,
+        在 Windows NTFS 与 Linux POSIX 上均避免解析阶段持有文件锁。
+
+        返回:
+          - 文件不存在: (None, None)
+          - 0 字节空文件: (pl.DataFrame(), (st_dev, st_ino, st_mtime_ns, st_size))
+          - 正常 parquet: (df, (st_dev, st_ino, st_mtime_ns, st_size))
+        """
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return None, None
+        try:
+            st = os.fstat(fd)
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+        fp = KlineRepository._stat_fingerprint(st)
+        data = b"".join(chunks)
+        if not data:
+            logger.warning("partition parquet is empty (0 bytes): %s", path)
+            return pl.DataFrame(), fp
+        return pl.read_parquet(data, glob=False), fp
 
     def _optimistic_upsert_partition(
         self,
@@ -2704,8 +2767,8 @@ class KlineRepository:
 
         背景: polars 并发执行存在死锁风险 (见 app.polars_guard), 重活若在
         _write_lock 内悬死, 全局写锁被永久持有, 所有写路径排队冻结。乐观模式
-        把读/算移出锁外; 锁内用指纹确认基底未被其他写入者改动, 失配则重试,
-        重试耗尽退回锁内直读直写 (正确性优先, 牺牲隔离性)。
+        通过单 fd 快照把读/算移出锁外; 锁内用四元组身份指纹确认基底未被其他
+        写入者改动, 失配则重试, 重试耗尽退回锁内直读直写 (正确性优先)。
         """
         def _merge(existing: pl.DataFrame) -> pl.DataFrame:
             if existing.is_empty():
@@ -2715,11 +2778,10 @@ class KlineRepository:
             ).sort(["symbol", "date"])
 
         for _ in range(retries):
-            # 指纹必须先于读文件取: 若先读 existing 再取指纹, 另一写入者恰好在这
-            # 两步之间建好文件时, base_fp 取到的会是新文件的指纹, 锁内比对误判
-            # 「无冲突」, 只用基于旧(空)existing 的 merged 覆盖 → 丢掉对方的行。
-            base_fp = self._partition_fingerprint(out)
-            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+            # 在单次打开的 fd 上同时取四元组身份指纹与快照数据, 彻底消除 stat 与
+            # read 之间的 TOCTOU 以及同 mtime+size 替换导致的丢失更新。
+            existing_snapshot, base_fp = self._read_partition_snapshot(out)
+            existing = existing_snapshot if existing_snapshot is not None else pl.DataFrame()
             merged = _merge(existing)
             with self._write_lock:
                 if self._partition_fingerprint(out) != base_fp:
@@ -2728,7 +2790,8 @@ class KlineRepository:
             return
         # 乐观重试耗尽 (罕见: 高频并发写同一分区): 退回锁内全量模式保证正确性
         with self._write_lock:
-            existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+            existing_snapshot, _ = self._read_partition_snapshot(out)
+            existing = existing_snapshot if existing_snapshot is not None else pl.DataFrame()
             self._write_partition_locked(out, _merge(existing), existing, publication)
 
     def _write_partition_locked(
@@ -2746,7 +2809,22 @@ class KlineRepository:
         if publication is None:
             self._atomic_write_parquet(merged, out)
         else:
-            publication.write_parquet(merged, out)
+            # Windows 下若有并发读线程处于 _read_partition_snapshot 的短 open/read 窗口,
+            # EnrichedPublication.write_parquet 内部 os.replace 可能瞬时抛 PermissionError;
+            # 短退避重试穿过微秒级读窗, 耗尽时放弃未提交的 publishing 标记并原样抛出。
+            last_err: PermissionError | None = None
+            for attempt in range(10):
+                try:
+                    publication.write_parquet(merged, out)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    if attempt < 9:
+                        time.sleep(0.05)
+            if last_err is not None:
+                publication.abandon()
+                raise last_err
             publication.commit()
 
     def merge_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
@@ -2895,18 +2973,20 @@ class KlineRepository:
             if asset_type in {"stock", "etf"}
             else None
         )
-        # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
-        # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
-        existing = pl.read_parquet(out) if out.exists() else pl.DataFrame()
+        # 覆写语义: 锁外通过单 fd 快照读取旧内容与四元组身份指纹, 仅用于跳过无变化
+        # 的写; 锁内校验指纹, 若期间已被其他写入者替换则作废快照、禁止误跳过覆写。
+        existing_snapshot, base_fp = self._read_partition_snapshot(out)
+        existing = existing_snapshot if existing_snapshot is not None else pl.DataFrame()
         with self._write_lock:
+            if self._partition_fingerprint(out) != base_fp:
+                existing = pl.DataFrame()
             self._write_partition_locked(out, df_storage, existing, publication)
-
-        if asset_type == "stock":
-            self._enriched_cache = cache_df
-            self._enriched_cache_date = dt
-        elif asset_type == "etf":
-            self._etf_enriched_cache = cache_df
-            self._etf_enriched_cache_date = dt
-        elif asset_type == "index":
-            self._index_enriched_cache = cache_df
-            self._index_enriched_cache_date = dt
+            if asset_type == "stock":
+                self._enriched_cache = cache_df
+                self._enriched_cache_date = dt
+            elif asset_type == "etf":
+                self._etf_enriched_cache = cache_df
+                self._etf_enriched_cache_date = dt
+            elif asset_type == "index":
+                self._index_enriched_cache = cache_df
+                self._index_enriched_cache_date = dt

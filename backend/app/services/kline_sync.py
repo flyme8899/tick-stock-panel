@@ -29,10 +29,11 @@ from app.data_providers.base import AssetType
 from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import minute_adjust, preferences
+from app.services.fs_utils import atomic_write_parquet, partition_writer
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
-from app.tickflow.repository import KlineRepository, replace_with_retry
+from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 
@@ -73,19 +74,14 @@ def _sdk_call_with_deadline(fn: Callable[[], Any], *, timeout_s: float = _SDK_CA
     return outcome.get("result")
 
 
-def _atomic_write_parquet(df: pl.DataFrame, out) -> None:
-    """先写临时文件再原子替换, 避免进程中断留下损坏的 parquet。
+def _atomic_write_parquet(df: pl.DataFrame, out: Path | str) -> None:
+    """先写唯一临时文件再原子替换, 委托 fs_utils.atomic_write_parquet。
 
-    与 repository._atomic_write_parquet 同语义。adj_factor 的 all.parquet 是全市场
-    单文件、每次「读→concat→原地写」, 直接 write_parquet(out) 在进程被 kill
-    (dev.sh 清端口用 kill -9)、reap 超时或断电时会留下半截文件, 之后复权视图
-    scan_parquet 整条链路报错、enriched 全市场重算不出。临时文件后缀 .tmp 不匹配
-    *.parquet glob, 不会被扫描误读。Windows 下目标正被并发读取时由
-    replace_with_retry 短退避穿过。
+    adj_factor 的 all.parquet 及分钟/日K 分区并发写时, 固定 `.tmp` 临时名会
+    互相搬走源文件导致 FileNotFoundError 或丢失更新; 统一复用 fs_utils 的
+    唯一临时文件名 + replace_with_retry + finally 清理。
     """
-    tmp = out.with_name(out.name + ".tmp")
-    df.write_parquet(tmp)
-    replace_with_retry(tmp, out)
+    atomic_write_parquet(df, Path(out))
 
 
 # 标准列(无论 SDK 返回什么形状,我们把它规范成这套)
@@ -774,29 +770,40 @@ def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, lis
     变化判定只看 ex_factor (新键 + 因子值差异 > 1e-9): 仅明细列回填
     (dividend/prev_close 等补 null) 不改变复权价格 → 不计入变化列表,
     enriched 局部重算因此不会被明细回填触发全市场重算。
+
+    整段「读旧 → 合并 → 原子写回」受 fs_utils.partition_writer (线程锁 +
+    跨进程文件锁) 保护, 防止并发除权同步互相覆盖导致丢失更新。
     """
+    out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     new_data = _align_adj_factor_frame(new_data)
-    if not out.exists():
-        _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out)
-        return new_data.height, sorted(new_data["symbol"].unique().to_list())
-    existing = pl.read_parquet(out)
-    before = existing.height
-    # ex_factor 变化判定 (明细回填不算): 与存量按 (symbol, trade_date) 对齐,
-    # 旧值缺失 (新事件) 或值差超容差即视为变化。
-    diffed = new_data.select(["symbol", "trade_date", "ex_factor"]).join(
-        existing.select(["symbol", "trade_date", "ex_factor"]),
-        on=["symbol", "trade_date"], how="left", suffix="_old",
-    ).filter(
-        pl.col("ex_factor_old").is_null()
-        | ((pl.col("ex_factor") - pl.col("ex_factor_old")).abs() > 1e-9)
-    )
-    changed_symbols = sorted(set(diffed["symbol"].to_list()))
-    merged = pl.concat([existing, new_data], how="diagonal").unique(
-        subset=["symbol", "trade_date"], keep="last",
-    ).sort(["symbol", "trade_date"])
-    _atomic_write_parquet(merged, out)
-    return merged.height - before, changed_symbols
+    with partition_writer(
+        out.parent,
+        f"adj_factor:{out.resolve()}",
+        retry_s=0.2,
+        attempts=10,
+        on_busy="info",
+    ):
+        if not out.exists():
+            _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out)
+            return new_data.height, sorted(new_data["symbol"].unique().to_list())
+        existing = pl.read_parquet(out)
+        before = existing.height
+        # ex_factor 变化判定 (明细回填不算): 与存量按 (symbol, trade_date) 对齐,
+        # 旧值缺失 (新事件) 或值差超容差即视为变化。
+        diffed = new_data.select(["symbol", "trade_date", "ex_factor"]).join(
+            existing.select(["symbol", "trade_date", "ex_factor"]),
+            on=["symbol", "trade_date"], how="left", suffix="_old",
+        ).filter(
+            pl.col("ex_factor_old").is_null()
+            | ((pl.col("ex_factor") - pl.col("ex_factor_old")).abs() > 1e-9)
+        )
+        changed_symbols = sorted(set(diffed["symbol"].to_list()))
+        merged = pl.concat([existing, new_data], how="diagonal").unique(
+            subset=["symbol", "trade_date"], keep="last",
+        ).sort(["symbol", "trade_date"])
+        _atomic_write_parquet(merged, out)
+        return merged.height - before, changed_symbols
 
 
 def sync_adj_factor(symbols: list[str], repo: KlineRepository,

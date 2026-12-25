@@ -93,26 +93,27 @@ def test_heavy_merge_runs_outside_write_lock(tmp_path: Path, monkeypatch) -> Non
 def test_upsert_detects_concurrent_writer_between_read_and_lock(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    """W2 在 W1 读到「文件不存在」之后、W1 拿写锁之前先落盘一行 (P3-2)。
+    """W2 在 W1 通过单 fd 快照读到「文件不存在」之后、W1 拿写锁之前先落盘一行 (P3-2)。
 
-    旧实现先读 existing 再取 base_fp: 若 W2 恰好在这两步之间建好文件, base_fp
-    取到的是 W2 的新指纹, 锁内比对误判「无冲突」, 直接用只含 W1 的 merged 覆盖,
-    丢掉 W2 的行。修复后先取指纹再读: W1 必须检测到指纹失配并重试合并。
+    W1 锁外通过 _read_partition_snapshot 拿到 (None, None) 后, W2 抢先落盘一行;
+    W1 进入 _write_lock 后比对四元组身份指纹发现失配, 必须重试重读并合并保留两方行。
     """
     repo = KlineRepository(DataStore(tmp_path))
     out = tmp_path / "kline_daily" / "date=2026-09-07" / "part.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    original_exists = Path.exists
+    snapshot_calls = []
+    original_snapshot = KlineRepository._read_partition_snapshot
     fired = {"done": False}
 
-    def racing_exists(path: Path) -> bool:
+    def racing_snapshot(path: Path):
+        snapshot_calls.append(path)
+        result = original_snapshot(path)
         if path == out and not fired["done"]:
             fired["done"] = True
-            # 并发写入者 W2 在 W1 判定「文件不存在」的这一刻抢先落盘一行
+            # 并发写入者 W2 在 W1 读快照返回 (None, None) 之后、拿写锁之前抢先落盘一行
             _frame(["000002.SZ"]).write_parquet(out)
-            return False
-        return original_exists(path)
+        return result
 
     fp_calls = []
     original_fp = KlineRepository._partition_fingerprint
@@ -121,12 +122,13 @@ def test_upsert_detects_concurrent_writer_between_read_and_lock(
         fp_calls.append(path)
         return original_fp(path)
 
-    monkeypatch.setattr(Path, "exists", racing_exists)
+    monkeypatch.setattr(repo, "_read_partition_snapshot", racing_snapshot)
     monkeypatch.setattr(repo, "_partition_fingerprint", counting_fp)
 
     repo.merge_live_daily_asset("stock", _frame(["000001.SZ"]))
 
     final = pl.read_parquet(out)
     assert sorted(final["symbol"].to_list()) == ["000001.SZ", "000002.SZ"]
-    # 修复后: base_fp=None → 读时遭 W2 → 锁内指纹失配 → 重试合并 (指纹至少取 4 次)
-    assert len(fp_calls) >= 4
+    # 首次快照 (None, None) → 锁内指纹失配 → 二次快照读到 W2 并合并提交
+    assert len(snapshot_calls) >= 2
+    assert len(fp_calls) >= 2
