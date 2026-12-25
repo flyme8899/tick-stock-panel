@@ -846,6 +846,8 @@ def _matrix_masks(defn, frame: pl.DataFrame, params: dict):
 
 
 def _python_masks(defn, panel: pl.DataFrame, symbol: str, params: dict):
+    from app.strategy.scoring import materialize_available_ma_bias
+
     cross = needs_cross_section(defn)
     source = panel if cross else _symbol_frame(panel, symbol)
     frame = _symbol_frame(source if cross else panel, symbol)
@@ -853,12 +855,14 @@ def _python_masks(defn, panel: pl.DataFrame, symbol: str, params: dict):
         return [], [], [], (), ()
     dates = _frame_dates(frame)
     if defn.filter_history_fn is not None:
-        hits = defn.filter_history_fn(source, params)
+        eval_source, _ = materialize_available_ma_bias(source)
+        hits = defn.filter_history_fn(eval_source, params)
         keys = _hit_keys(hits, symbol if cross else None)
         entry = [day in keys for day in dates]
     elif defn.filter_fn is not None:
-        expr = defn.filter_fn(frame, params)
-        flags = frame.select(expr.alias("_hit"))["_hit"].fill_null(False).to_list()
+        eval_frame, _ = materialize_available_ma_bias(frame)
+        expr = defn.filter_fn(eval_frame, params)
+        flags = eval_frame.select(expr.alias("_hit"))["_hit"].fill_null(False).to_list()
         entry = [bool(flag) for flag in flags]
     else:
         entry = [True] * len(dates)

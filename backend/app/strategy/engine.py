@@ -23,9 +23,11 @@ import polars as pl
 
 from app.config import settings
 from app.strategy.scoring import (
+    MA_BIAS_FACTORS,
     SCORING_DIRECTION_LOW,
     effective_scoring,
     effective_scoring_directions,
+    materialize_available_ma_bias,
     materialize_scoring_columns,
     scoring_dependencies,
     scoring_value_expr,
@@ -954,10 +956,14 @@ class StrategyEngine:
 
         scoring = effective_scoring(s.meta.get("scoring"), overrides)
         scoring_directions = effective_scoring_directions(overrides)
+        extra_bias = MA_BIAS_FACTORS.intersection(
+            s.required_features | {str(s.meta.get("order_by") or "")}
+        )
         current, history = self._materialize_scoring_frames(
             context.current,
             context.history,
             scoring,
+            extra=extra_bias,
         )
 
         signal_df = current if current is not None else history
@@ -1034,7 +1040,10 @@ class StrategyEngine:
                     "盘中信号仅可用于分钟策略(timeframes=['1m']), 日线策略不支持: "
                     + ", ".join(sorted(missing_csgi))
                 )
-            df = s.filter_history_fn(df, params)
+            eval_df, temp_bias = materialize_available_ma_bias(df)
+            df = s.filter_history_fn(eval_df, params)
+            if temp_bias:
+                df = df.drop(temp_bias, strict=False)
             if "date" in df.columns:
                 df = df.filter(pl.col("date") == as_of)
         else:
@@ -1065,8 +1074,7 @@ class StrategyEngine:
 
         # Stage 2: 策略过滤
         if s.filter_fn:
-            expr = s.filter_fn(df, params)
-            df = df.filter(expr)
+            df = self._apply_daily_filter(df, s.filter_fn, params)
 
         # Stage 2.5: 叠加条件 (每策略 overlay 硬过滤) — 策略过滤之后、评分之前:
         # 评分 min-max 归一化与 limit 截断都在过滤后的候选上进行; exit_signal_hits
@@ -1725,6 +1733,19 @@ class StrategyEngine:
         return None
 
     @staticmethod
+    def _apply_daily_filter(
+        df: pl.DataFrame,
+        filter_fn: Callable[[pl.DataFrame, dict], pl.Expr],
+        params: dict,
+    ) -> pl.DataFrame:
+        eval_df, temp_bias = materialize_available_ma_bias(df)
+        expr = filter_fn(eval_df, params)
+        filtered = eval_df.filter(expr)
+        if temp_bias:
+            filtered = filtered.drop(temp_bias, strict=False)
+        return filtered
+
+    @staticmethod
     def _apply_basic_filter(df: pl.DataFrame, bf: dict) -> pl.DataFrame:
         """Stage 1: 基础参数过滤"""
         expr = StrategyEngine._basic_filter_expr(df, bf)
@@ -1841,8 +1862,11 @@ class StrategyEngine:
         current: pl.DataFrame | None,
         history: pl.DataFrame | None,
         scoring: Mapping[str, Any],
+        *,
+        extra: frozenset[str] = frozenset(),
     ) -> tuple[pl.DataFrame | None, pl.DataFrame | None]:
         names = [str(name) for name, weight in scoring.items() if weight]
+        names.extend(sorted(extra.difference(names)))
         if not names:
             return current, history
         if history is None or history.is_empty():

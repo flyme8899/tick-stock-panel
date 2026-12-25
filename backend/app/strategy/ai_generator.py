@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 from app.indicators.pipeline import ENRICHED_COLUMNS
+from app.strategy.field_units import validate_comparisons
 from app.strategy.scoring import VIRTUAL_SCORING_DEPENDENCIES
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ _SYSTEM_PREFIX = """你是A股量化策略设计专家。根据用户描述的�
 5. 优先使用 Polars 表达式、窗口函数、聚合和 with_columns/filter 实现，避免逐行/逐股 Python 循环；只有表达式难以描述的复杂状态机才使用 partition_by/to_dicts
 6. 直接输出Python代码，不要输出其他内容
 7. 元数据必须使用模块顶层的 META = {...} 或 META: dict = {...}，不得省略或改名；并且必须定义所选执行后端要求的策略入口
+8. 日线 change_pct 用小数，4% 直接与 0.04 比较。change_pct_min/max 默认声明 "unit": "ratio"，步长 0.01，标签注明小数。仅当旧参数按百分数输入（4 表示 4%）时，将参数除以 100 一次。日线 turnover_rate 用百分点，5 表示 5%，禁止按数值大小猜单位。
 
 --- 策略开发指南 ---
 
@@ -235,10 +237,13 @@ class AIStrategyGenerator:
     @staticmethod
     def needs_structural_repair(result: dict) -> bool:
         error = result.get("error") or ""
-        return error.startswith("解析META失败:") or error in {
-            _POLARS_ENTRYPOINT_ERROR,
-            _MATRIX_ENTRYPOINT_ERROR,
-        } or error.startswith(("META.params", "META.scoring"))
+        return (
+            error.startswith("解析META失败:")
+            or error in {_POLARS_ENTRYPOINT_ERROR, _MATRIX_ENTRYPOINT_ERROR}
+            or error.startswith(("META.params", "META.scoring"))
+            or "change_pct 单位不一致" in error
+            or "按小数填写" in error
+        )
 
     @staticmethod
     def _validate_meta_semantics(code: str, meta: dict) -> None:
@@ -251,29 +256,32 @@ class AIStrategyGenerator:
         scoring = meta.get("scoring", {})
         if not isinstance(scoring, dict):
             raise ValueError("META.scoring 必须是字典")
-        if not scoring:
-            return
+        if scoring:
+            for name, weight in scoring.items():
+                if not isinstance(name, str) or not name:
+                    raise ValueError("META.scoring 字段名必须是非空字符串")
+                if isinstance(weight, bool) or not isinstance(weight, (int, float)) \
+                        or not math.isfinite(float(weight)) or weight < 0:
+                    raise ValueError(f"META.scoring[{name!r}] 权重必须是非负有限数值")
+            total_weight = sum(float(weight) for weight in scoring.values())
+            if not math.isclose(total_weight, 1.0, rel_tol=0.0, abs_tol=1e-6):
+                raise ValueError("META.scoring 权重总和必须为 1.0")
 
-        for name, weight in scoring.items():
-            if not isinstance(name, str) or not name:
-                raise ValueError("META.scoring 字段名必须是非空字符串")
-            if isinstance(weight, bool) or not isinstance(weight, (int, float)) \
-                    or not math.isfinite(float(weight)) or weight < 0:
-                raise ValueError(f"META.scoring[{name!r}] 权重必须是非负有限数值")
-        total_weight = sum(float(weight) for weight in scoring.values())
-        if not math.isclose(total_weight, 1.0, rel_tol=0.0, abs_tol=1e-6):
-            raise ValueError("META.scoring 权重总和必须为 1.0")
+            backend = _strategy_execution_backend(ast.parse(code), meta)
+            if backend != "python_history_legacy":
+                allowed = (
+                    _MATRIX_SCORING_FIELDS
+                    if backend == "matrix_native"
+                    else _POLARS_SCORING_FIELDS
+                )
+                unknown = sorted(set(scoring) - set(allowed))
+                if unknown:
+                    raise ValueError(
+                        f"META.scoring 引用了不可用字段: {unknown}; "
+                        "请使用真实数值字段或受控虚拟字段 ma20_bias"
+                    )
 
-        backend = _strategy_execution_backend(ast.parse(code), meta)
-        if backend == "python_history_legacy":
-            return
-        allowed = _MATRIX_SCORING_FIELDS if backend == "matrix_native" else _POLARS_SCORING_FIELDS
-        unknown = sorted(set(scoring) - set(allowed))
-        if unknown:
-            raise ValueError(
-                f"META.scoring 引用了不可用字段: {unknown}; "
-                "请使用真实数值字段或受控虚拟字段 ma20_bias"
-            )
+        validate_comparisons(code, meta)
 
     async def repair_code(self, code: str, error: str) -> dict:
         """Ask the model once for a complete replacement after a structural error."""

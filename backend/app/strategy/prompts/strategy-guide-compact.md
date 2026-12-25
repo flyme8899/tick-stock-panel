@@ -60,14 +60,7 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 
 ## 何时使用 filter_history
 
-普通 `filter()` 只判断当日数据。规则涉及以下场景时必须使用 `filter_history(df, params) -> pl.DataFrame`：
-
-- 最近 N 天内出现过某事件。
-- 涨停后的第 X 天、上次涨停价、前高、前低。
-- 连续 N 天阴跌/阳线等时序逻辑。
-- 任何需要多日数据才能判断的条件。
-
-历史窗口策略要声明：
+普通 `filter()` 只判当日；涉及多日事件/连涨连跌/前高前低/涨停后第 X 天等时序条件必须用 `filter_history(df, params) -> pl.DataFrame`：
 
 ```python
 LOOKBACK_DAYS = 8
@@ -82,13 +75,7 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
     return hist.filter(pl.col("close") > pl.col("_prev_close"))
 ```
 
-使用 `filter_history()` 时必须同时声明其读取的最终公开字段，例如：
-
-```python
-REQUIRED_FEATURES = {"ma20", "momentum_20d"}
-```
-
-`filter_history()` 必须返回所有匹配行，不要只过滤最新日期；回测需要全区间命中。
+使用 `filter_history()` 须声明 `REQUIRED_FEATURES = {"ma20", "momentum_20d"}`，且返回所有匹配行（勿只滤最新日）。
 
 ## matrix_native 文件结构
 
@@ -144,6 +131,8 @@ anchor_date = _date.fromisoformat(anchor_raw) if isinstance(anchor_raw, str) els
 
 通用：`symbol`, `date`, `name`
 
+单位：`change_pct` 用小数（0.04=4%），`turnover_rate` 用百分点（5=5%）；`change_pct_min/max` 设 `"unit": "ratio"`，百分数输入仅 `/100` 一次。
+
 价格：`open`, `high`, `low`, `close`, `raw_close`, `raw_high`, `raw_low`, `prev_close`, `change_pct`, `change_amount`, `amount`, `amplitude`
 
 均线：`ma5`, `ma10`, `ma20`, `ma30`, `ma60`, `ema5`, `ema10`, `ema20`, `ema30`, `ema60`
@@ -154,7 +143,7 @@ anchor_date = _date.fromisoformat(anchor_raw) if isinstance(anchor_raw, str) els
 
 动量与波动：`momentum_5d`, `momentum_10d`, `momentum_20d`, `momentum_30d`, `momentum_60d`, `annual_vol_20d`, `high_60d`, `low_60d`
 
-虚拟评分：`ma20_bias = close / ma20 - 1`（仅内存计算）。
+虚拟评分：`ma20_bias = close / ma20 - 1`（内存按需计算；评分与筛选均可直接用，均线缺失/<=0置 null）。
 
 涨跌停：`consecutive_limit_ups`, `consecutive_limit_downs`
 

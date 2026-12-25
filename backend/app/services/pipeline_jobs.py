@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import uuid
 from collections.abc import Callable
@@ -27,6 +28,226 @@ from typing import Any, Literal, TypeVar
 logger = logging.getLogger(__name__)
 
 JobStatus = Literal["pending", "running", "succeeded", "failed"]
+
+# ===== 统一线性复杂度凭据脱敏（供 JobStore.fail/progress、daily_pipeline、api/pipeline 共用） =====
+
+# 1. 任意协议 URI userinfo（scheme 有界，userinfo 绝不跨越 / ? # 空白，避免误伤 ?email=foo@bar.com）
+_URI_CRED_RE = re.compile(r"(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,30}://)([^/?#\s]+)@")
+
+# 2. Authorization / Proxy-Authorization（支持 Bearer/Basic/Digest/ApiKey/Token 及闭合/截断引号；
+#    双/单引号均用无重叠展开循环保证严格 O(N)，截断未闭合引号不遇空格停止，完整遮蔽空格后凭据）
+_AUTH_HEADER_RE = re.compile(
+    r"""(?<![A-Za-z0-9_-])(?P<prefix>(?:["']?)(?:proxy[-_])?authorization(?:["']?)\s{0,8}[:=]\s{0,8})"""
+    r"""(?P<val>"[^"\\\r\n]*(?:\\.[^"\\\r\n]*)*"|'[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*'|"""
+    r""""[^"\r\n}]*|'[^'\r\n}]*|"""
+    r"""(?:(?:bearer|basic|digest|api[-_]?key|token)\s{1,8})?[^\s&,;}\]'"\r\n]+)""",
+    re.IGNORECASE,
+)
+_AUTH_SCHEME_RE = re.compile(r"^(?P<scheme>(?:bearer|basic|digest|api[-_]?key|token)\s{1,8})(?P<rest>.+)$", re.IGNORECASE)
+
+# 3. 独立 Bearer <secret>（无 Authorization 头前缀）
+_STANDALONE_BEARER_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(bearer\s{1,8})([A-Za-z0-9._~+/=-]{4,})",
+    re.IGNORECASE,
+)
+
+# 4. 单遍有界键匹配 + 锚定值消费（非凭据键绝不吞掉后续 URL/嵌套键值，严格 O(N) 防 ReDoS）
+_VALUE_RE = re.compile(
+    r""""(?:\\.|[^"\\\r\n]){0,512}"|'(?:\\.|[^'\\\r\n]){0,512}'|["'][^\s&,;}\]'"\r\n]+|[^\s&,;}\]'"\r\n]+"""
+)
+_QUOTED_KEY_SEP_RE = re.compile(
+    r"""(?P<kq>["'])(?P<key>[A-Za-z][A-Za-z0-9_-]{0,127})(?P=kq)(?P<sep>\s{0,8}[:=]\s{0,8})"""
+)
+_UNQUOTED_KEY_SEP_RE = re.compile(
+    r"""(?<![A-Za-z0-9_-])(?P<key>[A-Za-z][A-Za-z0-9_-]{0,127})(?P<sep>\s{0,8}(?:=|:(?!//))\s{0,8})"""
+)
+
+# 仅保留真正语法解析前导词，避免误放行 "invalid token: X" / "unknown token: X" / "bad token: X"
+_PARSE_TOKEN_PRECEDERS = frozenset({
+    "unexpected",
+    "illegal",
+    "syntax",
+    "unclosed",
+    "expected",
+    "missing",
+})
+
+# authorization / proxy-authorization 已由 _AUTH_HEADER_RE 专项处理（保留 Bearer/Digest 等方案名），
+# 此处排除避免二次把方案名也替换成 ***。
+_EXACT_SECRET_KEYS = frozenset({
+    "passwd",
+    "password",
+    "pwd",
+    "pass",
+    "secret",
+    "apikey",
+    "api_key",
+    "api-key",
+    "accesskey",
+    "access_key",
+    "access-key",
+    "secretkey",
+    "secret_key",
+    "secret-key",
+    "privatekey",
+    "private_key",
+    "private-key",
+    "clientsecret",
+    "client_secret",
+    "client-secret",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "sessiontoken",
+    "idtoken",
+    "bearertoken",
+    "apitoken",
+    "csrftoken",
+})
+_SECRET_LAST_SEGMENTS = frozenset({
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "sessiontoken",
+    "apitoken",
+    "bearertoken",
+    "csrftoken",
+})
+_SECRET_TAIL_PAIRS = frozenset({
+    ("api", "key"),
+    ("access", "key"),
+    ("secret", "key"),
+    ("private", "key"),
+    ("client", "secret"),
+    ("auth", "key"),
+    ("signing", "key"),
+})
+_CAMEL_SECRET_SUFFIXES = (
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "sessiontoken",
+    "bearertoken",
+    "apitoken",
+    "csrftoken",
+    "password",
+    "passwd",
+)
+
+
+def _classify_secret_key(key: str) -> tuple[bool, bool]:
+    """返回 (是否凭据键, 是否裸 token 键)。支持多段下划线/连字符前缀与驼峰命名。"""
+    low = key.lower()
+    if low == "token":
+        return True, True
+    if low in _EXACT_SECRET_KEYS:
+        return True, False
+    parts = [seg for seg in re.split(r"[-_]+", low) if seg]
+    if len(parts) >= 2:
+        if len(parts) <= 8 and parts[-1] in _SECRET_LAST_SEGMENTS:
+            return True, False
+        if len(parts) <= 8 and (parts[-2], parts[-1]) in _SECRET_TAIL_PAIRS:
+            return True, False
+    if low.endswith(_CAMEL_SECRET_SUFFIXES):
+        return True, False
+    return False, False
+
+
+def _mask_value_token(val: str) -> str:
+    if len(val) >= 2 and val[0] in ("'", '"') and val[-1] == val[0]:
+        return f"{val[0]}***{val[0]}"
+    if val and val[0] in ("'", '"'):
+        # 截断导致的未闭合引号，如 api_key="X -> api_key="***
+        return f"{val[0]}***"
+    return "***"
+
+
+def _mask_auth_header(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    val = match.group("val")
+    if len(val) >= 2 and val[0] in ("'", '"') and val[-1] == val[0]:
+        inner = val[1:-1]
+        scheme_m = _AUTH_SCHEME_RE.match(inner)
+        if scheme_m:
+            return f"{prefix}{val[0]}{scheme_m.group('scheme')}***{val[0]}"
+        return f"{prefix}{val[0]}***{val[0]}"
+    if val and val[0] in ("'", '"'):
+        # 截断未闭合引号，如 {"Authorization": "Bearer S3cr3tVal -> {"Authorization": "Bearer ***
+        inner = val[1:]
+        scheme_m = _AUTH_SCHEME_RE.match(inner)
+        if scheme_m:
+            return f"{prefix}{val[0]}{scheme_m.group('scheme')}***"
+        return f"{prefix}{val[0]}***"
+    scheme_m = _AUTH_SCHEME_RE.match(val)
+    if scheme_m:
+        return f"{prefix}{scheme_m.group('scheme')}{_mask_value_token(scheme_m.group('rest'))}"
+    return f"{prefix}{_mask_value_token(val)}"
+
+
+def _preceding_ascii_word(text: str, pos: int) -> str:
+    chunk = text[max(0, pos - 40) : pos].rstrip()
+    end = len(chunk)
+    idx = end
+    while idx > 0 and (chunk[idx - 1].isalpha() or chunk[idx - 1] == "_"):
+        idx -= 1
+    return chunk[idx:end].lower()
+
+
+def _redact_kv_pass(
+    text: str,
+    key_sep_re: re.Pattern[str],
+    *,
+    check_parse_preceder: bool,
+) -> str:
+    """线性扫描键值起点；仅对命中凭据键的位置锚定消费其取值并脱敏。"""
+    out: list[str] = []
+    cursor = 0
+    for match in key_sep_re.finditer(text):
+        start = match.start()
+        if start < cursor:
+            continue
+        key = match.group("key")
+        is_secret, is_bare_token = _classify_secret_key(key)
+        if not is_secret:
+            continue
+        sep = match.group("sep")
+        if check_parse_preceder and is_bare_token and ":" in sep:
+            if _preceding_ascii_word(text, start) in _PARSE_TOKEN_PRECEDERS:
+                continue
+        val_match = _VALUE_RE.match(text, match.end())
+        if val_match is None:
+            continue
+        out.append(text[cursor : match.end()])
+        out.append(_mask_value_token(val_match.group(0)))
+        cursor = val_match.end()
+    if cursor == 0:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def sanitize_stage_error(text: str) -> str:
+    """线性时间脱敏 URI 凭据、Authorization/Bearer 与常见密钥键值，保留正常诊断与中文报错。"""
+    cleaned = _URI_CRED_RE.sub(r"\1***@", str(text))
+    cleaned = _AUTH_HEADER_RE.sub(_mask_auth_header, cleaned)
+    cleaned = _STANDALONE_BEARER_RE.sub(r"\1***", cleaned)
+    cleaned = _redact_kv_pass(cleaned, _QUOTED_KEY_SEP_RE, check_parse_preceder=False)
+    return _redact_kv_pass(cleaned, _UNQUOTED_KEY_SEP_RE, check_parse_preceder=True)
 
 # 卡死判定阈值(秒)。语义是「进度停滞」而非「总时长」:
 # running 期间只要 progress() 还在上报(每个分块都会回调), 就永远不算卡死 ——
@@ -296,14 +517,17 @@ class JobStore:
             self._delete_oldest()
             self._write_file(j)
 
-    def fail(self, job_id: str, error: str) -> None:
+    def fail(self, job_id: str, error: str, *, stage: str | None = None) -> None:
         with self._lock:
             j = self._active_jobs.pop(job_id, None)
             if not j:
                 return
             j["status"] = "failed"
+            # 允许在其余步骤跑完后将软失败归到出错阶段，保留完整的进度日志。
+            if stage is not None:
+                j["stage"] = stage
             j["finished_at"] = datetime.utcnow().isoformat(timespec="seconds") + "Z"
-            j["error"] = error
+            j["error"] = sanitize_stage_error(error)
             j["duration_s"] = _duration_s(j)
             if self._active_id == job_id:
                 self._active_id = None
@@ -333,7 +557,7 @@ class JobStore:
             entry = {
                 "ts": datetime.utcnow().isoformat(timespec="seconds") + "Z",
                 "stage": stage,
-                "msg": msg,
+                "msg": sanitize_stage_error(msg),
             }
             if skip_log:
                 entry["_skip"] = True

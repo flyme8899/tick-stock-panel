@@ -105,6 +105,35 @@ def test_rewrite_insert_missing_id():
     assert _meta_id_of(out) == "ai_z"
 
 
+def test_rewrite_utf8_byte_offsets_preserve_chinese_and_trailing_comment():
+    single_line = (
+        'import polars as pl\n'
+        'META = {"id": "ai_old", "name": "中文均线突破策略", "params": []}  # 行尾中文注释\n'
+        'def filter(df, params): return pl.col("close") > 1\n'
+    )
+    out_single = _rewrite_meta_id(single_line, "ai_cn_single", {"name": "中文均线突破策略", "params": []})
+    ast.parse(out_single)
+    assert _meta_id_of(out_single) == "ai_cn_single"
+    assert "# 行尾中文注释\n" in out_single
+    assert "def filter(df, params):" in out_single
+
+    multiline = (
+        'import polars as pl\n'
+        'META: dict = {\n'
+        '    "id": "ai_old",\n'
+        '    "name": "多行中文策略",\n'
+        '    "description": "含中文标点：测试、字节偏移",\n'
+        '}  # 末尾中文注释\n'
+        'EXECUTION_BACKEND = "polars_expr"\n'
+        'def filter(df, params): return pl.col("close") > 1\n'
+    )
+    out_multi = _rewrite_meta_id(multiline, "ai_cn_multi", {"name": "多行中文策略"})
+    ast.parse(out_multi)
+    assert _meta_id_of(out_multi) == "ai_cn_multi"
+    assert "# 末尾中文注释\n" in out_multi
+    assert 'EXECUTION_BACKEND = "polars_expr"' in out_multi
+
+
 # ── Part 2: tool_catalog ──────────────────────────────────
 
 def _stub_module(monkeypatch, fullname: str, **attrs) -> types.ModuleType:

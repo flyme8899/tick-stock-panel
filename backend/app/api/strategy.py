@@ -482,6 +482,7 @@ def save_config(req: SaveConfigRequest, request: Request):
 
     _validate_scoring_config(req.overrides)
     _validate_overlay_filter(strategy, req.overrides)
+    _validate_change_param_overrides(strategy, req.overrides)
     # 剥离与策略默认值相同的字段，只保存用户真正修改过的值
     overrides = _strip_defaults(req.strategy_id, req.overrides, engine)
 
@@ -504,6 +505,7 @@ def patch_config(req: SaveConfigRequest, request: Request):
     overrides.update(req.overrides)
     _validate_scoring_config(overrides)
     _validate_overlay_filter(strategy, overrides)
+    _validate_change_param_overrides(strategy, overrides)
     strategy_config.save_override(
         data_dir,
         req.strategy_id,
@@ -547,6 +549,18 @@ def _validate_overlay_filter(strategy, overrides: dict) -> None:
 
     try:
         custom_signals.validate_overlay_conditions(conditions)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+def _validate_change_param_overrides(strategy, overrides: dict) -> None:
+    params = overrides.get("params")
+    if not isinstance(params, dict) or not params:
+        return
+    from app.strategy.field_units import validate_change_params
+
+    try:
+        validate_change_params(strategy.meta, params)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 

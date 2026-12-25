@@ -22,7 +22,33 @@ SCORING_DIRECTIONS = frozenset({SCORING_DIRECTION_HIGH, SCORING_DIRECTION_LOW})
 # 本常量为兼容别名, 键集合与历史版本逐项一致 (见 tests/test_factor_registry.py 快照测试)。
 VIRTUAL_SCORING_DEPENDENCIES: dict[str, frozenset[str]] = dict(_registry_virtual_dependencies())
 
+# 均线已由指标管线计算，乖离率只依赖同一行的值，可以在日截面筛选前按需计算。
+# 需要滚动窗口的评分因子不能在拆分或过滤后的截面上现算。
+MA_BIAS_FACTORS: frozenset[str] = frozenset(
+    name for name in VIRTUAL_SCORING_DEPENDENCIES
+    if name.startswith(("ma", "ema")) and name.endswith("_bias")
+)
+
 _ROLLING_SCORING_WARMUP: dict[str, int] = dict(_registry_scoring_warmups())
+
+
+def materialize_available_ma_bias(frame: pl.DataFrame) -> tuple[pl.DataFrame, list[str]]:
+    """按基础依赖列（close 及对应 ma*/ema*）是否齐全，按需物化缺失的 MA_BIAS_FACTORS 列。
+
+    已有列不覆盖；0/null/NaN 均线经 _relative/_ratio 安全置 null，无除零风险。
+    返回 (物化后的 DataFrame, 本次新增的临时列名列表)。
+    """
+    existing = set(frame.columns)
+    missing = sorted(
+        name
+        for name in MA_BIAS_FACTORS
+        if name not in existing
+        and (deps := VIRTUAL_SCORING_DEPENDENCIES.get(name)) is not None
+        and deps.issubset(existing)
+    )
+    if not missing:
+        return frame, []
+    return materialize_scoring_columns(frame, missing), missing
 
 
 def effective_scoring(

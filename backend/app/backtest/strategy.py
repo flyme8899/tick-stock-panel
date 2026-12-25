@@ -48,6 +48,7 @@ from app.backtest.minute_trigger import (
     unsupported_minute_exit_signals,
 )
 from app.config import settings
+from app.factors.registry import factor_dependencies
 from app.indicators.pipeline import (
     ENRICHED_STORAGE_COLS,
     INDICATOR_COLUMNS,
@@ -56,9 +57,11 @@ from app.indicators.pipeline import (
 )
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 from app.strategy.scoring import (
+    MA_BIAS_FACTORS,
     SCORING_DIRECTION_LOW,
     effective_scoring,
     effective_scoring_directions,
+    materialize_available_ma_bias,
     materialize_scoring_columns,
     scoring_dependencies,
     scoring_value_expr,
@@ -191,6 +194,13 @@ class StrategyDependencyResolver:
         required_features.update(_basic_filter_dependencies(basic_filter))
         filter_features, filter_resolved = _filter_dependencies(strategy, params)
         required_features.update(filter_features)
+        bias_fields = MA_BIAS_FACTORS.intersection(required_features)
+        if strategy.filter_history_fn is not None:
+            # 历史策略可能显式声明了不含 ma*_bias/ma* 的 REQUIRED_FEATURES，却在函数体内
+            # 动态引用 ma20_bias 等均线乖离率；补齐 MA_BIAS_FACTORS 基础均线依赖以对齐选股/图表。
+            bias_fields = bias_fields | MA_BIAS_FACTORS
+        if bias_fields:
+            required_features.update(factor_dependencies(bias_fields))
         embedded_signals = {
             feature
             for feature in required_features
@@ -211,6 +221,7 @@ class StrategyDependencyResolver:
             required_features.update(INDICATOR_COLUMNS)
             required_signals.update(signal_dependencies)
             required_signals.update(LIMIT_SIGNAL_OUTPUTS)
+            bias_fields = bias_fields | MA_BIAS_FACTORS
 
         unknown_signals = required_signals - set(signal_dependencies) - set(LIMIT_SIGNAL_OUTPUTS)
         if unknown_signals:
@@ -239,7 +250,7 @@ class StrategyDependencyResolver:
         )
         return ResolvedFeaturePlan(
             base_columns=base_columns,
-            intermediate_columns=frozenset(),
+            intermediate_columns=bias_fields,
             indicator_columns=indicator_columns,
             signal_columns=plan.required_signals,
             matrix_columns=frozenset(matrix_columns),
@@ -478,19 +489,43 @@ def _normalize_signal_name(signal: str) -> str:
     return f"signal_{signal}"
 
 
+_FILTER_PROBE_DTYPES: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8,
+    "name": pl.Utf8,
+    "date": pl.Date,
+    "signal_limit_up": pl.Boolean,
+    "signal_limit_down": pl.Boolean,
+}
+_FILTER_PROBE_COLUMNS: tuple[str, ...] = tuple(
+    sorted(
+        MA_BIAS_FACTORS
+        | set(INDICATOR_COLUMNS)
+        | _EXECUTION_COLUMNS
+        | {"amount", "change_pct", "raw_close"}
+    )
+)
+
+
 def _filter_dependencies(strategy: StrategyDef, params: dict) -> tuple[set[str], bool]:
     if strategy.filter_history_fn:
         return set(strategy.required_features), bool(strategy.required_features)
     if not strategy.filter_fn:
         return set(), True
     try:
-        expr = strategy.filter_fn(pl.DataFrame(), params)
+        # 传入覆盖 MA_BIAS/指标/执行列的零行探针，兼容 `if col in df.columns` 等条件分支。
+        probe = pl.DataFrame(
+            schema={
+                name: _FILTER_PROBE_DTYPES.get(name, pl.Float64)
+                for name in _FILTER_PROBE_COLUMNS
+            }
+        )
+        expr = strategy.filter_fn(probe, params)
         if expr is None:
             return set(), True
         return set(expr.meta.root_names()), True
     except Exception as exc:
         logger.warning("strategy filter dependency resolution failed: %s", exc)
-        return set(strategy.required_features), bool(strategy.required_features)
+        return set(strategy.required_features) | set(MA_BIAS_FACTORS), bool(strategy.required_features)
 
 
 def _basic_filter_dependencies(config: dict) -> set[str]:
@@ -1692,6 +1727,9 @@ class StrategyBacktestService:
         else:
             if panel is None or formal_range is None:
                 return _err("非矩阵策略不能使用共享基础矩阵")
+            # 与选股一致，按基础依赖列（close 及对应 ma*/ema*）齐全度提前物化缺失的
+            # MA_BIAS_FACTORS 列；已有列不覆盖，归一化评分仍只在筛选通过的候选集上进行。
+            panel, temporary_bias = materialize_available_ma_bias(panel)
             # basic_filter 只影响买入候选，不能删除持仓估值和卖出所需行情。
             basic_mask = pl.Series("_basic", [True] * len(panel), dtype=pl.Boolean)
             if basic_filter and basic_filter.get("enabled", True):
@@ -1709,6 +1747,8 @@ class StrategyBacktestService:
                 return _err(str(e))
             candidate_mask = basic_mask & candidate_filter_mask
             panel = self._apply_score(panel, s, overrides, universe_mask=candidate_mask, factor_snapshot=factor_snapshot)
+            if temporary_bias:
+                panel = panel.drop(temporary_bias, strict=False)
             formal_candidate_mask = candidate_mask & formal_range
             entry_mask = self._build_entry_mask_from_candidate(panel, candidate_mask, s, entry_signals)
             entry_mask = entry_mask & formal_range
@@ -2431,7 +2471,8 @@ class StrategyBacktestService:
         # 优先: filter_history_fn 策略 (涨停/反包等多日形态, 与选股路径共用同一逻辑)
         if s.filter_history_fn:
             try:
-                hit_df = s.filter_history_fn(panel, params)
+                eval_panel, _ = materialize_available_ma_bias(panel)
+                hit_df = s.filter_history_fn(eval_panel, params)
                 if hit_df is None or hit_df.is_empty():
                     return false_mask
                 # 命中行 (symbol,date) → 转 panel 等长布尔 mask
@@ -2455,9 +2496,10 @@ class StrategyBacktestService:
         # 策略 filter_fn: 候选层 (filter_history 不可用或失败时)
         if s.filter_fn:
             try:
-                expr = s.filter_fn(panel, params)
+                eval_panel, _ = materialize_available_ma_bias(panel)
+                expr = s.filter_fn(eval_panel, params)
                 if expr is not None:
-                    result = panel.select(expr.alias("_candidate_filter"))
+                    result = eval_panel.select(expr.alias("_candidate_filter"))
                     if not result.is_empty():
                         return result["_candidate_filter"].fill_null(False).cast(pl.Boolean)
             except Exception as e:
