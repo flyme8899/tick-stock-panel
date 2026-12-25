@@ -322,3 +322,169 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
         dates_miss, entry_miss, _, _, _ = trade_marks._python_masks(defn, panel, "600000.SH", {})
         assert len(dates_miss) == 5
         assert entry_miss == [False] * 5
+
+
+def test_backtest_loads_ma20_for_history_strategy_with_nonempty_required_features(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """P3-1 回归：非空 REQUIRED_FEATURES（不含 ma20/ma20_bias）+ filter_history 用 ma20_bias/动态名，
+    端到端回测加载列与命中结果须与 engine、trade_marks 一致（非 0 命中）。
+    """
+    from app.backtest.engine import BacktestEngine
+    from app.backtest.strategy import StrategyBacktestConfig
+
+    strat_dir = tmp_path / "ai"
+    _write_strategy(
+        strat_dir,
+        "ai_req_vol_dyn_bias.py",
+        '''
+import polars as pl
+META = {
+    "id": "ai_req_vol_dyn_bias",
+    "name": "req vol dyn bias",
+    "asset_types": ["stock"],
+    "timeframes": ["1d"],
+    "params": [],
+    "scoring": {"change_pct": 1.0},
+    "order_by": "score",
+    "descending": True,
+}
+EXECUTION_BACKEND = "python_history_legacy"
+REQUIRED_FEATURES = {"volume"}
+def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
+    col = "ma20" + "_bias"
+    return df.filter((pl.col("volume") > 0) & (pl.col(col) > 0.05) & (pl.col("ma20_bias") > 0.05))
+''',
+    )
+    engine = StrategyEngine(strategy_dirs=[strat_dir])
+    defn = engine.get("ai_req_vol_dyn_bias")
+
+    # 1) 依赖解析：非空 REQUIRED_FEATURES 不触发全量回退，但仍加载 ma20 等基础均线列
+    plan = StrategyDependencyResolver().resolve(
+        defn,
+        params={},
+        basic_filter={"enabled": False},
+        entry_signals=[],
+        exit_signals=[],
+    )
+    assert plan.full_feature_fallback is False
+    assert "ma20" in plan.indicator_columns
+    assert "close" in plan.base_columns
+    assert "ma20_bias" in plan.intermediate_columns
+
+    # 2) 端到端构造 35 日行情（前 25 日平盘 10.0，后 10 日 000001.SZ 拉升至 12.0 使 ma20_bias > 0.05）
+    start = date(2025, 1, 2)
+    dates = [start + timedelta(days=i) for i in range(35)]
+    rows = []
+    for i, day in enumerate(dates):
+        px_hit = 10.0 if i < 25 else 12.0
+        rows.append({
+            "symbol": "000001.SZ", "date": day,
+            "open": px_hit, "high": px_hit, "low": px_hit, "close": px_hit,
+            "raw_close": px_hit, "raw_high": px_hit, "raw_low": px_hit,
+            "volume": 1_000_000.0, "amount": px_hit * 1_000_000.0,
+            "change_pct": 0.02 if i >= 25 else 0.0,
+        })
+        rows.append({
+            "symbol": "600000.SH", "date": day,
+            "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+            "raw_close": 10.0, "raw_high": 10.0, "raw_low": 10.0,
+            "volume": 1_000_000.0, "amount": 10_000_000.0,
+            "change_pct": 0.0,
+        })
+    raw_panel = pl.DataFrame(rows)
+    monkeypatch.setattr(
+        "app.backtest.engine.pl.scan_parquet",
+        lambda *_a, **_k: raw_panel.lazy(),
+    )
+    instruments = pl.DataFrame({
+        "symbol": ["000001.SZ", "600000.SH"],
+        "name": ["平安银行", "浦发银行"],
+        "limit_up": [20.0, 20.0],
+        "limit_down": [5.0, 5.0],
+    })
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        get_enriched_range=lambda *_a, **_k: None,
+        get_instruments_asset=lambda _at: instruments,
+        get_historical_shares=lambda: pl.DataFrame(),
+    )
+
+    bt_engine = BacktestEngine(repo)
+    loaded = bt_engine.load_panel_for_backtest(
+        ["000001.SZ", "600000.SH"], start, dates[-1], plan, asset_type="stock",
+    )
+    assert "ma20" in loaded.columns
+
+    # 回测候选掩码、选股引擎、图表 trade_marks 三路一致性核对
+    service = StrategyBacktestService(bt_engine, engine)
+    mask = service._build_candidate_filter_mask(loaded, defn, {})
+    bt_hit_days = sorted(loaded.filter(mask).filter(pl.col("symbol") == "000001.SZ")["date"].to_list())
+    assert len(bt_hit_days) > 0
+    assert loaded.filter(mask).filter(pl.col("symbol") == "600000.SH").is_empty()
+
+    as_of = bt_hit_days[0]
+    eng_res = engine.run(
+        "ai_req_vol_dyn_bias",
+        StrategyDataContext(
+            as_of=as_of,
+            asset_type="stock",
+            timeframe="1d",
+            current=loaded.filter(pl.col("date") == as_of),
+            history=loaded,
+        ),
+        overrides={"basic_filter": {"enabled": False}},
+    )
+    assert [r["symbol"] for r in eng_res.rows] == ["000001.SZ"]
+
+    tm_dates, tm_entry, _, _, _ = trade_marks._python_masks(defn, loaded, "000001.SZ", {})
+    tm_hit_days = [d for d, hit in zip(tm_dates, tm_entry, strict=True) if hit]
+    assert tm_hit_days == [d.isoformat() for d in bt_hit_days]
+
+    # 端到端 StrategyBacktestService.run 非 0 候选与非空结果
+    bt_res = service.run(
+        StrategyBacktestConfig(
+            strategy_id="ai_req_vol_dyn_bias",
+            symbols=["000001.SZ", "600000.SH"],
+            start=dates[24],
+            end=dates[-1],
+            overrides={"basic_filter": {"enabled": False}},
+        )
+    )
+    assert bt_res.error is None, bt_res.error
+    assert bt_res.stats["n_trades"] >= 1
+
+
+def test_filter_fn_checking_df_columns_for_ma20_bias_is_resolved() -> None:
+    def _cond_filter(df: pl.DataFrame, params: dict) -> pl.Expr:
+        if "ma20_bias" in df.columns:
+            return pl.col("ma20_bias") > 0.05
+        return pl.lit(False)
+
+    s = StrategyDef(
+        meta={"id": "ai_cond_bias", "scoring": {"change_pct": 1.0}},
+        basic_filter={},
+        entry_signals=[],
+        exit_signals=[],
+        stop_loss=None,
+        trailing_stop=None,
+        trailing_take_profit_activate=None,
+        trailing_take_profit_drawdown=None,
+        max_hold_days=None,
+        filter_fn=_cond_filter,
+        filter_history_fn=None,
+        required_features=frozenset(),
+        lookback_days=1,
+        source="ai",
+        file_path=None,
+        execution_backend="polars_expr",
+    )
+    plan = StrategyDependencyResolver().resolve(
+        s,
+        params={},
+        basic_filter={},
+        entry_signals=[],
+        exit_signals=[],
+    )
+    assert "ma20_bias" in plan.intermediate_columns
+    assert "ma20" in plan.indicator_columns

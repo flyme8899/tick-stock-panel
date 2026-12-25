@@ -274,9 +274,9 @@ def test_daily_pipeline_blocks_when_instrument_sync_cannot_reuse(
 
 
 def test_daily_pipeline_run_tracked_preserves_all_stage_errors_and_redacts_secrets(
-    monkeypatch,
+    tmp_path: Path, monkeypatch,
 ) -> None:
-    store = pipeline_jobs.JobStore()
+    store = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
     monkeypatch.setattr(pipeline_jobs, "job_store", store)
     monkeypatch.setattr(pipeline_jobs, "try_acquire_run_slot", lambda _jid: True)
     monkeypatch.setattr(pipeline_jobs, "release_run_slot", lambda _jid: None)
@@ -298,3 +298,90 @@ def test_daily_pipeline_run_tracked_preserves_all_stage_errors_and_redacts_secre
     assert "compute_regime:" in err
     assert "topsecret" not in err
     assert "abc123" not in err
+
+
+def test_sanitize_stage_error_covers_all_credential_formats_without_false_positives() -> None:
+    fn = daily_pipeline.sanitize_stage_error
+
+    # (a) JSON / 引号键值
+    quoted = '{"api_key": "sk-live-999", \'secret_key\': \'sec-888\', "token": "tok-777"}'
+    out_quoted = fn(quoted)
+    assert "sk-live-999" not in out_quoted
+    assert "sec-888" not in out_quoted
+    assert "tok-777" not in out_quoted
+    assert '"api_key": "***"' in out_quoted
+    assert "'secret_key': '***'" in out_quoted
+    assert '"token": "***"' in out_quoted
+
+    # (b) 常见键名变体与连字符
+    kv = "api-key=ak1 secret_key=sk2 passwd=pw3 password=pw4 authorization=auth5 access-token=at6"
+    out_kv = fn(kv)
+    for secret in ("ak1", "sk2", "pw3", "pw4", "auth5", "at6"):
+        assert secret not in out_kv
+
+    # (c) Authorization: Bearer（大小写不敏感）
+    bearer = "HTTP 401 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; authorization: bearer lowtok"
+    out_bearer = fn(bearer)
+    assert "eyJhbGciOiJIUzI1NiJ9" not in out_bearer
+    assert "lowtok" not in out_bearer
+    assert "Authorization: Bearer ***" in out_bearer
+
+    # (d) 非 http(s) 协议 URI 凭据，含密码内含 @ 直到最后一个 @
+    uris = "postgres://user:p@ss:w0rd@db.internal:5432/app redis://:r3d@pw@127.0.0.1:6379/0"
+    out_uris = fn(uris)
+    assert "p@ss" not in out_uris and "w0rd" not in out_uris and "r3d@pw" not in out_uris
+    assert "postgres://***@db.internal:5432/app" in out_uris
+    assert "redis://***@127.0.0.1:6379/0" in out_uris
+
+    # 不误伤常见解析报错与正常中文报错
+    parse_err = "JSONDecodeError: Unexpected token: '<' at line 1"
+    assert fn(parse_err) == parse_err
+    cn_err = "股票名单同步失败，缺少北交所（BJ）数据。已保留原名单。"
+    assert fn(cn_err) == cn_err
+
+
+def test_manual_pipeline_api_sanitizes_failure_message(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+
+    from app.api import pipeline as pipeline_api
+
+    store = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
+    monkeypatch.setattr(pipeline_api, "job_store", store)
+    monkeypatch.setattr(pipeline_api, "try_acquire_run_slot", lambda _jid: True)
+    monkeypatch.setattr(pipeline_api, "release_run_slot", lambda _jid: None)
+    monkeypatch.setattr(pipeline_api, "run_with_capacity", lambda _jid, fn: fn())
+    monkeypatch.setattr(pipeline_api, "invalidate_storage_cache", lambda: None)
+
+    repo = SimpleNamespace(refresh_cache=lambda: None)
+
+    async def _run_case(exc: Exception) -> dict:
+        resp = await pipeline_api._submit_job(
+            repo,
+            None,
+            lambda _progress: (lambda: (_ for _ in ()).throw(exc)),
+        )
+        # 等待后台 task 落盘终态
+        for _ in range(50):
+            job = store.get(resp["job_id"])
+            if job and job["status"] == "failed":
+                return job
+            await asyncio.sleep(0.01)
+        raise AssertionError("pipeline job did not finish")
+
+    stage_exc = daily_pipeline.PipelineStageError(
+        [
+            "股票名单同步失败，缺少北交所（BJ）数据。已保留原名单。",
+            'upstream failed: Authorization: Bearer raw_bearer_999 {"api_key": "raw_key_888"}',
+        ],
+        instrument_error="股票名单同步失败，缺少北交所（BJ）数据。已保留原名单。",
+    )
+    job1 = asyncio.run(_run_case(stage_exc))
+    assert job1["stage"] == "sync_instruments"
+    assert "raw_bearer_999" not in (job1["error"] or "")
+    assert "raw_key_888" not in (job1["error"] or "")
+    assert "已保留原名单" in (job1["error"] or "")
+
+    raw_exc = RuntimeError("connect postgres://admin:db@pass@10.0.0.1:5432/tsp failed")
+    job2 = asyncio.run(_run_case(raw_exc))
+    assert "db@pass" not in (job2["error"] or "")
+    assert "postgres://***@10.0.0.1:5432/tsp" in (job2["error"] or "")

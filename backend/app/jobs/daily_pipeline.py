@@ -201,17 +201,74 @@ def _prune_stale_price_partitions(
     return pruned
 
 
-_URL_CRED_RE = re.compile(r"(https?://)([^/\s@]+)@")
-_SECRET_KV_RE = re.compile(
-    r"((?:api_?key|token|secret|password)\s*[=:]\s*)[^\s&;,]+",
+_URI_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s]+)@")
+_AUTH_HEADER_RE = re.compile(
+    r"""((?:["']?)authorization(?:["']?)\s*[:=]\s*(?:["']?)\s*(?:(?:bearer|basic|token)\s+)?)([^"'\s&,;}\]]+)""",
     re.IGNORECASE,
 )
+_QUOTED_SECRET_KV_RE = re.compile(
+    r"""(["'](?:[a-z0-9_-]*[-_])?(?:api[-_]?key|secret(?:[-_]?key)?|token|pass(?:word|wd)?|private[-_]?key)["']\s*[:=]\s*)(?:(["'])(?:\\.|[^\\])*?\2|([^"'\s&,;}\]]+))""",
+    re.IGNORECASE,
+)
+_UNQUOTED_SECRET_KV_RE = re.compile(
+    r"""((?<![A-Za-z0-9_-])(?:(?:[a-z0-9]+[-_])?(?:api[-_]?key|secret(?:[-_]?key)?|pass(?:word|wd)|private[-_]?key)|(?:[a-z0-9]+[-_])token)\s*[:=]\s*)(?:(["'])(?:\\.|[^\\])*?\2|([^"'\s&,;}\]]+))""",
+    re.IGNORECASE,
+)
+_BARE_TOKEN_EQ_RE = re.compile(
+    r"""((?<![A-Za-z0-9_-])token\s*=\s*)(?:(["'])(?:\\.|[^\\])*?\2|([^"'\s&,;}\]]+))""",
+    re.IGNORECASE,
+)
+_BARE_TOKEN_COLON_RE = re.compile(
+    r"""(?P<prefix>(?P<prev>[A-Za-z_]+)?(?:\s+|^|[,{;(])token\s*:\s*)(?:(?P<quote>["'])(?P<qval>(?:\\.|[^\\])*?)(?P=quote)|(?P<val>[^"'\s&,;}\]]+))""",
+    re.IGNORECASE,
+)
+_PARSE_TOKEN_PRECEDERS = frozenset({
+    "unexpected",
+    "invalid",
+    "expected",
+    "unknown",
+    "illegal",
+    "missing",
+    "near",
+    "bad",
+    "extra",
+    "trailing",
+    "unrecognized",
+})
 
 
-def _sanitize_stage_error(text: str) -> str:
-    """脱敏阶段报错中的 URL 凭证与常见密钥参数，保留完整阶段诊断信息。"""
-    cleaned = _URL_CRED_RE.sub(r"\1***@", str(text))
-    return _SECRET_KV_RE.sub(r"\1***", cleaned)
+def _mask_kv_match(match: re.Match[str]) -> str:
+    quote = match.group(2)
+    if quote:
+        return f"{match.group(1)}{quote}***{quote}"
+    return f"{match.group(1)}***"
+
+
+def _mask_bare_token_colon(match: re.Match[str]) -> str:
+    prev = (match.group("prev") or "").lower()
+    if prev in _PARSE_TOKEN_PRECEDERS:
+        return match.group(0)
+    quote = match.group("quote")
+    raw_val = match.group("qval") if quote else (match.group("val") or "")
+    # 避免误伤语法报错中的单字符/短符号片段（如 token: '<'）
+    if len(raw_val) <= 2 and not raw_val.isalnum():
+        return match.group(0)
+    if quote:
+        return f"{match.group('prefix')}{quote}***{quote}"
+    return f"{match.group('prefix')}***"
+
+
+def sanitize_stage_error(text: str) -> str:
+    """脱敏阶段报错中的 URI 凭据、Authorization 头与常见密钥键值，保留正常诊断与中文报错。"""
+    cleaned = _URI_CRED_RE.sub(r"\1***@", str(text))
+    cleaned = _AUTH_HEADER_RE.sub(r"\1***", cleaned)
+    cleaned = _QUOTED_SECRET_KV_RE.sub(_mask_kv_match, cleaned)
+    cleaned = _UNQUOTED_SECRET_KV_RE.sub(_mask_kv_match, cleaned)
+    cleaned = _BARE_TOKEN_EQ_RE.sub(_mask_kv_match, cleaned)
+    return _BARE_TOKEN_COLON_RE.sub(_mask_bare_token_colon, cleaned)
+
+
+_sanitize_stage_error = sanitize_stage_error
 
 
 class PipelineStageError(RuntimeError):

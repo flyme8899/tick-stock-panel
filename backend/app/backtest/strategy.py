@@ -195,6 +195,10 @@ class StrategyDependencyResolver:
         filter_features, filter_resolved = _filter_dependencies(strategy, params)
         required_features.update(filter_features)
         bias_fields = MA_BIAS_FACTORS.intersection(required_features)
+        if strategy.filter_history_fn is not None:
+            # 历史策略可能显式声明了不含 ma*_bias/ma* 的 REQUIRED_FEATURES，却在函数体内
+            # 动态引用 ma20_bias 等均线乖离率；补齐 MA_BIAS_FACTORS 基础均线依赖以对齐选股/图表。
+            bias_fields = bias_fields | MA_BIAS_FACTORS
         if bias_fields:
             required_features.update(factor_dependencies(bias_fields))
         embedded_signals = {
@@ -491,7 +495,9 @@ def _filter_dependencies(strategy: StrategyDef, params: dict) -> tuple[set[str],
     if not strategy.filter_fn:
         return set(), True
     try:
-        expr = strategy.filter_fn(pl.DataFrame(), params)
+        # 传入零行 MA_BIAS_FACTORS schema 探针，兼容 `if "ma20_bias" in df.columns` 等条件分支。
+        probe = pl.DataFrame(schema={name: pl.Float64 for name in sorted(MA_BIAS_FACTORS)})
+        expr = strategy.filter_fn(probe, params)
         if expr is None:
             return set(), True
         return set(expr.meta.root_names()), True
