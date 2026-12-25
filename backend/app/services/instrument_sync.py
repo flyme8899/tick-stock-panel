@@ -84,10 +84,6 @@ def _existing_valid_count(path: Path) -> int | None:
         return None
 
 
-def _can_reuse(path: Path) -> bool:
-    return _existing_valid_count(path) is not None
-
-
 def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> list[dict]:
     """把 SDK 返回的 Instrument 列表 flatten 成扁平行。"""
     rows = []
@@ -135,23 +131,13 @@ def _custom_instrument_fetcher() -> Callable[[], list[dict]] | None:
     return partial(fetch, "stock")
 
 
-def _fetch_complete_snapshot(path: Path) -> list[dict]:
-    """TickFlow 按市场重试。自定义源一次返回全量，不能拼接不同轮次的残缺名单。"""
-    custom_fetch = _custom_instrument_fetcher()
-    requests: dict[tuple[str, ...], Callable[[], list[dict]]]
-    if custom_fetch is not None:
-        requests = {tuple(_EXCHANGES): custom_fetch}
-        current_limits = True
-    else:
-        tf = get_client()
-        requests = {
-            (ex,): partial(tf.exchanges.get_instruments, ex, instrument_type="stock")
-            for ex in _EXCHANGES
-        }
-        # 免费接口的限价来自历史行情，不能盖上同步日期当作当日权威价。
-        current_limits = tf_client.current_mode() == "api_key"
-
-    existing_count = _existing_valid_count(path)
+def _fetch_with_retries(
+    requests: dict[tuple[str, ...], Callable[[], list[dict]]],
+    *,
+    current_limits: bool,
+    existing_count: int | None,
+) -> tuple[list[dict] | None, str]:
+    """按目标分组重试拉取并校验覆盖、代码段与大表骤降保护。"""
     min_expected_total = (
         int(existing_count * _MIN_RETENTION_RATIO)
         if existing_count is not None and existing_count >= _MIN_EXISTING_FOR_SHRINK_GUARD
@@ -190,15 +176,56 @@ def _fetch_complete_snapshot(path: Path) -> list[dict]:
                 complete.clear()
                 logger.warning("股票名单第 %d 次同步未完成: %s", attempt, summary)
                 continue
-            return snapshot
+            return snapshot, ""
 
         summary = "，".join(failures)
         logger.warning("股票名单第 %d 次同步未完成: %s", attempt, summary)
 
-    raise InstrumentSyncError(
-        f"{summary}，已重试 {len(_RETRY_DELAYS)} 次",
-        can_reuse=existing_count is not None,
+    return None, summary
+
+
+def _fetch_complete_snapshot(path: Path) -> list[dict]:
+    """优先按当前自定义源拉取；失败或残缺时自动回退 TickFlow 并执行同等完整校验。"""
+    existing_count = _existing_valid_count(path)
+    custom_summary: str | None = None
+
+    custom_fetch = _custom_instrument_fetcher()
+    if custom_fetch is not None:
+        snapshot, custom_summary = _fetch_with_retries(
+            {tuple(_EXCHANGES): custom_fetch},
+            current_limits=True,
+            existing_count=existing_count,
+        )
+        if snapshot is not None:
+            return snapshot
+        logger.warning(
+            "自定义数据源股票名单同步未通过（%s），自动回退 TickFlow",
+            custom_summary,
+        )
+
+    tf = get_client()
+    tf_requests = {
+        (ex,): partial(tf.exchanges.get_instruments, ex, instrument_type="stock")
+        for ex in _EXCHANGES
+    }
+    # 免费接口的限价来自历史行情，不能盖上同步日期当作当日权威价。
+    current_limits = tf_client.current_mode() == "api_key"
+    snapshot, tf_summary = _fetch_with_retries(
+        tf_requests,
+        current_limits=current_limits,
+        existing_count=existing_count,
     )
+    if snapshot is not None:
+        return snapshot
+
+    if custom_summary:
+        reason = (
+            f"自定义源失败（{custom_summary}），回退 TickFlow 亦失败（{tf_summary}），"
+            f"均已重试 {len(_RETRY_DELAYS)} 次"
+        )
+    else:
+        reason = f"{tf_summary}，已重试 {len(_RETRY_DELAYS)} 次"
+    raise InstrumentSyncError(reason, can_reuse=existing_count is not None)
 
 
 def sync_instruments(data_dir: Path) -> int:

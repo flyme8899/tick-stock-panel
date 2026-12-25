@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import polars as pl
 
 from app.backtest.strategy import StrategyBacktestService, StrategyDependencyResolver
+from app.services import trade_marks
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
-from app.strategy.scoring import MA_BIAS_FACTORS
+from app.strategy.scoring import MA_BIAS_FACTORS, materialize_available_ma_bias
 
 
 def _make_daily_panel() -> pl.DataFrame:
@@ -223,3 +224,101 @@ def test_backtest_dependency_resolver_and_candidate_mask_materialize_ma20_bias()
     mask_hist = service._build_candidate_filter_mask(panel, s_hist, {})
     assert int(mask_hist.sum()) == 5
     assert panel.filter(mask_hist)["symbol"].unique().to_list() == ["000001.SZ"]
+
+
+def test_materialize_available_ma_bias_handles_zero_null_and_preserves_existing() -> None:
+    frame = pl.DataFrame({
+        "symbol": ["000001.SZ", "000002.SZ", "000003.SZ"],
+        "date": [date(2026, 1, 5)] * 3,
+        "close": [11.0, 10.0, 10.0],
+        "ma20": [10.0, 0.0, None],
+        "ema20": [10.0, float("nan"), 10.0],
+        "ma5_bias": [0.99, 0.99, 0.99],
+        "ma5": [10.0, 10.0, 10.0],
+    })
+    out, added = materialize_available_ma_bias(frame)
+    assert "ma20_bias" in added and "ema20_bias" in added
+    assert "ma5_bias" not in added  # 已有列不覆盖
+    assert out["ma5_bias"].to_list() == [0.99, 0.99, 0.99]
+    assert abs(out["ma20_bias"][0] - 0.10) < 1e-9
+    assert out["ma20_bias"][1] is None  # 0 均线安全置 null，无除零
+    assert out["ma20_bias"][2] is None
+    assert out["ema20_bias"][1] is None  # NaN 均线安全置 null
+
+
+def test_dynamic_ma_bias_column_name_in_engine_backtest_and_trade_marks(tmp_path: Path) -> None:
+    strat_dir = tmp_path / "ai"
+    _write_strategy(
+        strat_dir,
+        "ai_dyn_expr.py",
+        '''
+import polars as pl
+META = {
+    "id": "ai_dyn_expr",
+    "name": "dyn expr",
+    "asset_types": ["stock"],
+    "timeframes": ["1d"],
+    "params": [],
+    "scoring": {"change_pct": 1.0},
+    "order_by": "score",
+    "descending": True,
+}
+EXECUTION_BACKEND = "polars_expr"
+def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
+    col_name = "ma20" + "_bias"
+    return pl.col(col_name) > 0.05
+''',
+    )
+    _write_strategy(
+        strat_dir,
+        "ai_dyn_hist.py",
+        '''
+import polars as pl
+META = {
+    "id": "ai_dyn_hist",
+    "name": "dyn hist",
+    "asset_types": ["stock"],
+    "timeframes": ["1d"],
+    "params": [],
+    "scoring": {"change_pct": 1.0},
+    "order_by": "score",
+    "descending": True,
+}
+EXECUTION_BACKEND = "python_history_legacy"
+def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
+    col_name = "ma20" + "_bias"
+    return df.filter(pl.col(col_name) > 0.05)
+''',
+    )
+
+    engine = StrategyEngine(strategy_dirs=[strat_dir])
+    panel = _make_daily_panel()
+    as_of = panel["date"].max()
+    current = panel.filter(pl.col("date") == as_of)
+    service = StrategyBacktestService(SimpleNamespace(), engine)
+
+    for sid in ("ai_dyn_expr", "ai_dyn_hist"):
+        res = engine.run(
+            sid,
+            StrategyDataContext(
+                as_of=as_of,
+                asset_type="stock",
+                timeframe="1d",
+                current=current,
+                history=panel,
+            ),
+        )
+        assert [r["symbol"] for r in res.rows] == ["000001.SZ"]
+        assert "ma20_bias" not in res.rows[0]
+
+        defn = engine.get(sid)
+        mask = service._build_candidate_filter_mask(panel, defn, {})
+        assert int(mask.sum()) == 5
+
+        dates_hit, entry_hit, _, _, _ = trade_marks._python_masks(defn, panel, "000001.SZ", {})
+        assert len(dates_hit) == 5
+        assert entry_hit == [True] * 5
+
+        dates_miss, entry_miss, _, _, _ = trade_marks._python_masks(defn, panel, "600000.SH", {})
+        assert len(dates_miss) == 5
+        assert entry_miss == [False] * 5

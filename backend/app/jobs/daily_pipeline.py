@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections.abc import Callable
 from datetime import date, datetime, time as dt_time, timedelta
@@ -200,6 +201,19 @@ def _prune_stale_price_partitions(
     return pruned
 
 
+_URL_CRED_RE = re.compile(r"(https?://)([^/\s@]+)@")
+_SECRET_KV_RE = re.compile(
+    r"((?:api_?key|token|secret|password)\s*[=:]\s*)[^\s&;,]+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_stage_error(text: str) -> str:
+    """脱敏阶段报错中的 URL 凭证与常见密钥参数，保留完整阶段诊断信息。"""
+    cleaned = _URL_CRED_RE.sub(r"\1***@", str(text))
+    return _SECRET_KV_RE.sub(r"\1***", cleaned)
+
+
 class PipelineStageError(RuntimeError):
     """管道有阶段软失败(数据可能陈旧)时抛出, 让上层 job_store 把任务标记为 failed。
 
@@ -213,6 +227,12 @@ class PipelineStageError(RuntimeError):
         self.instrument_error = instrument_error
         self.failed_stage = "sync_instruments" if instrument_error else None
         super().__init__("盘后管道部分阶段失败: " + "; ".join(errors))
+
+    def sanitized_message(self) -> str:
+        sanitized = [_sanitize_stage_error(err) for err in self.errors if err]
+        if not sanitized:
+            return _sanitize_stage_error(self.instrument_error or str(self))
+        return "盘后管道部分阶段失败: " + "; ".join(sanitized)
 
 
 def _noop(stage: str, pct: int, msg: str, **kwargs) -> None:  # noqa: ARG001
@@ -1484,11 +1504,11 @@ def _run_tracked(fn, job_label: str) -> bool:
         logger.warning("scheduled %s failed: %s", job_label, exc)
         job_store.fail(job_id, str(exc))
     except PipelineStageError as exc:
-        # 仅透传已脱敏的名单提示，其他阶段可能含第三方原始异常。
+        # 保留全部阶段错误（与手动 /api/pipeline/run 一致），并脱敏潜在凭证片段。
         logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
         job_store.fail(
             job_id,
-            exc.instrument_error or f"scheduled {job_label} failed",
+            exc.sanitized_message() or f"scheduled {job_label} failed",
             stage=exc.failed_stage,
         )
     except Exception:

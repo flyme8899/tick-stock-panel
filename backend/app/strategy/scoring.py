@@ -1,10 +1,7 @@
 """策略评分字段解析。"""
 from __future__ import annotations
 
-import ast
-import inspect
-import textwrap
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 import polars as pl
@@ -35,23 +32,23 @@ MA_BIAS_FACTORS: frozenset[str] = frozenset(
 _ROLLING_SCORING_WARMUP: dict[str, int] = dict(_registry_scoring_warmups())
 
 
-def infer_ma_bias_references(fn: Callable[..., Any] | None) -> frozenset[str]:
-    """从策略函数源码中静态识别引用的均线乖离率列名（fail-open，无法读取源码时返回空集）。"""
-    if fn is None:
-        return frozenset()
-    try:
-        source = textwrap.dedent(inspect.getsource(fn))
-        tree = ast.parse(source)
-    except (OSError, TypeError, SyntaxError):
-        return frozenset()
-    refs = {
-        node.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and node.value in MA_BIAS_FACTORS
-    }
-    return frozenset(refs)
+def materialize_available_ma_bias(frame: pl.DataFrame) -> tuple[pl.DataFrame, list[str]]:
+    """按基础依赖列（close 及对应 ma*/ema*）是否齐全，按需物化缺失的 MA_BIAS_FACTORS 列。
+
+    已有列不覆盖；0/null/NaN 均线经 _relative/_ratio 安全置 null，无除零风险。
+    返回 (物化后的 DataFrame, 本次新增的临时列名列表)。
+    """
+    existing = set(frame.columns)
+    missing = sorted(
+        name
+        for name in MA_BIAS_FACTORS
+        if name not in existing
+        and (deps := VIRTUAL_SCORING_DEPENDENCIES.get(name)) is not None
+        and deps.issubset(existing)
+    )
+    if not missing:
+        return frame, []
+    return materialize_scoring_columns(frame, missing), missing
 
 
 def effective_scoring(

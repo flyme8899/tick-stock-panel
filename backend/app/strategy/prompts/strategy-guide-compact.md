@@ -143,7 +143,7 @@ anchor_date = _date.fromisoformat(anchor_raw) if isinstance(anchor_raw, str) els
 
 动量与波动：`momentum_5d`, `momentum_10d`, `momentum_20d`, `momentum_30d`, `momentum_60d`, `annual_vol_20d`, `high_60d`, `low_60d`
 
-虚拟评分：`ma20_bias = close / ma20 - 1`（内存计算；评分/筛选可用）。
+虚拟评分：`ma20_bias = close / ma20 - 1`（内存按需计算；评分与筛选均可直接用，均线缺失/<=0置 null）。
 
 涨跌停：`consecutive_limit_ups`, `consecutive_limit_downs`
 

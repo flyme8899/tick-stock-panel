@@ -39,6 +39,9 @@ def test_validate_change_params_blocks_percent_values_on_ratio_param() -> None:
     with pytest.raises(ValueError, match="按小数填写"):
         validate_change_params(meta, {"change_pct_min": True})
 
+    with pytest.raises(ValueError, match="按小数填写"):
+        validate_change_params(meta, {"change_pct_min": 10**400})
+
     pct_meta = {
         "params": [
             {"id": "change_pct_min", "label": "涨幅下限（%）", "default": 3.0},
@@ -136,6 +139,12 @@ def test_api_validate_change_param_overrides_returns_400() -> None:
     with pytest.raises(HTTPException) as exc_info:
         strategy_api._validate_change_param_overrides(strategy, {"params": {"change_pct_min": 5.0}})
     assert exc_info.value.status_code == 400
+
+    with pytest.raises(HTTPException) as huge_exc:
+        strategy_api._validate_change_param_overrides(
+            strategy, {"params": {"change_pct_min": 10**400}},
+        )
+    assert huge_exc.value.status_code == 400
 
 
 def test_all_builtin_strategies_pass_field_unit_validation() -> None:

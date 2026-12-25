@@ -220,7 +220,7 @@ REQUIRED_FEATURES = {"ma20", "momentum_20d", "vol_ratio_5d"}
 
 | 列名 | 说明 |
 |------|------|
-| ma20_bias | `close / ma20 - 1`，仅在内存中计算。评分可直接使用，日线筛选建议用 `pl.col("close") / pl.col("ma20") - 1`，排除均线为空或非正的行 |
+| ma20_bias | `close / ma20 - 1`，仅在内存中按需计算。评分与筛选（`filter`/`filter_history`/`order_by`）均可直接使用，均线缺失或非正时自动置 null |
 
 ### 涨跌停
 

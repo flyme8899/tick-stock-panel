@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import suppress
 
 from tickflow import AsyncTickFlow, TickFlow
 
@@ -114,12 +115,17 @@ def get_paid_realtime_client() -> TickFlow | None:
 
 
 def reset_clients() -> None:
-    """Key 变化后调用 — 让下一次 get_client() 拿新实例。"""
+    """Key 变化后调用 — 关闭旧单次尝试客户端并清空单例，让下一次拿新实例。"""
     global _sync_client, _single_attempt_client, _async_client, _paid_realtime_client
+    old_single = _single_attempt_client
     _sync_client = None
     _single_attempt_client = None
     _async_client = None
     _paid_realtime_client = None
+    close = getattr(old_single, "close", None)
+    if callable(close):
+        with suppress(Exception):
+            close()
 
 
 def current_mode() -> str:

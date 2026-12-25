@@ -27,7 +27,7 @@ from app.strategy.scoring import (
     SCORING_DIRECTION_LOW,
     effective_scoring,
     effective_scoring_directions,
-    infer_ma_bias_references,
+    materialize_available_ma_bias,
     materialize_scoring_columns,
     scoring_dependencies,
     scoring_value_expr,
@@ -957,9 +957,7 @@ class StrategyEngine:
         scoring = effective_scoring(s.meta.get("scoring"), overrides)
         scoring_directions = effective_scoring_directions(overrides)
         extra_bias = MA_BIAS_FACTORS.intersection(
-            s.required_features
-            | {str(s.meta.get("order_by") or "")}
-            | infer_ma_bias_references(s.filter_history_fn)
+            s.required_features | {str(s.meta.get("order_by") or "")}
         )
         current, history = self._materialize_scoring_frames(
             context.current,
@@ -1042,7 +1040,10 @@ class StrategyEngine:
                     "盘中信号仅可用于分钟策略(timeframes=['1m']), 日线策略不支持: "
                     + ", ".join(sorted(missing_csgi))
                 )
-            df = s.filter_history_fn(df, params)
+            eval_df, temp_bias = materialize_available_ma_bias(df)
+            df = s.filter_history_fn(eval_df, params)
+            if temp_bias:
+                df = df.drop(temp_bias, strict=False)
             if "date" in df.columns:
                 df = df.filter(pl.col("date") == as_of)
         else:
@@ -1737,16 +1738,12 @@ class StrategyEngine:
         filter_fn: Callable[[pl.DataFrame, dict], pl.Expr],
         params: dict,
     ) -> pl.DataFrame:
-        expr = filter_fn(df, params)
-        if isinstance(expr, pl.Expr):
-            missing = {
-                name
-                for name in expr.meta.root_names()
-                if name in MA_BIAS_FACTORS and name not in df.columns
-            }
-            if missing:
-                return materialize_scoring_columns(df, missing).filter(expr).drop(missing)
-        return df.filter(expr)
+        eval_df, temp_bias = materialize_available_ma_bias(df)
+        expr = filter_fn(eval_df, params)
+        filtered = eval_df.filter(expr)
+        if temp_bias:
+            filtered = filtered.drop(temp_bias, strict=False)
+        return filtered
 
     @staticmethod
     def _apply_basic_filter(df: pl.DataFrame, bf: dict) -> pl.DataFrame:

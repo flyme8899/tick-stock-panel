@@ -40,7 +40,7 @@ def validate_change_params(meta: dict, values: dict) -> None:
         else:
             try:
                 valid = math.isfinite(float(value)) and abs(float(value)) < 1
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 valid = False
         if not valid:
             raise ValueError(

@@ -61,7 +61,7 @@ from app.strategy.scoring import (
     SCORING_DIRECTION_LOW,
     effective_scoring,
     effective_scoring_directions,
-    infer_ma_bias_references,
+    materialize_available_ma_bias,
     materialize_scoring_columns,
     scoring_dependencies,
     scoring_value_expr,
@@ -194,9 +194,7 @@ class StrategyDependencyResolver:
         required_features.update(_basic_filter_dependencies(basic_filter))
         filter_features, filter_resolved = _filter_dependencies(strategy, params)
         required_features.update(filter_features)
-        bias_fields = MA_BIAS_FACTORS.intersection(
-            required_features | infer_ma_bias_references(strategy.filter_history_fn)
-        )
+        bias_fields = MA_BIAS_FACTORS.intersection(required_features)
         if bias_fields:
             required_features.update(factor_dependencies(bias_fields))
         embedded_signals = {
@@ -219,6 +217,7 @@ class StrategyDependencyResolver:
             required_features.update(INDICATOR_COLUMNS)
             required_signals.update(signal_dependencies)
             required_signals.update(LIMIT_SIGNAL_OUTPUTS)
+            bias_fields = bias_fields | MA_BIAS_FACTORS
 
         unknown_signals = required_signals - set(signal_dependencies) - set(LIMIT_SIGNAL_OUTPUTS)
         if unknown_signals:
@@ -1700,24 +1699,9 @@ class StrategyBacktestService:
         else:
             if panel is None or formal_range is None:
                 return _err("非矩阵策略不能使用共享基础矩阵")
-            # 与选股一致，允许策略在过滤阶段直接读取均线乖离率。
-            # 仅提前算逐行因子，归一化评分仍只在筛选通过的候选集上进行。
-            scoring_cfg = effective_scoring(s.meta.get("scoring"), overrides)
-            bias_candidates = (
-                set(feature_plan.intermediate_columns)
-                | (
-                    MA_BIAS_FACTORS
-                    & (
-                        s.required_features
-                        | {name for name, weight in scoring_cfg.items() if weight}
-                        | {str(s.meta.get("order_by") or "")}
-                        | infer_ma_bias_references(s.filter_history_fn)
-                    )
-                )
-            )
-            temporary_bias = sorted(bias_candidates.difference(panel.columns))
-            if temporary_bias:
-                panel = materialize_scoring_columns(panel, temporary_bias)
+            # 与选股一致，按基础依赖列（close 及对应 ma*/ema*）齐全度提前物化缺失的
+            # MA_BIAS_FACTORS 列；已有列不覆盖，归一化评分仍只在筛选通过的候选集上进行。
+            panel, temporary_bias = materialize_available_ma_bias(panel)
             # basic_filter 只影响买入候选，不能删除持仓估值和卖出所需行情。
             basic_mask = pl.Series("_basic", [True] * len(panel), dtype=pl.Boolean)
             if basic_filter and basic_filter.get("enabled", True):
@@ -2459,15 +2443,7 @@ class StrategyBacktestService:
         # 优先: filter_history_fn 策略 (涨停/反包等多日形态, 与选股路径共用同一逻辑)
         if s.filter_history_fn:
             try:
-                history_bias = (
-                    MA_BIAS_FACTORS
-                    & (s.required_features | infer_ma_bias_references(s.filter_history_fn))
-                ).difference(panel.columns)
-                eval_panel = (
-                    materialize_scoring_columns(panel, sorted(history_bias))
-                    if history_bias
-                    else panel
-                )
+                eval_panel, _ = materialize_available_ma_bias(panel)
                 hit_df = s.filter_history_fn(eval_panel, params)
                 if hit_df is None or hit_df.is_empty():
                     return false_mask
@@ -2492,22 +2468,9 @@ class StrategyBacktestService:
         # 策略 filter_fn: 候选层 (filter_history 不可用或失败时)
         if s.filter_fn:
             try:
-                expr = s.filter_fn(panel, params)
+                eval_panel, _ = materialize_available_ma_bias(panel)
+                expr = s.filter_fn(eval_panel, params)
                 if expr is not None:
-                    missing_bias = (
-                        {
-                            name
-                            for name in expr.meta.root_names()
-                            if name in MA_BIAS_FACTORS and name not in panel.columns
-                        }
-                        if isinstance(expr, pl.Expr)
-                        else set()
-                    )
-                    eval_panel = (
-                        materialize_scoring_columns(panel, sorted(missing_bias))
-                        if missing_bias
-                        else panel
-                    )
                     result = eval_panel.select(expr.alias("_candidate_filter"))
                     if not result.is_empty():
                         return result["_candidate_filter"].fill_null(False).cast(pl.Boolean)

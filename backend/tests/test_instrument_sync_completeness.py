@@ -12,6 +12,7 @@ import pytest
 
 from app.jobs import daily_pipeline
 from app.services import instrument_sync, pipeline_jobs, preferences
+from app.tickflow import client as tf_client
 
 SYMBOLS = {
     "SH": ["600312.SH"],
@@ -194,28 +195,62 @@ def test_shrink_guard_blocks_abrupt_truncation_of_large_existing_table(
     assert target.read_bytes() == before
 
 
-def test_custom_provider_incomplete_snapshot_refuses_overwrite(
-    tmp_path: Path, monkeypatch,
+def test_custom_provider_failure_falls_back_to_tickflow_and_writes(
+    tmp_path: Path, tickflow_markets, monkeypatch,
 ) -> None:
+    _, calls = tickflow_markets
+    target = _seed(tmp_path)
+    custom_attempts = 0
+
+    def failing_custom():
+        nonlocal custom_attempts
+        custom_attempts += 1
+        # 模拟自定义源 3 次均缺北交所
+        return [{"symbol": "600000.SH"}, {"symbol": "000001.SZ"}, {"symbol": "300750.SZ"}]
+
+    monkeypatch.setattr(instrument_sync, "_custom_instrument_fetcher", lambda: failing_custom)
+
+    count = instrument_sync.sync_instruments(tmp_path)
+    assert custom_attempts == 3
+    assert calls == {"SH": 1, "SZ": 1, "BJ": 1}
+    assert count == len(ALL_SYMBOLS)
+    df = pl.read_parquet(target)
+    assert df["symbol"].to_list() == ALL_SYMBOLS
+    assert df["name"].to_list() == ["新名称"] * len(ALL_SYMBOLS)
+
+
+def test_custom_provider_and_tickflow_both_fail_refuses_overwrite(
+    tmp_path: Path, tickflow_markets, monkeypatch,
+) -> None:
+    replies, calls = tickflow_markets
+    replies["BJ"] = [[], [], []]
     target = _seed(tmp_path)
     before = target.read_bytes()
-    attempts = 0
+    custom_attempts = 0
 
     def partial_custom():
-        nonlocal attempts
-        attempts += 1
-        # 模拟 stocksdk 或自定义源缺失北交所
+        nonlocal custom_attempts
+        custom_attempts += 1
         return [{"symbol": "600000.SH"}, {"symbol": "000001.SZ"}, {"symbol": "300750.SZ"}]
 
     monkeypatch.setattr(instrument_sync, "_custom_instrument_fetcher", lambda: partial_custom)
-    monkeypatch.setattr(instrument_sync, "sleep", Mock())
 
-    with pytest.raises(instrument_sync.InstrumentSyncError, match="BJ") as exc_info:
+    with pytest.raises(instrument_sync.InstrumentSyncError, match="回退 TickFlow 亦失败") as exc_info:
         instrument_sync.sync_instruments(tmp_path)
 
-    assert attempts == 3
+    assert custom_attempts == 3
+    assert calls == {"SH": 1, "SZ": 1, "BJ": 3}
     assert exc_info.value.can_reuse is True
     assert target.read_bytes() == before
+
+
+def test_reset_clients_closes_single_attempt_client(monkeypatch) -> None:
+    fake = Mock()
+    monkeypatch.setattr(tf_client, "_single_attempt_client", fake)
+    tf_client.reset_clients()
+    fake.close.assert_called_once()
+    assert tf_client._single_attempt_client is None
+    assert not hasattr(instrument_sync, "_can_reuse")
 
 
 def test_daily_pipeline_blocks_when_instrument_sync_cannot_reuse(
@@ -238,7 +273,7 @@ def test_daily_pipeline_blocks_when_instrument_sync_cannot_reuse(
     resolve_called.assert_not_called()
 
 
-def test_daily_pipeline_run_tracked_records_failed_stage_on_reusable_instrument_error(
+def test_daily_pipeline_run_tracked_preserves_all_stage_errors_and_redacts_secrets(
     monkeypatch,
 ) -> None:
     store = pipeline_jobs.JobStore()
@@ -248,8 +283,9 @@ def test_daily_pipeline_run_tracked_records_failed_stage_on_reusable_instrument_
     monkeypatch.setattr(pipeline_jobs, "run_with_capacity", lambda _jid, fn: fn())
 
     def failing_pipeline(on_progress=None):
-        msg = "股票名单同步失败，缺少北交所（BJ）数据。已保留原名单。"
-        raise daily_pipeline.PipelineStageError([msg], instrument_error=msg)
+        inst_msg = "股票名单同步失败，缺少北交所（BJ）数据。已保留原名单。"
+        other_msg = "compute_regime: https://user:topsecret@api.invalid/x?token=abc123 failed"
+        raise daily_pipeline.PipelineStageError([inst_msg, other_msg], instrument_error=inst_msg)
 
     ok = daily_pipeline._run_tracked(failing_pipeline, "daily_pipeline")
     assert ok is False
@@ -257,4 +293,8 @@ def test_daily_pipeline_run_tracked_records_failed_stage_on_reusable_instrument_
     assert recent
     assert recent[0]["status"] == "failed"
     assert recent[0]["stage"] == "sync_instruments"
-    assert "已保留原名单" in (recent[0]["error"] or "")
+    err = recent[0]["error"] or ""
+    assert "已保留原名单" in err
+    assert "compute_regime:" in err
+    assert "topsecret" not in err
+    assert "abc123" not in err
