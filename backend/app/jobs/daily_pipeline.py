@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from collections.abc import Callable
 from datetime import date, datetime, time as dt_time, timedelta
@@ -28,6 +27,7 @@ from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import index_sync, instrument_sync, kline_sync
 from app.services.data_status_cache import invalidate_data_cache
+from app.services.pipeline_jobs import sanitize_stage_error
 from app.services import preferences as _prefs
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.pools import DEMO_SYMBOLS, FULL_MARKET_POOL_MIN_SIZE, get_pool
@@ -199,73 +199,6 @@ def _prune_stale_price_partitions(
             shutil.rmtree(enriched_dir / f"date={ds}", ignore_errors=True)
             pruned.append(ds)
     return pruned
-
-
-_URI_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s]+)@")
-_AUTH_HEADER_RE = re.compile(
-    r"""((?:["']?)authorization(?:["']?)\s*[:=]\s*(?:["']?)\s*(?:(?:bearer|basic|token)\s+)?)([^"'\s&,;}\]]+)""",
-    re.IGNORECASE,
-)
-_QUOTED_SECRET_KV_RE = re.compile(
-    r"""(["'](?:[a-z0-9_-]*[-_])?(?:api[-_]?key|secret(?:[-_]?key)?|token|pass(?:word|wd)?|private[-_]?key)["']\s*[:=]\s*)(?:(["'])(?:\\.|[^\\])*?\2|([^"'\s&,;}\]]+))""",
-    re.IGNORECASE,
-)
-_UNQUOTED_SECRET_KV_RE = re.compile(
-    r"""((?<![A-Za-z0-9_-])(?:(?:[a-z0-9]+[-_])?(?:api[-_]?key|secret(?:[-_]?key)?|pass(?:word|wd)|private[-_]?key)|(?:[a-z0-9]+[-_])token)\s*[:=]\s*)(?:(["'])(?:\\.|[^\\])*?\2|([^"'\s&,;}\]]+))""",
-    re.IGNORECASE,
-)
-_BARE_TOKEN_EQ_RE = re.compile(
-    r"""((?<![A-Za-z0-9_-])token\s*=\s*)(?:(["'])(?:\\.|[^\\])*?\2|([^"'\s&,;}\]]+))""",
-    re.IGNORECASE,
-)
-_BARE_TOKEN_COLON_RE = re.compile(
-    r"""(?P<prefix>(?P<prev>[A-Za-z_]+)?(?:\s+|^|[,{;(])token\s*:\s*)(?:(?P<quote>["'])(?P<qval>(?:\\.|[^\\])*?)(?P=quote)|(?P<val>[^"'\s&,;}\]]+))""",
-    re.IGNORECASE,
-)
-_PARSE_TOKEN_PRECEDERS = frozenset({
-    "unexpected",
-    "invalid",
-    "expected",
-    "unknown",
-    "illegal",
-    "missing",
-    "near",
-    "bad",
-    "extra",
-    "trailing",
-    "unrecognized",
-})
-
-
-def _mask_kv_match(match: re.Match[str]) -> str:
-    quote = match.group(2)
-    if quote:
-        return f"{match.group(1)}{quote}***{quote}"
-    return f"{match.group(1)}***"
-
-
-def _mask_bare_token_colon(match: re.Match[str]) -> str:
-    prev = (match.group("prev") or "").lower()
-    if prev in _PARSE_TOKEN_PRECEDERS:
-        return match.group(0)
-    quote = match.group("quote")
-    raw_val = match.group("qval") if quote else (match.group("val") or "")
-    # 避免误伤语法报错中的单字符/短符号片段（如 token: '<'）
-    if len(raw_val) <= 2 and not raw_val.isalnum():
-        return match.group(0)
-    if quote:
-        return f"{match.group('prefix')}{quote}***{quote}"
-    return f"{match.group('prefix')}***"
-
-
-def sanitize_stage_error(text: str) -> str:
-    """脱敏阶段报错中的 URI 凭据、Authorization 头与常见密钥键值，保留正常诊断与中文报错。"""
-    cleaned = _URI_CRED_RE.sub(r"\1***@", str(text))
-    cleaned = _AUTH_HEADER_RE.sub(r"\1***", cleaned)
-    cleaned = _QUOTED_SECRET_KV_RE.sub(_mask_kv_match, cleaned)
-    cleaned = _UNQUOTED_SECRET_KV_RE.sub(_mask_kv_match, cleaned)
-    cleaned = _BARE_TOKEN_EQ_RE.sub(_mask_kv_match, cleaned)
-    return _BARE_TOKEN_COLON_RE.sub(_mask_bare_token_colon, cleaned)
 
 
 _sanitize_stage_error = sanitize_stage_error
@@ -1101,9 +1034,10 @@ def run_now(
                 + (f", ETF复权 {etf_adj_symbols} 只" if etf_adj_symbols else ""),
             )
         except Exception as e:  # noqa: BLE001
-            logger.warning("sync_index/etf failed: %s", e)
-            emit("sync_index", 89, f"指数/ETF同步失败:{e}")
-            stage_errors.append(f"index/etf sync: {e}")
+            safe_err = sanitize_stage_error(str(e))
+            logger.warning("sync_index/etf failed: %s", safe_err)
+            emit("sync_index", 89, f"指数/ETF同步失败:{safe_err}")
+            stage_errors.append(f"index/etf sync: {safe_err}")
     else:
         skipped.append("sync_index")
 

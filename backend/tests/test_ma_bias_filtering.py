@@ -457,8 +457,8 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 def test_filter_fn_checking_df_columns_for_ma20_bias_is_resolved() -> None:
     def _cond_filter(df: pl.DataFrame, params: dict) -> pl.Expr:
-        if "ma20_bias" in df.columns:
-            return pl.col("ma20_bias") > 0.05
+        if "ma20_bias" in df.columns and "amount" in df.columns:
+            return (pl.col("ma20_bias") > 0.05) & (pl.col("amount") > 1e7)
         return pl.lit(False)
 
     s = StrategyDef(
@@ -474,6 +474,42 @@ def test_filter_fn_checking_df_columns_for_ma20_bias_is_resolved() -> None:
         filter_fn=_cond_filter,
         filter_history_fn=None,
         required_features=frozenset(),
+        lookback_days=1,
+        source="ai",
+        file_path=None,
+        execution_backend="polars_expr",
+    )
+    plan = StrategyDependencyResolver().resolve(
+        s,
+        params={},
+        basic_filter={},
+        entry_signals=[],
+        exit_signals=[],
+    )
+    assert "ma20_bias" in plan.intermediate_columns
+    assert "ma20" in plan.indicator_columns
+    assert "amount" in plan.base_columns
+
+
+def test_filter_fn_exception_fallback_keeps_ma_bias_dependencies() -> None:
+    def _failing_probe_filter(df: pl.DataFrame, params: dict) -> pl.Expr:
+        if df.is_empty():
+            raise RuntimeError("probe frame is empty")
+        return pl.col("ma20_bias") > 0.05
+
+    s = StrategyDef(
+        meta={"id": "ai_err_probe", "scoring": {"change_pct": 1.0}},
+        basic_filter={},
+        entry_signals=[],
+        exit_signals=[],
+        stop_loss=None,
+        trailing_stop=None,
+        trailing_take_profit_activate=None,
+        trailing_take_profit_drawdown=None,
+        max_hold_days=None,
+        filter_fn=_failing_probe_filter,
+        filter_history_fn=None,
+        required_features=frozenset({"volume"}),
         lookback_days=1,
         source="ai",
         file_path=None,

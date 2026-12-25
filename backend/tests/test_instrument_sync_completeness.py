@@ -303,41 +303,146 @@ def test_daily_pipeline_run_tracked_preserves_all_stage_errors_and_redacts_secre
 def test_sanitize_stage_error_covers_all_credential_formats_without_false_positives() -> None:
     fn = daily_pipeline.sanitize_stage_error
 
-    # (a) JSON / 引号键值
-    quoted = '{"api_key": "sk-live-999", \'secret_key\': \'sec-888\', "token": "tok-777"}'
+    # (a) JSON / 引号键值（含驼峰）
+    quoted = '{"api_key": "sk-live-999", \'secret_key\': \'sec-888\', "token": "tok-777", "accessToken": "ctok-666"}'
     out_quoted = fn(quoted)
-    assert "sk-live-999" not in out_quoted
-    assert "sec-888" not in out_quoted
-    assert "tok-777" not in out_quoted
+    for secret in ("sk-live-999", "sec-888", "tok-777", "ctok-666"):
+        assert secret not in out_quoted
     assert '"api_key": "***"' in out_quoted
     assert "'secret_key': '***'" in out_quoted
     assert '"token": "***"' in out_quoted
+    assert '"accessToken": "***"' in out_quoted
 
-    # (b) 常见键名变体与连字符
-    kv = "api-key=ak1 secret_key=sk2 passwd=pw3 password=pw4 authorization=auth5 access-token=at6"
+    # (b) 常见键名变体、多段前缀、驼峰、连字符与截断未闭合引号（5 类 P2-1 全覆盖）
+    kv = (
+        "api-key=ak1 secret_key=sk2 passwd=pw3 password=pw4 authorization=auth5 "
+        "x-access-token: xat6 MY_TICKFLOW_API_KEY=mtk7 my_app_api_key=mak8 "
+        "accessToken=at9 refreshToken=rt10 authToken=au11 sessionToken=st12 "
+        "access_key=ack13 client_secret=cs14 pwd=p15 pass=p16 "
+        'invalid token: inv17 unknown token: unk18 bad token: bad19 api_key="trunc20'
+    )
     out_kv = fn(kv)
-    for secret in ("ak1", "sk2", "pw3", "pw4", "auth5", "at6"):
-        assert secret not in out_kv
+    for secret in (
+        "ak1", "sk2", "pw3", "pw4", "auth5",
+        "xat6", "mtk7", "mak8",
+        "at9", "rt10", "au11", "st12",
+        "ack13", "cs14", "p15", "p16",
+        "inv17", "unk18", "bad19", "trunc20",
+    ):
+        assert secret not in out_kv, f"leaked {secret} in: {out_kv}"
+    assert 'api_key="***' in out_kv
 
-    # (c) Authorization: Bearer（大小写不敏感）
-    bearer = "HTTP 401 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; authorization: bearer lowtok"
+    # (c) Authorization: Bearer/Basic/Digest/ApiKey（大小写不敏感）+ 独立 Bearer
+    bearer = (
+        "HTTP 401 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; "
+        "authorization: bearer lowtok; "
+        "Authorization: Digest digsecret; "
+        "Authorization: ApiKey keysecret; "
+        "header failed Bearer standalone_tok_999"
+    )
     out_bearer = fn(bearer)
-    assert "eyJhbGciOiJIUzI1NiJ9" not in out_bearer
-    assert "lowtok" not in out_bearer
+    for secret in ("eyJhbGciOiJIUzI1NiJ9", "lowtok", "digsecret", "keysecret", "standalone_tok_999"):
+        assert secret not in out_bearer
     assert "Authorization: Bearer ***" in out_bearer
+    assert "Authorization: Digest ***" in out_bearer
+    assert "Authorization: ApiKey ***" in out_bearer
+    assert "Bearer ***" in out_bearer
 
-    # (d) 非 http(s) 协议 URI 凭据，含密码内含 @ 直到最后一个 @
+    # (d) 非 http(s) 协议 URI 凭据，含密码内含 @ 直到最后一个 @；不误伤 query/fragment 中的 @
     uris = "postgres://user:p@ss:w0rd@db.internal:5432/app redis://:r3d@pw@127.0.0.1:6379/0"
     out_uris = fn(uris)
     assert "p@ss" not in out_uris and "w0rd" not in out_uris and "r3d@pw" not in out_uris
     assert "postgres://***@db.internal:5432/app" in out_uris
     assert "redis://***@127.0.0.1:6379/0" in out_uris
 
+    safe_query_url = "GET https://a.com?email=foo@bar.com and https://a.com/x#email=foo@bar.com"
+    assert fn(safe_query_url) == safe_query_url
+
     # 不误伤常见解析报错与正常中文报错
     parse_err = "JSONDecodeError: Unexpected token: '<' at line 1"
     assert fn(parse_err) == parse_err
     cn_err = "股票名单同步失败，缺少北交所（BJ）数据。已保留原名单。"
     assert fn(cn_err) == cn_err
+
+
+def test_sanitize_stage_error_linear_time_on_40k_adversarial_inputs() -> None:
+    import time
+
+    fn = pipeline_jobs.sanitize_stage_error
+    cases = [
+        ("pure_letters", "a" * 40_000),
+        ("underscored", "a_b_c_" * 6_667),
+        ("long_url_path", "https://example.com/" + "a" * 40_000),
+        ("long_url_no_at", "https://" + "a" * 40_000),
+    ]
+    for label, payload in cases:
+        t0 = time.perf_counter()
+        out = fn(payload)
+        elapsed = time.perf_counter() - t0
+        assert out == payload
+        assert elapsed < 0.2, f"{label} took {elapsed:.3f}s (>= 0.2s)"
+
+
+def test_job_store_progress_and_sync_index_emit_redact_log_messages(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    store = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
+    job_id, _ = store.create()
+    store.start(job_id)
+    store.progress(
+        job_id,
+        "sync_index",
+        89,
+        "指数/ETF同步失败: https://u:sec_pw@api.invalid/x?x-access-token=tok_leak Authorization: Bearer b_leak",
+    )
+    store.fail(job_id, 'failed with MY_TICKFLOW_API_KEY=key_leak api_key="trunc_leak')
+
+    job = store.get(job_id)
+    assert job is not None
+    log_msgs = " ".join(entry["msg"] for entry in job.get("log") or [])
+    for secret in ("sec_pw", "tok_leak", "b_leak"):
+        assert secret not in log_msgs
+    for secret in ("key_leak", "trunc_leak"):
+        assert secret not in (job.get("error") or "")
+
+    # 验证 daily_pipeline.run_now sync_index 异常时 emit 回调本身也已脱敏
+    emitted: list[str] = []
+    monkeypatch.setattr(daily_pipeline.instrument_sync, "sync_instruments", lambda *_a, **_k: 4)
+    monkeypatch.setattr(daily_pipeline, "_refresh_instruments_view", lambda *_a, **_k: None)
+    monkeypatch.setattr(daily_pipeline, "invalidate_data_cache", lambda *_a, **_k: None)
+    monkeypatch.setattr(daily_pipeline, "_resolve_universe", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        daily_pipeline.index_sync,
+        "sync_index_instruments",
+        Mock(side_effect=RuntimeError("boom https://admin:idx_secret@host.invalid/v1 Bearer idx_bearer")),
+    )
+    monkeypatch.setattr(daily_pipeline, "_run_compute_regime", lambda *_a, **_k: None, raising=False)
+
+    monkeypatch.setattr(daily_pipeline._prefs, "get_pipeline_pull_index", lambda: True)
+    monkeypatch.setattr(daily_pipeline._prefs, "get_pipeline_pull_etf", lambda: False)
+    capset = SimpleNamespace(has=lambda cap: cap.name == "KLINE_DAILY_BATCH")
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        latest_daily_date=lambda: None,
+        latest_enriched_date=lambda: None,
+        rebuild_views=lambda: None,
+        refresh_index_views=lambda: None,
+        get_daily_range=lambda *_a, **_k: pl.DataFrame(),
+        get_enriched_range=lambda *_a, **_k: pl.DataFrame(),
+    )
+    with pytest.raises(daily_pipeline.PipelineStageError) as exc_info:
+        daily_pipeline.run_now(
+            repo,
+            capset,
+            on_progress=lambda stage, _pct, msg, **_k: emitted.append(f"{stage}:{msg}"),
+        )
+
+    all_emitted = "\n".join(emitted)
+    assert "sync_index:" in all_emitted
+    assert "idx_secret" not in all_emitted
+    assert "idx_bearer" not in all_emitted
+    assert "idx_secret" not in exc_info.value.sanitized_message()
+    assert "idx_bearer" not in exc_info.value.sanitized_message()
 
 
 def test_manual_pipeline_api_sanitizes_failure_message(tmp_path: Path, monkeypatch) -> None:

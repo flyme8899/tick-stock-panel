@@ -489,21 +489,43 @@ def _normalize_signal_name(signal: str) -> str:
     return f"signal_{signal}"
 
 
+_FILTER_PROBE_DTYPES: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8,
+    "name": pl.Utf8,
+    "date": pl.Date,
+    "signal_limit_up": pl.Boolean,
+    "signal_limit_down": pl.Boolean,
+}
+_FILTER_PROBE_COLUMNS: tuple[str, ...] = tuple(
+    sorted(
+        MA_BIAS_FACTORS
+        | set(INDICATOR_COLUMNS)
+        | _EXECUTION_COLUMNS
+        | {"amount", "change_pct", "raw_close"}
+    )
+)
+
+
 def _filter_dependencies(strategy: StrategyDef, params: dict) -> tuple[set[str], bool]:
     if strategy.filter_history_fn:
         return set(strategy.required_features), bool(strategy.required_features)
     if not strategy.filter_fn:
         return set(), True
     try:
-        # 传入零行 MA_BIAS_FACTORS schema 探针，兼容 `if "ma20_bias" in df.columns` 等条件分支。
-        probe = pl.DataFrame(schema={name: pl.Float64 for name in sorted(MA_BIAS_FACTORS)})
+        # 传入覆盖 MA_BIAS/指标/执行列的零行探针，兼容 `if col in df.columns` 等条件分支。
+        probe = pl.DataFrame(
+            schema={
+                name: _FILTER_PROBE_DTYPES.get(name, pl.Float64)
+                for name in _FILTER_PROBE_COLUMNS
+            }
+        )
         expr = strategy.filter_fn(probe, params)
         if expr is None:
             return set(), True
         return set(expr.meta.root_names()), True
     except Exception as exc:
         logger.warning("strategy filter dependency resolution failed: %s", exc)
-        return set(strategy.required_features), bool(strategy.required_features)
+        return set(strategy.required_features) | set(MA_BIAS_FACTORS), bool(strategy.required_features)
 
 
 def _basic_filter_dependencies(config: dict) -> set[str]:
