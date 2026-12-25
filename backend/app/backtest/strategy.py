@@ -48,6 +48,7 @@ from app.backtest.minute_trigger import (
     unsupported_minute_exit_signals,
 )
 from app.config import settings
+from app.factors.registry import factor_dependencies
 from app.indicators.pipeline import (
     ENRICHED_STORAGE_COLS,
     INDICATOR_COLUMNS,
@@ -56,9 +57,11 @@ from app.indicators.pipeline import (
 )
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 from app.strategy.scoring import (
+    MA_BIAS_FACTORS,
     SCORING_DIRECTION_LOW,
     effective_scoring,
     effective_scoring_directions,
+    infer_ma_bias_references,
     materialize_scoring_columns,
     scoring_dependencies,
     scoring_value_expr,
@@ -191,6 +194,11 @@ class StrategyDependencyResolver:
         required_features.update(_basic_filter_dependencies(basic_filter))
         filter_features, filter_resolved = _filter_dependencies(strategy, params)
         required_features.update(filter_features)
+        bias_fields = MA_BIAS_FACTORS.intersection(
+            required_features | infer_ma_bias_references(strategy.filter_history_fn)
+        )
+        if bias_fields:
+            required_features.update(factor_dependencies(bias_fields))
         embedded_signals = {
             feature
             for feature in required_features
@@ -239,7 +247,7 @@ class StrategyDependencyResolver:
         )
         return ResolvedFeaturePlan(
             base_columns=base_columns,
-            intermediate_columns=frozenset(),
+            intermediate_columns=bias_fields,
             indicator_columns=indicator_columns,
             signal_columns=plan.required_signals,
             matrix_columns=frozenset(matrix_columns),
@@ -1692,6 +1700,24 @@ class StrategyBacktestService:
         else:
             if panel is None or formal_range is None:
                 return _err("非矩阵策略不能使用共享基础矩阵")
+            # 与选股一致，允许策略在过滤阶段直接读取均线乖离率。
+            # 仅提前算逐行因子，归一化评分仍只在筛选通过的候选集上进行。
+            scoring_cfg = effective_scoring(s.meta.get("scoring"), overrides)
+            bias_candidates = (
+                set(feature_plan.intermediate_columns)
+                | (
+                    MA_BIAS_FACTORS
+                    & (
+                        s.required_features
+                        | {name for name, weight in scoring_cfg.items() if weight}
+                        | {str(s.meta.get("order_by") or "")}
+                        | infer_ma_bias_references(s.filter_history_fn)
+                    )
+                )
+            )
+            temporary_bias = sorted(bias_candidates.difference(panel.columns))
+            if temporary_bias:
+                panel = materialize_scoring_columns(panel, temporary_bias)
             # basic_filter 只影响买入候选，不能删除持仓估值和卖出所需行情。
             basic_mask = pl.Series("_basic", [True] * len(panel), dtype=pl.Boolean)
             if basic_filter and basic_filter.get("enabled", True):
@@ -1709,6 +1735,8 @@ class StrategyBacktestService:
                 return _err(str(e))
             candidate_mask = basic_mask & candidate_filter_mask
             panel = self._apply_score(panel, s, overrides, universe_mask=candidate_mask, factor_snapshot=factor_snapshot)
+            if temporary_bias:
+                panel = panel.drop(temporary_bias, strict=False)
             formal_candidate_mask = candidate_mask & formal_range
             entry_mask = self._build_entry_mask_from_candidate(panel, candidate_mask, s, entry_signals)
             entry_mask = entry_mask & formal_range
@@ -2431,7 +2459,16 @@ class StrategyBacktestService:
         # 优先: filter_history_fn 策略 (涨停/反包等多日形态, 与选股路径共用同一逻辑)
         if s.filter_history_fn:
             try:
-                hit_df = s.filter_history_fn(panel, params)
+                history_bias = (
+                    MA_BIAS_FACTORS
+                    & (s.required_features | infer_ma_bias_references(s.filter_history_fn))
+                ).difference(panel.columns)
+                eval_panel = (
+                    materialize_scoring_columns(panel, sorted(history_bias))
+                    if history_bias
+                    else panel
+                )
+                hit_df = s.filter_history_fn(eval_panel, params)
                 if hit_df is None or hit_df.is_empty():
                     return false_mask
                 # 命中行 (symbol,date) → 转 panel 等长布尔 mask
@@ -2457,7 +2494,21 @@ class StrategyBacktestService:
             try:
                 expr = s.filter_fn(panel, params)
                 if expr is not None:
-                    result = panel.select(expr.alias("_candidate_filter"))
+                    missing_bias = (
+                        {
+                            name
+                            for name in expr.meta.root_names()
+                            if name in MA_BIAS_FACTORS and name not in panel.columns
+                        }
+                        if isinstance(expr, pl.Expr)
+                        else set()
+                    )
+                    eval_panel = (
+                        materialize_scoring_columns(panel, sorted(missing_bias))
+                        if missing_bias
+                        else panel
+                    )
+                    result = eval_panel.select(expr.alias("_candidate_filter"))
                     if not result.is_empty():
                         return result["_candidate_filter"].fill_null(False).cast(pl.Boolean)
             except Exception as e:

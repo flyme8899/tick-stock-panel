@@ -1,7 +1,10 @@
 """策略评分字段解析。"""
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+import ast
+import inspect
+import textwrap
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 import polars as pl
@@ -22,7 +25,33 @@ SCORING_DIRECTIONS = frozenset({SCORING_DIRECTION_HIGH, SCORING_DIRECTION_LOW})
 # 本常量为兼容别名, 键集合与历史版本逐项一致 (见 tests/test_factor_registry.py 快照测试)。
 VIRTUAL_SCORING_DEPENDENCIES: dict[str, frozenset[str]] = dict(_registry_virtual_dependencies())
 
+# 均线已由指标管线计算，乖离率只依赖同一行的值，可以在日截面筛选前按需计算。
+# 需要滚动窗口的评分因子不能在拆分或过滤后的截面上现算。
+MA_BIAS_FACTORS: frozenset[str] = frozenset(
+    name for name in VIRTUAL_SCORING_DEPENDENCIES
+    if name.startswith(("ma", "ema")) and name.endswith("_bias")
+)
+
 _ROLLING_SCORING_WARMUP: dict[str, int] = dict(_registry_scoring_warmups())
+
+
+def infer_ma_bias_references(fn: Callable[..., Any] | None) -> frozenset[str]:
+    """从策略函数源码中静态识别引用的均线乖离率列名（fail-open，无法读取源码时返回空集）。"""
+    if fn is None:
+        return frozenset()
+    try:
+        source = textwrap.dedent(inspect.getsource(fn))
+        tree = ast.parse(source)
+    except (OSError, TypeError, SyntaxError):
+        return frozenset()
+    refs = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value in MA_BIAS_FACTORS
+    }
+    return frozenset(refs)
 
 
 def effective_scoring(

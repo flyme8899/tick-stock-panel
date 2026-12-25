@@ -1,0 +1,260 @@
+"""三市名单完整性校验、按市退避重试、自定义源拦截与 daily_pipeline 联动测试。"""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import polars as pl
+import pytest
+
+from app.jobs import daily_pipeline
+from app.services import instrument_sync, pipeline_jobs, preferences
+
+SYMBOLS = {
+    "SH": ["600312.SH"],
+    "SZ": ["000001.SZ", "300996.SZ"],
+    "BJ": ["920001.BJ"],
+}
+ALL_SYMBOLS = [symbol for items in SYMBOLS.values() for symbol in items]
+
+
+def _seed(data_dir: Path, symbols: list[str] | None = None) -> Path:
+    target = data_dir / "instruments" / "instruments.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    items = ALL_SYMBOLS if symbols is None else symbols
+    pl.DataFrame([
+        {
+            "symbol": symbol,
+            "name": "旧名称",
+            "list_status": "L",
+            "total_shares": 1e9,
+            "float_shares": 5e8,
+            "as_of": date(2026, 12, 23),
+        }
+        for symbol in items
+    ]).write_parquet(target)
+    return target
+
+
+@pytest.fixture
+def tickflow_markets(monkeypatch):
+    calls: Counter[str] = Counter()
+    replies: dict[str, list] = {ex: [] for ex in SYMBOLS}
+
+    def fetch(ex: str, *, instrument_type: str):
+        assert instrument_type == "stock"
+        calls[ex] += 1
+        if replies[ex]:
+            reply = replies[ex].pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        return [{"symbol": symbol, "name": "新名称"} for symbol in SYMBOLS[ex]]
+
+    client = SimpleNamespace(exchanges=SimpleNamespace(get_instruments=fetch))
+    monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "tickflow")
+    monkeypatch.setattr(instrument_sync, "get_client", lambda: client)
+    monkeypatch.setattr(instrument_sync.tf_client, "current_mode", lambda: "none")
+    monkeypatch.setattr(instrument_sync, "sleep", Mock())
+    return replies, calls
+
+
+def test_sync_instruments_happy_path_writes_all_markets(tmp_path: Path, tickflow_markets) -> None:
+    _, calls = tickflow_markets
+    target = _seed(tmp_path)
+
+    count = instrument_sync.sync_instruments(tmp_path)
+    assert count == len(ALL_SYMBOLS)
+    assert calls == {"SH": 1, "SZ": 1, "BJ": 1}
+
+    df = pl.read_parquet(target)
+    assert df["symbol"].to_list() == ALL_SYMBOLS
+    assert df["name"].to_list() == ["新名称"] * len(ALL_SYMBOLS)
+    # 保留原表股本与 list_status 字段
+    assert df["float_shares"].to_list() == [5e8] * len(ALL_SYMBOLS)
+    assert df["list_status"].to_list() == ["L"] * len(ALL_SYMBOLS)
+
+
+@pytest.mark.parametrize("market", list(SYMBOLS))
+def test_only_retry_unavailable_market_and_recover(
+    tmp_path: Path, tickflow_markets, market: str,
+) -> None:
+    replies, calls = tickflow_markets
+    replies[market] = [TimeoutError("temporary"), []]
+    target = _seed(tmp_path)
+
+    assert instrument_sync.sync_instruments(tmp_path) == len(ALL_SYMBOLS)
+    assert calls == {ex: 3 if ex == market else 1 for ex in SYMBOLS}
+    assert [c.args[0] for c in instrument_sync.sleep.call_args_list] == [1, 2]
+    assert pl.read_parquet(target)["name"].to_list() == ["新名称"] * len(ALL_SYMBOLS)
+
+
+@pytest.mark.parametrize("market", list(SYMBOLS))
+@pytest.mark.parametrize(
+    "reply",
+    [[], None, TimeoutError("https://secret-token@internal.invalid"), [{"symbol": None}]],
+)
+def test_single_market_failure_preserves_existing_table_and_redacts_secret(
+    tmp_path: Path, tickflow_markets, market: str, reply, caplog,
+) -> None:
+    replies, calls = tickflow_markets
+    replies[market] = [reply] * 3
+    target = _seed(tmp_path)
+    before = (target.read_bytes(), target.stat().st_mtime_ns)
+
+    with pytest.raises(instrument_sync.InstrumentSyncError) as exc_info:
+        instrument_sync.sync_instruments(tmp_path)
+
+    err = exc_info.value
+    assert err.can_reuse is True
+    assert market in str(err)
+    assert "已保留原名单" in str(err)
+    assert "secret-token" not in str(err) + caplog.text
+    assert calls == {ex: 3 if ex == market else 1 for ex in SYMBOLS}
+    assert (target.read_bytes(), target.stat().st_mtime_ns) == before
+
+
+def test_failure_without_existing_table_marks_can_reuse_false(
+    tmp_path: Path, tickflow_markets,
+) -> None:
+    replies, _ = tickflow_markets
+    replies["BJ"] = [[], [], []]
+
+    with pytest.raises(instrument_sync.InstrumentSyncError) as exc_info:
+        instrument_sync.sync_instruments(tmp_path)
+
+    assert exc_info.value.can_reuse is False
+    assert "本地暂无完整名单" in str(exc_info.value)
+    assert not (tmp_path / "instruments" / "instruments.parquet").exists()
+
+
+@pytest.mark.parametrize(
+    "sz_items,expected_segment",
+    [
+        ([{"symbol": "000001.SZ"}], "30"),
+        ([{"symbol": "300750.SZ"}], "00"),
+    ],
+)
+def test_missing_sz_code_segment_rejected(
+    tmp_path: Path, tickflow_markets, sz_items: list[dict], expected_segment: str,
+) -> None:
+    replies, _ = tickflow_markets
+    replies["SZ"] = [sz_items] * 3
+    target = _seed(tmp_path)
+    before = target.read_bytes()
+
+    with pytest.raises(instrument_sync.InstrumentSyncError, match=expected_segment) as exc_info:
+        instrument_sync.sync_instruments(tmp_path)
+
+    assert exc_info.value.can_reuse is True
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "bad_sh",
+    [
+        [{"symbol": "60000.SH"}],
+        [{"symbol": "60000A.SH"}],
+        [{"symbol": "000001.SZ"}],
+        [{"symbol": "600000.SH"}, {"symbol": "600000.SH"}],
+    ],
+)
+def test_invalid_or_duplicate_symbols_rejected(
+    tmp_path: Path, tickflow_markets, bad_sh: list[dict],
+) -> None:
+    replies, _ = tickflow_markets
+    replies["SH"] = [bad_sh] * 3
+    _seed(tmp_path)
+
+    with pytest.raises(instrument_sync.InstrumentSyncError) as exc_info:
+        instrument_sync.sync_instruments(tmp_path)
+    assert exc_info.value.can_reuse is True
+
+
+def test_shrink_guard_blocks_abrupt_truncation_of_large_existing_table(
+    tmp_path: Path, tickflow_markets,
+) -> None:
+    large = (
+        [f"60{i:04d}.SH" for i in range(40)]
+        + [f"00{i:04d}.SZ" for i in range(40)]
+        + [f"30{i:04d}.SZ" for i in range(25)]
+        + [f"92{i:04d}.BJ" for i in range(15)]
+    )
+    target = _seed(tmp_path, symbols=large)
+    before = target.read_bytes()
+
+    # 上游虽含三市及 00/30，但从 120 只骤降至 4 只（< 50%）→ 拦截保护旧表
+    with pytest.raises(instrument_sync.InstrumentSyncError, match="异常骤降") as exc_info:
+        instrument_sync.sync_instruments(tmp_path)
+
+    assert exc_info.value.can_reuse is True
+    assert target.read_bytes() == before
+
+
+def test_custom_provider_incomplete_snapshot_refuses_overwrite(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    target = _seed(tmp_path)
+    before = target.read_bytes()
+    attempts = 0
+
+    def partial_custom():
+        nonlocal attempts
+        attempts += 1
+        # 模拟 stocksdk 或自定义源缺失北交所
+        return [{"symbol": "600000.SH"}, {"symbol": "000001.SZ"}, {"symbol": "300750.SZ"}]
+
+    monkeypatch.setattr(instrument_sync, "_custom_instrument_fetcher", lambda: partial_custom)
+    monkeypatch.setattr(instrument_sync, "sleep", Mock())
+
+    with pytest.raises(instrument_sync.InstrumentSyncError, match="BJ") as exc_info:
+        instrument_sync.sync_instruments(tmp_path)
+
+    assert attempts == 3
+    assert exc_info.value.can_reuse is True
+    assert target.read_bytes() == before
+
+
+def test_daily_pipeline_blocks_when_instrument_sync_cannot_reuse(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    capset = SimpleNamespace()
+    monkeypatch.setattr(
+        daily_pipeline.instrument_sync,
+        "sync_instruments",
+        Mock(side_effect=instrument_sync.InstrumentSyncError("缺少北交所（BJ）数据", can_reuse=False)),
+    )
+    resolve_called = Mock()
+    monkeypatch.setattr(daily_pipeline, "_resolve_universe", resolve_called)
+
+    with pytest.raises(instrument_sync.InstrumentSyncError) as exc_info:
+        daily_pipeline.run_now(repo, capset)
+
+    assert exc_info.value.can_reuse is False
+    resolve_called.assert_not_called()
+
+
+def test_daily_pipeline_run_tracked_records_failed_stage_on_reusable_instrument_error(
+    monkeypatch,
+) -> None:
+    store = pipeline_jobs.JobStore()
+    monkeypatch.setattr(pipeline_jobs, "job_store", store)
+    monkeypatch.setattr(pipeline_jobs, "try_acquire_run_slot", lambda _jid: True)
+    monkeypatch.setattr(pipeline_jobs, "release_run_slot", lambda _jid: None)
+    monkeypatch.setattr(pipeline_jobs, "run_with_capacity", lambda _jid, fn: fn())
+
+    def failing_pipeline(on_progress=None):
+        msg = "股票名单同步失败，缺少北交所（BJ）数据。已保留原名单。"
+        raise daily_pipeline.PipelineStageError([msg], instrument_error=msg)
+
+    ok = daily_pipeline._run_tracked(failing_pipeline, "daily_pipeline")
+    assert ok is False
+    recent = store.list_recent(limit=1)
+    assert recent
+    assert recent[0]["status"] == "failed"
+    assert recent[0]["stage"] == "sync_instruments"
+    assert "已保留原名单" in (recent[0]["error"] or "")

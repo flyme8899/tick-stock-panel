@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # 单次请求最坏 4×30s + 退避 ≈ 127s。日志中标注此值, 便于在卡死时对照耗时。
 
 _sync_client: TickFlow | None = None
+_single_attempt_client: TickFlow | None = None
 _async_client: AsyncTickFlow | None = None
 _paid_realtime_client: TickFlow | None = None
 
@@ -68,6 +69,20 @@ def get_client() -> TickFlow:
     return _sync_client
 
 
+def get_single_attempt_client() -> TickFlow:
+    """股票名单同步自行控制按市退避重试，避免叠加 SDK 内置重试。"""
+    global _single_attempt_client
+    if _single_attempt_client is None:
+        key = secrets_store.get_tickflow_key()
+        if _should_use_free_server():
+            _single_attempt_client = TickFlow.free(max_retries=0)
+        else:
+            _single_attempt_client = TickFlow(
+                api_key=key, base_url=_base_url(), max_retries=0,
+            )
+    return _single_attempt_client
+
+
 def get_async_client() -> AsyncTickFlow:
     """异步客户端。FastAPI 请求路径上用。"""
     global _async_client
@@ -100,8 +115,9 @@ def get_paid_realtime_client() -> TickFlow | None:
 
 def reset_clients() -> None:
     """Key 变化后调用 — 让下一次 get_client() 拿新实例。"""
-    global _sync_client, _async_client, _paid_realtime_client
+    global _sync_client, _single_attempt_client, _async_client, _paid_realtime_client
     _sync_client = None
+    _single_attempt_client = None
     _async_client = None
     _paid_realtime_client = None
 
