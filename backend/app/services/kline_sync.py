@@ -2010,6 +2010,11 @@ def sync_and_persist_minute(
     on_chunk_done: Callable[[int, int, str], None] | None = None,
     extend_backward: bool = False,
     force_full_days: bool = False,
+    *,
+    asset_type: str = "stock",
+    start_date: date | None = None,
+    end_date: date | None = None,
+    audit=None,
 ) -> int:
     """同步分钟 K 并存到 Parquet。返回写入行数。
 
@@ -2035,16 +2040,22 @@ def sync_and_persist_minute(
 
     # 迁移:旧版 _normalize_minute 未转换 timestamp→datetime,导致全部 datetime 为 null
     # 检测到后直接清除(这些数据无法使用)
-    _cleanup_null_datetime_minute(repo)
+    if asset_type == "stock":
+        _cleanup_null_datetime_minute(repo)
 
-    # 迁移:旧版按 symbol= 分区转为 date= 分区
-    _migrate_symbol_to_date_partition(repo)
+        # 迁移:旧版按 symbol= 分区转为 date= 分区
+        _migrate_symbol_to_date_partition(repo)
 
     # 窗口两端统一为北京时区: 起止点会与本地分钟 K 的北京墙钟混用, 用服务器
     # 本地时间会让窗口整体错位 (UTC 容器上起点晚于终点, 增量补拉一个请求都发不出)。
     now = cn_now()
 
-    if extend_backward:
+    if start_date is not None or end_date is not None:
+        s_day = start_date or end_date or now.date()
+        e_day = end_date or start_date or now.date()
+        start_time = datetime(s_day.year, s_day.month, s_day.day, 0, 0, 0, tzinfo=now.tzinfo)
+        end_time = datetime(e_day.year, e_day.month, e_day.day, 23, 59, 59, tzinfo=now.tzinfo)
+    elif extend_backward:
         # 向前扩展模式: 从本地最早数据往前补, 叠加已有数据避免缺口。
         earliest_dt = _earliest_minute_datetime(repo)
         # 按交易日换算自然日 (7/5 系数)。>41 交易日时 +10 天余量覆盖节假日。
@@ -2081,15 +2092,18 @@ def sync_and_persist_minute(
 
     # 流式落盘: 每段拉完立即写盘, 内存峰值 = 单段 (而非全量)。
     # 全量攒内存曾导致 1 年全市场分钟 K OOM 卡死 (3 亿行 / 数十 GB)。
-    minute_dir = repo.store.data_dir / "kline_minute"
+    table_name = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+    minute_dir = repo.store.data_dir / table_name
     data_dir = repo.store.data_dir
-    global_raw = minute_adjust.minute_basis_is_raw(data_dir)
+    global_raw = minute_adjust.minute_basis_is_raw(data_dir, minute_root=minute_dir)
     raw_basis = global_raw or minute_adjust.any_day_requires_raw(
         data_dir,
         start_time.date() if hasattr(start_time, "date") else start_time,
         end_time.date() if hasattr(end_time, "date") else end_time,
+        minute_root=minute_dir,
     )
     written_box = [0]  # list 闭包, 绕过 Python 闭包外层赋值
+    touched_days: set[date] = set()
 
     def _persist(seg_df: pl.DataFrame) -> None:
         nonlocal raw_basis
@@ -2108,12 +2122,14 @@ def sync_and_persist_minute(
                 if global_raw:
                     keep = [
                         d for d in days
-                        if not minute_adjust.resolve_day_basis(data_dir, d).get("conflict")
+                        if not minute_adjust.resolve_day_basis(
+                            data_dir, d, minute_root=minute_dir,
+                        ).get("conflict")
                     ]
                 else:
                     keep = [
                         d for d in days
-                        if minute_adjust.day_requires_raw(data_dir, d)
+                        if minute_adjust.day_requires_raw(data_dir, d, minute_root=minute_dir)
                         or not (
                             minute_dir / f"date={d.isoformat()}" / "part.parquet"
                         ).exists()
@@ -2148,9 +2164,18 @@ def sync_and_persist_minute(
                     day_frame = frame.filter(pl.col("datetime").dt.date() == d)
                     if day_frame.is_empty():
                         continue
+                    part_path = minute_dir / f"date={d.isoformat()}" / "part.parquet"
+                    old_df = (
+                        _read_existing_minute_partition(part_path)
+                        if (audit is not None and part_path.exists())
+                        else None
+                    )
                     day_written = _write_minute_partition(day_frame, minute_dir)
+                    if audit is not None:
+                        audit.record(part_path, day_frame, old_df)
                     written_box[0] += day_written
                     written_days.append((d, day_written))
+                    touched_days.add(d)
         if raw_basis and written_days:
             for d, day_written in written_days:
                 if day_written <= 0:
@@ -2159,6 +2184,7 @@ def sync_and_persist_minute(
                     minute_adjust.write_day_basis(
                         data_dir, d, basis="raw", source="kline_sync",
                         row_count=day_written, caliber_ok=None,
+                        minute_root=minute_dir,
                     )
                 except Exception as e:  # noqa: BLE001
                     logger.warning("分钟 raw sidecar 写入失败 %s: %s", d, e)
@@ -2170,7 +2196,7 @@ def sync_and_persist_minute(
         on_chunk_done=on_chunk_done,
         segment_trading_days=segment_days,
         on_segment=_persist,
-        asset_type="stock",
+        asset_type=asset_type,
         raw_basis=raw_basis,
         data_dir=data_dir,
     )
@@ -2179,15 +2205,26 @@ def sync_and_persist_minute(
         return 0
     written = written_box[0]
 
+    # 在写锁外刷新已写入分区的轻量覆盖清单（供状态接口零 Parquet 扫描热路径读取）
+    if touched_days:
+        try:
+            from app.services import minute_coverage
+
+            for d in sorted(touched_days):
+                part = minute_dir / f"date={d.isoformat()}" / "part.parquet"
+                minute_coverage.refresh_partition_manifest(part)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("refresh minute coverage manifest skipped: %s", e)
+
     # 刷新视图
     try:
         d = repo.store.data_dir.as_posix()
         repo.db.execute(
-            f"""CREATE OR REPLACE VIEW kline_minute AS
-                SELECT * FROM read_parquet('{d}/kline_minute/**/*.parquet', union_by_name=true)"""
+            f"""CREATE OR REPLACE VIEW {table_name} AS
+                SELECT * FROM read_parquet('{d}/{table_name}/**/*.parquet', union_by_name=true)"""
         )
     except Exception as e:  # noqa: BLE001
-        logger.warning("refresh kline_minute view failed: %s", e)
+        logger.warning("refresh %s view failed: %s", table_name, e)
 
     logger.info("minute K synced: %d rows (%d symbols)", written, len(symbols))
     return written

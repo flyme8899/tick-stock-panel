@@ -39,10 +39,32 @@ _MARKER_NAME = ".raw_basis"
 BASIS_DIR_NAME = ".basis"
 VALID_BASIS = ("raw", "qfq_as_of_cutoff", "unknown")
 
-# 因子表内存缓存: (data_dir, 表名) -> (源文件最新 mtime, fs帧, total帧)。
-# 因子表仅数千行 (全市场一年 ~5000 事件), 读盘 ~10ms, 按 mtime 失效。
-_factor_cache: dict[tuple[str, str], tuple[float, pl.DataFrame, pl.DataFrame]] = {}
+# 因子表内存缓存: (data_dir, 表名) -> (源文件指纹元组, fs帧, total帧)。
+# 因子表仅数千行 (全市场一年 ~5000 事件), 读盘 ~10ms, 按 (name, mtime_ns, size, ino) 失效。
+_factor_cache: dict[tuple[str, str], tuple[tuple[tuple[str, int, int, int], ...], pl.DataFrame, pl.DataFrame]] = {}
 _factor_cache_lock = threading.Lock()
+
+
+def invalidate_factor_cache(
+    data_dir: Path | str | None = None,
+    asset_type: str | None = None,
+) -> None:
+    """显式失效分钟复权因子缓存（除权更新或清空数据后调用）。"""
+    with _factor_cache_lock:
+        if data_dir is None and asset_type is None:
+            _factor_cache.clear()
+            return
+        target_dir = str(Path(data_dir)) if data_dir is not None else None
+        target_table = (
+            ("adj_factor_etf" if asset_type == "etf" else "adj_factor")
+            if asset_type is not None
+            else None
+        )
+        for key in list(_factor_cache):
+            if (target_dir is None or key[0] == target_dir) and (
+                target_table is None or key[1] == target_table
+            ):
+                _factor_cache.pop(key, None)
 
 
 def minute_dir(data_dir: Path | str) -> Path:
@@ -330,11 +352,15 @@ def _load_factor_frames(data_dir: Path, asset_type: str) -> tuple[pl.DataFrame, 
     files = sorted(table_dir.glob("*.parquet")) if table_dir.exists() else []
     if not files:
         return (pl.DataFrame(), pl.DataFrame())
-    newest = max(f.stat().st_mtime for f in files)
+    stamp = tuple(
+        (f.name, st.st_mtime_ns, st.st_size, st.st_ino)
+        for f in files
+        for st in (f.stat(),)
+    )
     key = (str(data_dir), table_dir.name)
     with _factor_cache_lock:
         cached = _factor_cache.get(key)
-        if cached is not None and cached[0] == newest:
+        if cached is not None and cached[0] == stamp:
             return cached[1], cached[2]
 
     factors = pl.read_parquet([str(f) for f in files])
@@ -355,7 +381,7 @@ def _load_factor_frames(data_dir: Path, asset_type: str) -> tuple[pl.DataFrame, 
         total = fs.group_by("symbol").agg(pl.col("cum").last().alias("total"))
         frames = (fs.select("symbol", "trade_date", "cum"), total)
     with _factor_cache_lock:
-        _factor_cache[key] = (newest, frames[0], frames[1])
+        _factor_cache[key] = (stamp, frames[0], frames[1])
     return frames
 
 
@@ -403,7 +429,7 @@ def apply_minute_adjustment(
     if not cols or "datetime" not in df.columns:
         return df
     pairs = compute_ratio_pairs(df, data_dir, asset_type)
-    if pairs.is_empty() or pairs["_ratio"].min() >= 1.0 - 1e-12:
+    if pairs.is_empty() or (pairs["_ratio"] - 1.0).abs().max() <= 1e-12:
         return df
     out = (
         df.with_columns(pl.col("datetime").dt.date().alias("_d"))

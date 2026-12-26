@@ -61,12 +61,29 @@ TABLE_FAMILY = {
     "kline_index_daily": "index",
 }
 
+FAMILY_TABLE = {family: table for table, family in TABLE_FAMILY.items()}
+
+_OHLC_COLS = ("open", "high", "low", "close")
+_OHLC_TOL = 1e-9
+
 
 @dataclass(frozen=True)
 class IntegrityIssue:
     day: date
     table: str
-    kind: str  # "snapshot"=盘中快照 | "missing"=分区缺失 | "shrunken"=单日行数骤降
+    kind: str  # "snapshot" | "missing" | "shrunken" | "bad_ohlc" | "zero_volume" | "pre_listing" | "corrupt"
+    symbols: tuple[str, ...] = ()
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "day": self.day.isoformat(),
+            "table": self.table,
+            "asset_type": TABLE_FAMILY.get(self.table, "stock"),
+            "kind": self.kind,
+            "symbols": list(self.symbols),
+            "reason": self.reason,
+        }
 
 
 def _quote_ts_max_ms(part_dir: Path) -> int | None:
@@ -387,6 +404,330 @@ def prune_enriched_partitions(
     return removed
 
 
+def load_listing_dates(data_dir: Path | str) -> dict[str, date]:
+    """从 instruments 维表读取 {symbol: listing_date}（仅用于上市前脏行自检）。"""
+    path = Path(data_dir) / "instruments" / "instruments.parquet"
+    if not path.is_file():
+        return {}
+    try:
+        schema = pl.read_parquet_schema(path)
+        if not {"symbol", "listing_date"}.issubset(schema):
+            return {}
+        df = pl.read_parquet(path, columns=["symbol", "listing_date"], glob=False)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("load_listing_dates skipped: %s", exc)
+        return {}
+    out: dict[str, date] = {}
+    for sym, raw in df.iter_rows():
+        if not sym or raw is None:
+            continue
+        if isinstance(raw, datetime):
+            out[str(sym)] = raw.date()
+        elif isinstance(raw, date):
+            out[str(sym)] = raw
+        else:
+            text = str(raw).strip()
+            if not text:
+                continue
+            try:
+                if len(text) == 8 and text.isascii() and text.isdigit():
+                    out[str(sym)] = date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+                else:
+                    out[str(sym)] = date.fromisoformat(text[:10])
+            except ValueError:
+                continue
+    return out
+
+
+def invalid_daily_rows(
+    df: pl.DataFrame,
+    trade_day: date | None = None,
+    *,
+    listing_dates: dict[str, date] | None = None,
+    check_zero_volume: bool = True,
+) -> pl.DataFrame:
+    """检出单日/批次日 K 中的异常行，并附加 `_anomaly_kind` 列。
+
+    检测维度：
+    1. `bad_ohlc`: OHLC 任一为空/非有限/`<= 0`、`low > high`、`open`/`close` 越出 `[low, high]`，
+       或 `volume`/`amount` 非有限/为负；
+    2. `zero_volume`: 成交量或成交额为 0（开启 `check_zero_volume` 时）；
+    3. `pre_listing`: 日期严格早于标的上市日期 (`listing_dates`)。
+    """
+    if df.is_empty():
+        return df.with_columns(pl.lit("", dtype=pl.String).alias("_anomaly_kind"))
+
+    cast_exprs = []
+    for col in (*_OHLC_COLS, "volume", "amount"):
+        if col in df.columns:
+            cast_exprs.append(pl.col(col).cast(pl.Float64, strict=False).alias(f"__f_{col}"))
+    work = df.with_columns(cast_exprs)
+
+    bad_checks: list[pl.Expr] = []
+    if all(col in df.columns for col in _OHLC_COLS):
+        for col in _OHLC_COLS:
+            c = pl.col(f"__f_{col}")
+            bad_checks.append(c.is_null() | ~c.is_finite() | (c <= 0))
+        o, h, l, cl = (pl.col(f"__f_{c}") for c in _OHLC_COLS)
+        bad_checks.extend(
+            [
+                l > h + _OHLC_TOL,
+                o < l - _OHLC_TOL,
+                o > h + _OHLC_TOL,
+                cl < l - _OHLC_TOL,
+                cl > h + _OHLC_TOL,
+            ]
+        )
+    else:
+        bad_checks.append(pl.lit(True))
+
+    for col in ("volume", "amount"):
+        if col in df.columns:
+            c = pl.col(f"__f_{col}")
+            bad_checks.append(c.is_not_null() & (~c.is_finite() | (c < 0)))
+
+    if trade_day is not None and "date" in df.columns:
+        d_col = pl.col("date").cast(pl.Date, strict=False)
+        bad_checks.append(d_col.is_null() | (d_col != trade_day))
+
+    is_bad_ohlc = pl.any_horizontal(bad_checks).fill_null(True)
+
+    is_zero_vol: pl.Expr = pl.lit(False)
+    if check_zero_volume and ("volume" in df.columns or "amount" in df.columns):
+        zero_checks = []
+        if "volume" in df.columns:
+            vc = pl.col("__f_volume")
+            zero_checks.append(vc.is_null() | (vc <= 0))
+        if "amount" in df.columns:
+            ac = pl.col("__f_amount")
+            zero_checks.append(ac.is_null() | (ac <= 0))
+        is_zero_vol = pl.any_horizontal(zero_checks).fill_null(True)
+
+    is_pre_listing: pl.Expr = pl.lit(False)
+    if listing_dates and "symbol" in df.columns:
+        if "date" in df.columns:
+            row_day = pl.col("date").cast(pl.Date, strict=False)
+        elif trade_day is not None:
+            row_day = pl.lit(trade_day, dtype=pl.Date)
+        else:
+            row_day = None
+        if row_day is not None:
+            list_df = pl.DataFrame(
+                {
+                    "symbol": list(listing_dates.keys()),
+                    "__listing_date": list(listing_dates.values()),
+                },
+                schema={"symbol": pl.String, "__listing_date": pl.Date},
+            )
+            work = work.join(list_df, on="symbol", how="left")
+            is_pre_listing = (
+                pl.col("__listing_date").is_not_null()
+                & row_day.is_not_null()
+                & (row_day < pl.col("__listing_date"))
+            )
+
+    kind_expr = (
+        pl.when(is_bad_ohlc)
+        .then(pl.lit("bad_ohlc"))
+        .when(is_pre_listing)
+        .then(pl.lit("pre_listing"))
+        .when(is_zero_vol)
+        .then(pl.lit("zero_volume"))
+        .otherwise(pl.lit(""))
+        .alias("_anomaly_kind")
+    )
+    flagged = work.with_columns(kind_expr).filter(pl.col("_anomaly_kind") != "")
+    drop_cols = [c for c in flagged.columns if c.startswith("__f_") or c == "__listing_date"]
+    return flagged.drop(drop_cols)
+
+
+def inspect_daily_partition(
+    data_dir: Path | str,
+    table: str,
+    day: date,
+    *,
+    listing_dates: dict[str, date] | None = None,
+    check_zero_volume: bool = True,
+    today: date | None = None,
+) -> list[IntegrityIssue]:
+    """对单个日 K 分区执行细粒度自检（坏 OHLC / 零成交 / 上市前脏行 / 盘中快照残留 / 损坏文件）。"""
+    root = Path(data_dir)
+    part_dir = root / table / f"date={day.isoformat()}"
+    files = sorted(part_dir.glob("*.parquet")) if part_dir.is_dir() else []
+    if not files:
+        return [
+            IntegrityIssue(
+                day=day,
+                table=table,
+                kind="missing",
+                reason="分区文件缺失",
+            )
+        ]
+    try:
+        frames = [pl.read_parquet(f, glob=False) for f in files]
+        df = pl.concat(frames, how="diagonal_relaxed") if len(frames) > 1 else frames[0]
+    except Exception as exc:  # noqa: BLE001
+        return [
+            IntegrityIssue(
+                day=day,
+                table=table,
+                kind="corrupt",
+                reason=f"分区 Parquet 不可读: {exc}",
+            )
+        ]
+
+    issues: list[IntegrityIssue] = []
+    ref_today = today or datetime.now(CN_TZ).date()
+    if day < ref_today:
+        quote_ts = _quote_ts_max_ms(part_dir)
+        if _partition_is_snapshot(day, part_dir, quote_ts):
+            issues.append(
+                IntegrityIssue(
+                    day=day,
+                    table=table,
+                    kind="snapshot",
+                    reason="停机前盘中快照残留",
+                )
+            )
+
+    if df.is_empty():
+        issues.append(
+            IntegrityIssue(
+                day=day,
+                table=table,
+                kind="corrupt",
+                reason="分区行数为 0",
+            )
+        )
+        return issues
+
+    effective_listing = listing_dates if (table == "kline_daily") else None
+    effective_zero = check_zero_volume and (table in ("kline_daily", "kline_etf_daily"))
+    bad = invalid_daily_rows(
+        df,
+        day,
+        listing_dates=effective_listing,
+        check_zero_volume=effective_zero,
+    )
+    if not bad.is_empty() and "symbol" in bad.columns:
+        reason_map = {
+            "bad_ohlc": "OHLC 异常 (low > high / close <= 0 / 非有限值)",
+            "pre_listing": "上市前脏行 (交易日早于上市日)",
+            "zero_volume": "零成交异常行 (volume <= 0 或 amount <= 0)",
+        }
+        for kind in ("bad_ohlc", "pre_listing", "zero_volume"):
+            sub = bad.filter(pl.col("_anomaly_kind") == kind)
+            if sub.is_empty():
+                continue
+            syms = tuple(sorted({str(s) for s in sub["symbol"].drop_nulls().to_list()}))
+            issues.append(
+                IntegrityIssue(
+                    day=day,
+                    table=table,
+                    kind=kind,
+                    symbols=syms,
+                    reason=reason_map[kind],
+                )
+            )
+    return issues
+
+
+def scan_daily_health(
+    data_dir: Path | str,
+    *,
+    assets: list[str] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    today: date | None = None,
+    lookback_days: int = SCAN_WINDOW_DAYS,
+    check_zero_volume: bool = True,
+    persist: bool = True,
+) -> dict:
+    """执行历史日 K 异常自检，并将结果持久化到 `daily_health`（绝不丢弃窗外待修记录）。"""
+    root = Path(data_dir)
+    ref_today = today or datetime.now(CN_TZ).date()
+    selected_assets = [a for a in (assets or ["stock", "etf", "index"]) if a in FAMILY_TABLE]
+    if not selected_assets:
+        raise ValueError("assets 至少包含 stock/etf/index 之一")
+
+    listing_dates = load_listing_dates(root) if "stock" in selected_assets else {}
+    issues: list[IntegrityIssue] = []
+    checked: set[tuple[str, str]] = set()
+
+    for asset in selected_assets:
+        table = FAMILY_TABLE[asset]
+        base = root / table
+        existing: set[date] = set()
+        if base.is_dir():
+            for part in base.glob("date=*"):
+                try:
+                    existing.add(date.fromisoformat(part.name[5:]))
+                except ValueError:
+                    continue
+        if start_date is not None or end_date is not None:
+            s_day = start_date or (min(existing) if existing else ref_today - timedelta(days=lookback_days))
+            e_day = end_date or ref_today
+            target_days = sorted(d for d in existing if s_day <= d <= e_day)
+        else:
+            cutoff = ref_today - timedelta(days=lookback_days)
+            target_days = sorted(d for d in existing if cutoff <= d < ref_today)
+
+        row_counts = _recent_row_counts(base, existing, ref_today)
+        for day in target_days:
+            checked.add((asset, day.isoformat()))
+            part_issues = inspect_daily_partition(
+                root,
+                table,
+                day,
+                listing_dates=listing_dates,
+                check_zero_volume=check_zero_volume,
+                today=ref_today,
+            )
+            issues.extend(part_issues)
+            if _is_shrunken_row_count(day, row_counts):
+                issues.append(
+                    IntegrityIssue(
+                        day=day,
+                        table=table,
+                        kind="shrunken",
+                        reason="单日分区行数骤降",
+                    )
+                )
+
+    issues.sort(key=lambda i: (i.day, i.table, i.kind))
+    if persist:
+        from app.services import daily_health
+
+        if checked:
+            all_days = [date.fromisoformat(d) for _, d in checked]
+            scan_start, scan_end = min(all_days), max(all_days)
+        else:
+            scan_start = start_date or (ref_today - timedelta(days=lookback_days))
+            scan_end = end_date or ref_today
+        state = daily_health.record_scan(
+            root,
+            issues,
+            assets=selected_assets,
+            start=scan_start,
+            end=scan_end,
+            checked=checked,
+        )
+    else:
+        from app.services import daily_health
+
+        state = daily_health.snapshot(root)
+
+    return {
+        "status": "ok",
+        "assets": selected_assets,
+        "checked_partitions": len(checked),
+        "issues_found": len(issues),
+        "issues": [i.to_dict() for i in issues],
+        "pending_total": len(state["entries"]),
+        "pending_entries": state["entries"],
+    }
+
+
 def describe_issues(issues: list[IntegrityIssue]) -> str:
     """面向用户的一句话描述 (409 详情 / 日志用)。"""
     if not issues:
@@ -401,6 +742,14 @@ def describe_issues(issues: list[IntegrityIssue]) -> str:
         reasons.append("单日行数残缺")
     if "missing" in kinds:
         reasons.append("缺失")
+    if "bad_ohlc" in kinds:
+        reasons.append("OHLC 异常")
+    if "zero_volume" in kinds:
+        reasons.append("零成交异常")
+    if "pre_listing" in kinds:
+        reasons.append("上市前脏行")
+    if "corrupt" in kinds:
+        reasons.append("分区损坏")
     reason = "、".join(reasons) if reasons else "异常"
     return f"{day_text} 的数据为{reason}"
 

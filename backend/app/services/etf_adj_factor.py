@@ -28,7 +28,7 @@ from pathlib import Path
 
 import polars as pl
 
-from app.services.fs_utils import atomic_write_parquet
+from app.services.fs_utils import atomic_write_parquet, atomic_write_text, partition_writer
 
 logger = logging.getLogger(__name__)
 
@@ -524,8 +524,18 @@ def scheduled_sync(
     outcome = _commit_events(data_dir, incoming, replaced, failed)
     # 一次全量如果没有任何事件，也要留下空表。否则「文件不在就全量」会每天重扫。
     # 清理把文件删掉之后，这里的空表也不在，下一次仍然全量。
-    if full and not _store_path(data_dir).is_file():
-        write_planned(_store_path(data_dir), _empty_factors())
+    store_path = _store_path(data_dir)
+    if full and not store_path.is_file():
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        with partition_writer(
+            store_path.parent,
+            f"adj_factor:{store_path.resolve()}",
+            retry_s=0.2,
+            attempts=10,
+            on_busy="info",
+        ):
+            if not store_path.is_file():
+                write_planned(store_path, _empty_factors())
     _write_state(data_dir, {
         "last_full_date": day.isoformat() if full else state.get("last_full_date"),
         "retry": outcome.failed,
@@ -589,11 +599,22 @@ def _commit_events(
     if not replaced:
         return EtfAdjSyncOutcome(rows=0, affected=[], failed=list(failed), skipped=False)
     path = Path(data_dir) / "adj_factor_etf" / "all.parquet"
-    merged, affected = plan_replace(path, incoming, replaced)
-    if merged is None:
-        rows = _read_store(path).height
-        return EtfAdjSyncOutcome(rows=rows, affected=[], failed=list(failed), skipped=False)
-    written = write_planned(path, merged)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with partition_writer(
+        path.parent,
+        f"adj_factor:{path.resolve()}",
+        retry_s=0.2,
+        attempts=10,
+        on_busy="info",
+    ):
+        merged, affected = plan_replace(path, incoming, replaced)
+        if merged is None:
+            rows = _read_store(path).height
+            return EtfAdjSyncOutcome(rows=rows, affected=[], failed=list(failed), skipped=False)
+        written = write_planned(path, merged)
+    from app.services import minute_adjust
+
+    minute_adjust.invalidate_factor_cache(data_dir, "etf")
     logger.info(
         "ETF 除权因子已替换: %d 只变化, %d 只失败保留, 表共 %d 行",
         len(affected), len(failed), written,
@@ -702,9 +723,7 @@ def _read_state(data_dir: Path) -> dict:
 def _write_state(data_dir: Path, state: dict) -> None:
     path = _state_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(state, ensure_ascii=False))
 
 
 def _full_sync_due(

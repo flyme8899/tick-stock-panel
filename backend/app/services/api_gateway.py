@@ -58,7 +58,7 @@ def parse_ip(host: str | None) -> IPAddress | None:
         raw = match.group(1)
     elif raw.count(":") == 1:
         ip_part, port_part = raw.rsplit(":", 1)
-        if not port_part.isdigit() or not 1 <= int(port_part) <= 65535:
+        if not port_part.isascii() or not port_part.isdigit() or not 1 <= int(port_part) <= 65535:
             return None
         try:
             return ipaddress.IPv4Address(ip_part)

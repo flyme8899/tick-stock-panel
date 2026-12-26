@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api.auth import require_management
 from app.enriched_generation import EnrichedPublication
@@ -306,32 +306,29 @@ def _safe_aggregate_adj_factor(repo) -> dict | None:
 
 
 def _safe_aggregate_minute(repo) -> dict | None:
-    """kline_minute 统计 — 从分区目录名获取交易日数，跳过全表扫描。
+    """kline_minute 统计 — 热路径仅读分区目录名与轻量 `minute-coverage.json` 清单，零 Parquet 扫描。"""
+    from app.services import minute_coverage
 
-    分钟 K 按 date=YYYY-MM-DD 分区存储，直接数目录即可，
-    无需 count(*) / count(DISTINCT ...) 等昂贵查询。
-    """
     minute_dir = repo.store.data_dir / "kline_minute"
     if not minute_dir.exists():
         return None
-
-    # 从 date=YYYY-MM-DD 目录名提取交易日
-    dates: list[str] = []
-    for d in minute_dir.iterdir():
-        if d.is_dir() and d.name.startswith("date="):
-            dates.append(d.name[5:])
-
-    if not dates:
+    days = minute_coverage.list_partition_days(minute_dir)
+    if not days:
         return None
+    return minute_coverage.summary(minute_dir, days)
 
-    dates.sort()
-    return {
-        "rows": 0,  # 不再查询行数
-        "earliest_date": dates[0],
-        "latest_date": dates[-1],
-        "symbols_covered": 0,  # 不再查询标的数
-        "trading_days": len(dates),
-    }
+
+def _safe_aggregate_etf_minute(repo) -> dict | None:
+    """kline_etf_minute 统计 — 与股票分钟隔离，热路径零 Parquet 扫描。"""
+    from app.services import minute_coverage
+
+    minute_dir = repo.store.data_dir / "kline_etf_minute"
+    if not minute_dir.exists():
+        return None
+    days = minute_coverage.list_partition_days(minute_dir)
+    if not days:
+        return None
+    return minute_coverage.summary(minute_dir, days)
 
 
 def _safe_aggregate_financials(repo) -> dict | None:
@@ -483,6 +480,9 @@ def status(request: Request) -> dict:
     scheduler = getattr(request.app.state, "scheduler", None)
     data_dir = repo.store.data_dir
 
+    from app.services import daily_health
+
+    dh = daily_health.snapshot(data_dir)
     return {
         "daily":       _get_table_stats("daily",       lambda: _safe_aggregate_daily(repo)),
         "enriched":    _get_table_stats("enriched",    lambda: _safe_aggregate_enriched(repo)),
@@ -492,10 +492,15 @@ def status(request: Request) -> dict:
     "etf_daily":         _get_table_stats("etf_daily",         lambda: _safe_aggregate_etf_daily(repo)),
     "etf_enriched":      _get_table_stats("etf_enriched",      lambda: _safe_aggregate_etf_enriched(repo)),
     "etf_instruments":   _get_table_stats("etf_instruments",   lambda: _safe_aggregate_etf_instruments(repo)),
+    "etf_minute":        _get_table_stats("etf_minute",        lambda: _safe_aggregate_etf_minute(repo)),
     "minute":      _get_table_stats("minute",      lambda: _safe_aggregate_minute(repo)),
         "adj_factor":  _get_table_stats("adj_factor",  lambda: _safe_aggregate_adj_factor(repo)),
         "instruments": _get_table_stats("instruments", lambda: _safe_aggregate_instruments(repo)),
         "financials":  _get_table_stats("financials",  lambda: _safe_aggregate_financials(repo)),
+        "daily_health": {
+            "pending_count": len(dh["entries"]),
+            "revisions": dh["revisions"],
+        },
 
         # 文件层面信息(缓存)
         "storage": _get_storage(data_dir),
@@ -563,6 +568,12 @@ def clear_data(request: Request):
     # 清除同步历史（内存 + 磁盘 job_store/ 文件夹）
     from app.services.pipeline_jobs import job_store
     job_store.clear()
+
+    # 清除日K健康待修状态、分钟缺口持久化状态及分钟复权因子缓存
+    from app.services import daily_health, minute_adjust, minute_gaps
+    daily_health.clear_assets(data_dir)
+    minute_gaps.clear_gap_state(data_dir)
+    minute_adjust.invalidate_factor_cache(data_dir)
 
     # 清除财务数据
     fin_dir = data_dir / "financials"
@@ -781,3 +792,312 @@ def refresh_cache(request: Request) -> dict:
     ScreenerService.clear_history_cache()
     logger.info("refresh-cache: Polars 缓存已重建")
     return {"ok": True}
+
+
+# --------------------------------------------------------------------------- #
+# Wave 2 PR-4: 分钟分资产覆盖/缺口体检 + ETF 除权重算 + 日K健康与安全备份修复
+# 只读体检路由与既有查看路由权限一致; 所有扫描写状态/清理/修复/重算路由统一挂 _MANAGE。
+# --------------------------------------------------------------------------- #
+
+
+@router.get("/minute/coverage")
+def minute_coverage_status(request: Request) -> dict:
+    """只读返回股票与 ETF 分钟覆盖摘要与持久化缺口计数（热路径零 Parquet 扫描）。"""
+    from app.services import minute_coverage, minute_gaps
+
+    data_dir = request.app.state.repo.store.data_dir
+    return {
+        "status": "ok",
+        "by_asset": minute_coverage.asset_coverage_summary(data_dir),
+        "persisted_gaps": minute_gaps.load_gap_state(data_dir),
+    }
+
+
+@router.get("/minute/gaps")
+def get_minute_gaps(
+    request: Request,
+    asset_type: str = Query("all", description="stock | etf | all"),
+) -> dict:
+    """只读返回持久化的分钟缺口登记（热路径零 Parquet 扫描）。"""
+    from app.services import minute_gaps
+
+    if asset_type not in ("all", "stock", "etf"):
+        raise HTTPException(status_code=400, detail="asset_type 仅支持 stock/etf/all")
+    data_dir = request.app.state.repo.store.data_dir
+    return {
+        "status": "ok",
+        **minute_gaps.load_gap_state(data_dir, asset_type=asset_type),
+    }
+
+
+@router.post("/minute/gaps/scan", dependencies=_MANAGE)
+async def scan_minute_gaps_endpoint(request: Request) -> dict:
+    """扫描股票/ETF 分钟分区缺口、刷新覆盖清单并持久化缺口状态。"""
+    from app.market_time import cn_now
+    from app.services import minute_gaps
+
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    asset_type = str(body.get("asset_type") or "all").strip().lower()
+    if asset_type not in ("all", "stock", "etf"):
+        raise HTTPException(status_code=400, detail="asset_type 仅支持 stock/etf/all")
+    symbols = body.get("symbols")
+    dates = body.get("dates")
+    limit = int(body.get("limit") or minute_gaps.MAX_GAP_ROWS)
+    if limit < 1 or limit > 20000:
+        raise HTTPException(status_code=400, detail="limit 必须在 1..20000 之间")
+
+    data_dir = request.app.state.repo.store.data_dir
+    now = cn_now()
+    assets = ("stock", "etf") if asset_type == "all" else (asset_type,)
+    results: dict[str, dict] = {}
+    for asset in assets:
+        folder = minute_gaps.minute_dir_for_asset(data_dir, asset)
+        res = minute_gaps.scan_minute_gaps(
+            folder,
+            today=now.date(),
+            now_hm=(now.hour, now.minute),
+            symbols=symbols,
+            dates=dates,
+            limit=limit,
+        )
+        minute_gaps.record_gap_scan(data_dir, asset, res)
+        results[asset] = res
+    invalidate_data_cache("minute")
+    invalidate_data_cache("etf_minute")
+    return {
+        "status": "ok",
+        "results": results,
+        "persisted_gaps": minute_gaps.load_gap_state(data_dir, asset_type=asset_type),
+    }
+
+
+@router.post("/minute/gaps/repair", dependencies=_MANAGE)
+async def repair_minute_gaps_endpoint(request: Request) -> dict:
+    """按日期/范围与资产类型补拉分钟缺口并幂等清理已补齐登记。"""
+    from app.services import minute_gaps
+
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    asset_type = str(body.get("asset_type") or "stock").strip().lower()
+    if asset_type not in ("stock", "etf"):
+        raise HTTPException(status_code=400, detail="asset_type 仅支持 stock/etf")
+    raw_start = body.get("start_date")
+    raw_end = body.get("end_date")
+    try:
+        s_date = date.fromisoformat(str(raw_start)) if raw_start else None
+        e_date = date.fromisoformat(str(raw_end)) if raw_end else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"日期格式错误: {exc}") from exc
+
+    repo = request.app.state.repo
+    capset = getattr(request.app.state, "capabilities", None)
+    try:
+        res = minute_gaps.repair_minute_gaps(
+            repo,
+            capset,
+            asset_type=asset_type,
+            dates=body.get("dates"),
+            start_date=s_date,
+            end_date=e_date,
+            symbols=body.get("symbols"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    invalidate_data_cache("minute")
+    invalidate_data_cache("etf_minute")
+    return res
+
+
+@router.post("/minute/gaps/clear", dependencies=_MANAGE)
+async def clear_minute_gaps_endpoint(request: Request) -> dict:
+    """清理持久化的分钟缺口登记（可按资产与日期过滤）。"""
+    from app.services import minute_gaps
+
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    asset_type = str(body.get("asset_type") or "all").strip().lower()
+    if asset_type not in ("all", "stock", "etf"):
+        raise HTTPException(status_code=400, detail="asset_type 仅支持 stock/etf/all")
+    data_dir = request.app.state.repo.store.data_dir
+    state = minute_gaps.clear_gap_state(
+        data_dir,
+        asset_type=asset_type,
+        dates=body.get("dates"),
+    )
+    return {"status": "ok", **state}
+
+
+@router.post("/etf/reconcile-adjustments", dependencies=_MANAGE)
+async def reconcile_etf_adjustments_endpoint(request: Request) -> dict:
+    """基于原始 ETF 日线与最新除权因子精准重算历史前复权 enriched 并失效分钟复权缓存。"""
+    from app.services import etf_adjustment
+
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    symbols = body.get("symbols")
+    if symbols is not None and not isinstance(symbols, list):
+        raise HTTPException(status_code=400, detail="symbols 必须为字符串数组或省略")
+    repo = request.app.state.repo
+    try:
+        res = etf_adjustment.reconcile_etf_adjustments(repo, symbols=symbols)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ok", **res}
+
+
+@router.get("/daily/health")
+def get_daily_health(
+    request: Request,
+    asset_type: str | None = Query(None, description="可选 stock | etf | index"),
+) -> dict:
+    """只读返回持久化的日 K 待修状态（热路径仅 stat + 小 JSON，零 Parquet 扫描）。"""
+    from app.services import daily_health
+
+    if asset_type is not None and asset_type not in daily_health.ASSET_LABELS:
+        raise HTTPException(status_code=400, detail="asset_type 仅支持 stock/etf/index")
+    data_dir = request.app.state.repo.store.data_dir
+    snap = daily_health.snapshot(data_dir)
+    entries = (
+        [e for e in snap["entries"] if e["asset_type"] == asset_type]
+        if asset_type is not None
+        else snap["entries"]
+    )
+    return {
+        "status": "ok",
+        "pending_count": len(entries),
+        "entries": entries,
+        "revisions": snap["revisions"],
+    }
+
+
+@router.post("/daily/health/scan", dependencies=_MANAGE)
+async def scan_daily_health_endpoint(request: Request) -> dict:
+    """扫描历史日 K 异常（坏 OHLC / 零成交 / 上市前脏行 / 快照残留 / 行数骤降）并持久化待修清单。"""
+    from app.services import data_integrity
+
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    raw_start = body.get("start_date")
+    raw_end = body.get("end_date")
+    try:
+        s_date = date.fromisoformat(str(raw_start)) if raw_start else None
+        e_date = date.fromisoformat(str(raw_end)) if raw_end else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"日期格式错误: {exc}") from exc
+    lookback = int(body.get("lookback_days") or data_integrity.SCAN_WINDOW_DAYS)
+    if lookback < 1 or lookback > 3650:
+        raise HTTPException(status_code=400, detail="lookback_days 必须在 1..3650 之间")
+
+    data_dir = request.app.state.repo.store.data_dir
+    try:
+        return data_integrity.scan_daily_health(
+            data_dir,
+            assets=body.get("assets"),
+            start_date=s_date,
+            end_date=e_date,
+            lookback_days=lookback,
+            check_zero_volume=bool(body.get("check_zero_volume", True)),
+            persist=bool(body.get("persist", True)),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/daily/repair-issues", dependencies=_MANAGE)
+async def repair_daily_issues_endpoint(request: Request) -> dict:
+    """按持久化待修清单（或显式异常列表）执行先备份后修补与衍生重算。"""
+    from app.services import daily_health, data_integrity, repair_daily
+
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+
+    repo = request.app.state.repo
+    capset = getattr(request.app.state, "capabilities", None)
+    data_dir = repo.store.data_dir
+
+    raw_issues = body.get("issues")
+    issues: list[data_integrity.IntegrityIssue] = []
+    if raw_issues is not None:
+        if not isinstance(raw_issues, list):
+            raise HTTPException(status_code=400, detail="issues 必须为列表")
+        for item in raw_issues:
+            try:
+                asset = str(item.get("asset_type") or data_integrity.TABLE_FAMILY.get(item.get("table", ""), ""))
+                table = item.get("table") or data_integrity.FAMILY_TABLE[asset]
+                issues.append(
+                    data_integrity.IntegrityIssue(
+                        day=date.fromisoformat(str(item["day"])),
+                        table=table,
+                        kind=str(item.get("kind") or "bad_ohlc"),
+                        symbols=tuple(item.get("symbols") or ()),
+                        reason=str(item.get("reason") or ""),
+                    )
+                )
+            except (KeyError, ValueError, TypeError) as exc:
+                raise HTTPException(status_code=400, detail=f"无效的异常条目: {exc}") from exc
+    else:
+        asset_filter = body.get("asset_type")
+        for entry in daily_health.pending_entries(data_dir, asset_type=asset_filter):
+            table = data_integrity.FAMILY_TABLE.get(entry["asset_type"])
+            if not table:
+                continue
+            issues.append(
+                data_integrity.IntegrityIssue(
+                    day=date.fromisoformat(entry["day"]),
+                    table=table,
+                    kind=entry.get("kind", "bad_ohlc"),
+                    symbols=(entry["symbol"],) if entry.get("symbol") else (),
+                    reason=entry.get("reason", ""),
+                )
+            )
+
+    if not issues:
+        return {"status": "noop", "repaired_partitions": 0, "pending_remaining": 0}
+
+    try:
+        return repair_daily.repair_integrity_issues(
+            repo,
+            capset,
+            issues,
+            recompute=bool(body.get("recompute", True)),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/daily/health/clear", dependencies=_MANAGE)
+async def clear_daily_health_endpoint(request: Request) -> dict:
+    """显式清理持久化的日 K 待修状态（需 confirm=true）。"""
+    from app.services import daily_health
+
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        pass
+    if not body.get("confirm"):
+        raise HTTPException(status_code=400, detail="需传 confirm: true 以确认清理")
+    assets = body.get("assets")
+    asset_set = set(assets) if isinstance(assets, list) and assets else None
+    data_dir = request.app.state.repo.store.data_dir
+    snap = daily_health.clear_assets(data_dir, asset_set)
+    return {"status": "ok", "pending_count": len(snap["entries"]), "revisions": snap["revisions"]}
