@@ -16,6 +16,11 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from app.custom.dsa.analysis_bridge import (
+    is_positive_finite,
+    parse_positive_price,
+    validate_sniper_levels,
+)
 from app.market_time import CN_TZ
 from app.news.extract import canonical_symbol
 from app.services.fs_utils import atomic_write_text
@@ -40,6 +45,7 @@ DSA 的价位线。加个前缀至少能一眼分开。
 """
 _LEVELS = (
     ("ideal_buy", "buy", "理想买入", "down"),
+    ("secondary_buy", "secondary_buy", "次优买入", "down"),
     ("stop_loss", "stop", "止损", "down"),
     ("take_profit", "target", "目标价", "up"),
 )
@@ -77,27 +83,89 @@ def alerts_enabled() -> bool:
         return False
 
 
+_BUY_KINDS = frozenset({"buy", "secondary_buy"})
+
+
 def register(
     payload: dict,
     *,
     now: datetime | None = None,
     path: Path | None = None,
 ) -> dict:
-    """用一份分析替换这只股票的线。没有有效价位时保留原来的线。"""
+    """用一份分析替换这只股票的线。
+
+    - 存在倒挂时拒收并保留原来的线；
+    - 因风控/非买入动作抑制导致无新有效线时，清除该标的原有残留的买入线（``buy`` / ``secondary_buy``）；
+    - 普通空价位（无风控降档）时保留原来的线。
+    """
     moment = _local(now)
     symbol = canonical_symbol(str(payload.get("symbol") or ""))
     if not symbol:
         raise ValueError("无法识别股票代码")
-    fresh = _lines_from_payload(symbol, payload, moment)
+    fresh, validation = _lines_from_payload_checked(symbol, payload, moment)
+    rejected_reasons = list(validation["rejected_reasons"])
     target = path or lines_path()
     with _lock:
         state = _read(target)
-        if not fresh:
+        if validation["inverted"]:
+            logger.warning("拒收倒挂价位线 %s：%s", symbol, ",".join(rejected_reasons))
             kept = _active(state.get("lines") or [], moment)
-            return {"symbol": symbol, "lines": [row for row in kept if row["symbol"] == symbol], "replaced": False}
+            return {
+                "symbol": symbol,
+                "lines": [row for row in kept if row["symbol"] == symbol],
+                "replaced": False,
+                "rejected": True,
+                "rejected_reasons": rejected_reasons,
+            }
+        if not fresh:
+            active_all = _active(state.get("lines") or [], moment)
+            if validation.get("guardrail_blocked") or validation.get("non_buy_or_downgraded"):
+                had_stale_buy = any(
+                    row.get("symbol") == symbol and row.get("kind") in _BUY_KINDS
+                    for row in active_all
+                )
+                if not rejected_reasons and validation.get("non_buy_reason"):
+                    rejected_reasons.append(f"guardrail_cleared_buy:{validation['non_buy_reason']}")
+                if had_stale_buy:
+                    cleaned = [
+                        row
+                        for row in active_all
+                        if not (row.get("symbol") == symbol and row.get("kind") in _BUY_KINDS)
+                    ]
+                    fired = {
+                        key: value
+                        for key, value in (state.get("fired") or {}).items()
+                        if str(key) not in {f"{symbol}:buy", f"{symbol}:secondary_buy"}
+                    }
+                    _write(target, {"version": 1, "lines": _trim(cleaned, moment), "fired": fired})
+                    remaining_for_symbol = [row for row in cleaned if row.get("symbol") == symbol]
+                    if not remaining_for_symbol:
+                        _previous.pop(symbol, None)
+                        _previous_day.pop(symbol, None)
+                    return {
+                        "symbol": symbol,
+                        "lines": remaining_for_symbol,
+                        "replaced": True,
+                        "cleared_buy_lines": True,
+                        "rejected": True,
+                        "rejected_reasons": rejected_reasons,
+                    }
+            return {
+                "symbol": symbol,
+                "lines": [row for row in active_all if row["symbol"] == symbol],
+                "replaced": False,
+                "rejected": bool(rejected_reasons),
+                "rejected_reasons": rejected_reasons,
+            }
         if _same_analysis(state.get("lines") or [], symbol, fresh):
             kept = _active(state.get("lines") or [], moment)
-            return {"symbol": symbol, "lines": [row for row in kept if row["symbol"] == symbol], "replaced": False}
+            return {
+                "symbol": symbol,
+                "lines": [row for row in kept if row["symbol"] == symbol],
+                "replaced": False,
+                "rejected": False,
+                "rejected_reasons": rejected_reasons,
+            }
         others = [row for row in (state.get("lines") or []) if row.get("symbol") != symbol]
         fired = {
             key: value
@@ -108,7 +176,13 @@ def register(
         _write(target, {"version": 1, "lines": lines, "fired": fired})
         _previous.pop(symbol, None)
         _previous_day.pop(symbol, None)
-    return {"symbol": symbol, "lines": fresh, "replaced": True}
+    return {
+        "symbol": symbol,
+        "lines": fresh,
+        "replaced": True,
+        "rejected": False,
+        "rejected_reasons": rejected_reasons,
+    }
 
 
 def chart_levels(symbol: str, *, now: datetime | None = None, path: Path | None = None) -> list[dict]:
@@ -123,7 +197,8 @@ def chart_levels(symbol: str, *, now: datetime | None = None, path: Path | None 
             "label": line["label"],
             "price": line["price"],
         })
-    rows.sort(key=lambda item: ("buy", "stop", "target").index(item["kind"]) if item["kind"] in {"buy", "stop", "target"} else 9)
+    order = ("buy", "secondary_buy", "stop", "target")
+    rows.sort(key=lambda item: order.index(item["kind"]) if item["kind"] in order else 9)
     return rows
 
 
@@ -151,23 +226,28 @@ def evaluate(
     for line in lines:
         symbol = str(line.get("symbol") or "")
         price = prices.get(symbol)
-        if price is None or price <= 0:
+        if not is_positive_finite(price):
             continue
+        price_f = float(price)
         if symbol not in seen_prev:
-            seen_prev[symbol] = next_previous.get(symbol)
-            seen_gap[symbol] = seen_prev[symbol] is None and symbol in opens
+            raw_prev = next_previous.get(symbol)
+            valid_prev = float(raw_prev) if is_positive_finite(raw_prev) else None
+            raw_open = opens.get(symbol)
+            valid_open = float(raw_open) if is_positive_finite(raw_open) else None
+            seen_prev[symbol] = valid_prev
+            seen_gap[symbol] = valid_prev is None and valid_open is not None
             if seen_prev[symbol] is None:
-                seen_prev[symbol] = opens.get(symbol)
-            next_previous[symbol] = price
+                seen_prev[symbol] = valid_open
+            next_previous[symbol] = price_f
         prev = seen_prev[symbol]
         if prev is None:
             continue
         kind = str(line.get("kind") or "")
         level = line.get("price")
-        if not isinstance(level, (int, float)) or isinstance(level, bool) or level <= 0:
+        if not is_positive_finite(level):
             continue
         direction = "up" if kind == "target" else "down"
-        if not _crossed(direction, prev, price, float(level)):
+        if not _crossed(direction, prev, price_f, float(level)):
             continue
         key = f"{symbol}:{kind}"
         last = _parse_time(next_fired.get(key))
@@ -181,7 +261,7 @@ def evaluate(
             "kind": kind,
             "label": str(line.get("label") or _LABEL.get(kind) or kind),
             "line": round(float(level), 4),
-            "price": round(price, 4),
+            "price": round(price_f, 4),
             "analyzed_at": str(line.get("analyzed_at") or ""),
             "gap": bool(seen_gap.get(symbol)),
         })
@@ -277,14 +357,24 @@ def drain(*, sender=None) -> int:
     return sent
 
 
-def _lines_from_payload(symbol: str, payload: dict, now: datetime) -> list[dict]:
+def _lines_from_payload_checked(
+    symbol: str, payload: dict, now: datetime
+) -> tuple[list[dict], dict[str, Any]]:
     analyzed_at = str(payload.get("analyzed_at") or now.isoformat(timespec="seconds"))
     analysis_id = str(payload.get("analysis_id") or "")[:64]
     name = str(payload.get("name") or "")[:40]
     nested = payload.get("levels") if isinstance(payload.get("levels"), dict) else {}
+    raw_levels = {
+        key: (payload[key] if payload.get(key) is not None else nested.get(key))
+        for key, _kind, _label, _direction in _LEVELS
+    }
+    validation = validate_sniper_levels(raw_levels, source=payload)
+    if validation["inverted"]:
+        return [], validation
+    levels = validation["levels"]
     rows = []
     for key, kind, label, _direction in _LEVELS:
-        price = _price_value(payload.get(key) if key in payload else nested.get(key))
+        price = levels.get(key)
         if price is None:
             continue
         rows.append({
@@ -297,6 +387,11 @@ def _lines_from_payload(symbol: str, payload: dict, now: datetime) -> list[dict]
             "analysis_id": analysis_id,
             "analyzed_at": analyzed_at,
         })
+    return rows, validation
+
+
+def _lines_from_payload(symbol: str, payload: dict, now: datetime) -> list[dict]:
+    rows, _validation = _lines_from_payload_checked(symbol, payload, now)
     return rows
 
 
@@ -472,40 +567,7 @@ def _parse_time(value: Any) -> datetime | None:
 
 
 def _price_value(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, str):
-        text = value.strip().replace(",", "").replace("元", "")
-        if not text or text in {"-", "—", "无", "N/A", "null", "None"}:
-            return None
-        number = _first_number(text)
-        if number is None:
-            return None
-    else:
-        return None
-    if number > 0 and number == number and number != float("inf"):
-        return round(number, 4)
-    return None
-
-
-def _first_number(text: str) -> float | None:
-    token = []
-    started = False
-    for char in text:
-        if char.isdigit() or (char == "." and started):
-            token.append(char)
-            started = True
-            continue
-        if started:
-            break
-    if not token:
-        return None
-    try:
-        return float("".join(token))
-    except ValueError:
-        return None
+    return parse_positive_price(value)
 
 
 def _price(value: Any) -> str:

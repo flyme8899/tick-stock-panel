@@ -36,6 +36,11 @@
 
 不要选「最新的那个」，也不要写脚本去取 HEAD。选定的 SHA 直接写进 PR 描述，评审据此核对。
 
+> **升级前置两阶段门禁（针对 `v3.38.0+`）**：
+> 上游 `v3.36.0` 与 `v3.37.0` 正式版的 `requirements.txt` 仍钉住已失效（404）的 `fin-primitives` 依赖，须等待上游发布已切换至 `TA-Lib` 的 **`v3.38.0+` 稳定版**后再评估重启整仓升级。重启整仓升级前必须先走两阶段：
+> - **阶段一（先剥离本地补丁）**：对照 [`docs/dsa-vendor-patch-baseline.json`](./dsa-vendor-patch-baseline.json) 逐项盘点并外提或形成显式 patch 队列，保护下述 **7 个本仓独有文件 + 25 处本地补丁文件**，避免直接覆写导致三向冲突抹掉本地业务能力；
+> - **阶段二（再同步快照升级）**：仅在阶段一完成且通过 `--doctor` 基线核验后，再按本 SOP 步骤 2–7 同步目标稳定版快照并跑全量回归。
+
 ### 2. 同步 vendor 快照
 
 按 `vendor/daily_stock_analysis/VENDOR.md` 的 omit 树规则重新取快照，**不要**带入以下内容：
@@ -46,9 +51,9 @@
 - evaluation / 评测夹具
 - `docs/assets/` 配图
 
-保留的是 Python 服务本体：`main.py`、`api/`、`src/`、`data_provider/`、`bot/`、`strategies/`，以及 `LICENSE`。
+保留的是 Python 服务本体：`main.py`、`api/`、`src/`、`data_provider/`、`bot/`、`strategies/`、**`templates/`**（Jinja2 邮件/报告模板，缺失会导致报告渲染报错），以及 `LICENSE`。构建 `Dockerfile.tsp` 时必须确认 `templates/` 被打入镜像（`COPY . .` 或显式 `COPY templates/ ./templates/`）。
 
-**禁止改 vendor 里的上游文件来实现 TSP 的产品行为。** TSP 的集成代码始终在 `backend/app/custom/dsa/` 与 `frontend/src/custom/dsa/`，升级只换快照、不动集成语义。
+**禁止改 vendor 里的上游文件来实现 TSP 的产品行为。** TSP 的集成代码始终在 `backend/app/custom/dsa/` 与 `frontend/src/custom/dsa/`，升级只换快照、不动集成语义。历史已沉淀的 7 独有 + 25 补丁基线须保持只读冻结，任何意外变更都会被 `scripts/dsa_upgrade_check.py --doctor` 拦下。
 
 ### 3. 更新四处钉
 
@@ -112,7 +117,7 @@ sidecar 由 `backend/app/custom/dsa/dsa_bootstrap.py` 启动，在 `main.py` 之
 
 在 PR 描述（或本节下方的「变更记录」）写一行：`新钉 <sha>（上游 <日期>）：<摘要>`。同时说明本次是否有钩子面变化（新增 / 移除 / 改名）、是否补了 compose 挂载。
 
-## 升级后自检
+## 升级后自检与离线脱敏 `--doctor`
 
 一次性 dry-run，不改工作树：
 
@@ -122,11 +127,32 @@ python3 scripts/dsa_upgrade_check.py --check
 
 它会输出四处钉是否一致、钉格式是否为 40 位十六进制、钩子文件是否齐全，以及 compose 是否把这些钩子都只读挂到了 `/opt/tsp/`。退出码 `0` 表示一致，`1` 表示有不一致项——不一致就不要开 PR。加 `--json` 可拿到机器可读结果。
 
+离线脱敏全项体检（**零外网请求、绝不输出任何 API Key / Token / Webhook / 密码原文**）：
+
+```bash
+python3 scripts/dsa_upgrade_check.py --doctor
+python3 scripts/dsa_upgrade_check.py --doctor --json
+```
+
+`--doctor` 在 `--check` 基础上追加四类离线校验：
+1. Python 版本与核心/可选依赖本地存在性检查；
+2. 目录结构与 `.env` / 环境变量的脱敏存在性检查（敏感键一律显示为 `configured(redacted,len=...)` 或 `unset`）；
+3. `vendor/daily_stock_analysis/templates/` 完整性检查（`_macros.j2`、`report_brief.j2`、`report_markdown.j2`、`report_wechat.j2`）及 `Dockerfile.tsp` 模板打包覆盖检查；
+4. 当前钉 `ce364e457aab288863a5707e7b3df79786ad07f2` 下的 **全树 491 文件基线（7 个本仓独有文件 + 25 处本地补丁 + 459 个未改上游文件）**（[`docs/dsa-vendor-patch-baseline.json`](./dsa-vendor-patch-baseline.json)）离线 SHA-256 防漂移与越界新增文件校验（任一条目 `sha256_lf` 为空/格式非法、文件缺失、非补丁上游文件被篡改或目录内出现清单外新增文件均直接判 FAIL；也可单独运行 `python3 scripts/dsa_upgrade_check.py --baseline`）。
+
+### 当前冻结基线：全树 491 文件（7 个本仓独有 + 25 处本地补丁 + 459 个未改上游）
+
+以下清单由 `docs/dsa-vendor-patch-baseline.json` 机器锁定（含全部 491 个文件的 LF-normalized SHA-256），作为未来升至 `v3.38.0+` 前阶段一剥离补丁与日常防越界修改的权威依据：
+
+- **7 个本仓独有文件**：`Dockerfile.tsp`、`VENDOR.md`、`src/core/market_review_daily_cap.py`、`src/services/dashboard_history.py`、`src/services/market_review_push.py`、`tests/test_dashboard_history.py`、`tests/test_watchlist_remove.py`。
+- **25 处本地修改的上游文件**：`api/v1/endpoints/history.py`、`api/v1/endpoints/stocks.py`、`api/v1/schemas/history.py`、`data_provider/akshare_fetcher.py`、`docs/etf-rotation.md`、`main.py`、`requirements.txt`、`src/config.py`、`src/core/config_manager.py`、`src/core/config_registry.py`、`src/core/etf_rotation.py`、`src/core/market_review.py`、`src/notification.py`、`src/notification_sender/dingtalk_sender.py`、`src/services/backtest_service.py`、`src/services/daily_market_context.py`、`src/services/etf_rotation_service.py`、`src/services/history_service.py`、`src/services/run_diagnostics.py`、`src/services/run_flow.py`、`src/services/screening/config.py`、`src/services/screening/industry.py`、`src/services/screening/pipeline.py`、`src/services/screening/risk.py`、`src/storage.py`。
+
 自动化测（CI 也会跑）：
 
 ```bash
 cd backend && python -m pytest tests/test_dsa_upgrade_pin.py tests/test_dsa_upgrade_hooks.py \
-  tests/test_dsa_upgrade_docs.py tests/test_dsa_upgrade_status.py tests/test_dsa_upgrade_compose.py -q
+  tests/test_dsa_upgrade_docs.py tests/test_dsa_upgrade_status.py tests/test_dsa_upgrade_compose.py \
+  tests/test_dsa_upgrade_check.py -q
 ```
 
 ## 口径与边界
@@ -141,6 +167,7 @@ cd backend && python -m pytest tests/test_dsa_upgrade_pin.py tests/test_dsa_upgr
 
 - 2026-10-26：建立本 SOP（P5）。钉保持 `ce364e457aab288863a5707e7b3df79786ad07f2`，未换上游版；补 dsa 服务 `fund_flow_bridge.py` 挂载，H4 在 Docker 下可装载。
 - 2026-11-22：增加 H6 `json_finite`（不改 vendor、不换钉 `ce364e457aab288863a5707e7b3df79786ad07f2`）。工具结果和工具参数里的非有限数值在序列化前变成 `null`；普通字符串保持原样。
+- 2026-12-26：保持钉 `ce364e457aab288863a5707e7b3df79786ad07f2` 与零改动 vendor，新增离线脱敏 `--doctor`、`templates/` 模板打包校验与 7 独有 + 25 本地补丁基线清单（`docs/dsa-vendor-patch-baseline.json`），明确两阶段前置升级门禁（待 `v3.38.0+` 规避 `v3.37.0` `fin-primitives` 404 问题且先剥离本地补丁）。
 
 ---
 

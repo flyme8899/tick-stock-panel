@@ -625,6 +625,306 @@ def test_docs_exist_with_required_sections() -> None:
         assert needle in doc, f"审计文档缺 {needle}"
 
 
+# ===== Wave 1 PR-3 (P4)：同日双触开盘价判定与评估起点防前视核验 =====
+
+
+def test_same_bar_both_hit_open_below_stop_loss_resolves_stop_first() -> None:
+    res = ledger_audit.resolve_same_bar_exit(
+        open_price=88.0,
+        high_price=125.0,
+        low_price=87.0,
+        stop_loss=90.0,
+        take_profit=120.0,
+    )
+    assert res["triggered"] is True
+    assert res["same_bar_both_hit"] is True
+    assert res["ambiguous"] is False
+    assert res["first_hit"] == ledger_audit.SAME_BAR_EXIT_STOP_LOSS
+    assert res["exit_price"] == 88.0
+    assert res["resolved_by"] == "open_gap_stop_loss"
+
+
+def test_same_bar_both_hit_open_above_take_profit_resolves_tp_first() -> None:
+    res = ledger_audit.resolve_same_bar_exit(
+        open_price=122.0,
+        high_price=126.0,
+        low_price=88.0,
+        stop_loss=90.0,
+        take_profit=120.0,
+    )
+    assert res["triggered"] is True
+    assert res["same_bar_both_hit"] is True
+    assert res["ambiguous"] is False
+    assert res["first_hit"] == ledger_audit.SAME_BAR_EXIT_TAKE_PROFIT
+    assert res["exit_price"] == 120.0
+    assert res["resolved_by"] == "open_gap_take_profit"
+
+
+def test_same_bar_both_hit_open_between_targets_uses_policy_and_flags_ambiguous() -> None:
+    conservative = ledger_audit.resolve_same_bar_exit(
+        open_price=105.0,
+        high_price=125.0,
+        low_price=88.0,
+        stop_loss=90.0,
+        take_profit=120.0,
+    )
+    assert conservative["triggered"] is True
+    assert conservative["same_bar_both_hit"] is True
+    assert conservative["ambiguous"] is True
+    assert conservative["first_hit"] == ledger_audit.SAME_BAR_EXIT_AMBIGUOUS
+    assert conservative["assumed_exit"] == ledger_audit.SAME_BAR_EXIT_STOP_LOSS
+    assert conservative["exit_reason"] == "ambiguous_stop_loss"
+    assert conservative["exit_price"] == 90.0
+
+    tp_first = ledger_audit.resolve_same_bar_exit(
+        open_price=105.0,
+        high_price=125.0,
+        low_price=88.0,
+        stop_loss=90.0,
+        take_profit=120.0,
+        ambiguous_policy=ledger_audit.AMBIGUOUS_POLICY_TAKE_PROFIT_FIRST,
+    )
+    assert tp_first["same_bar_both_hit"] is True
+    assert tp_first["ambiguous"] is True
+    assert tp_first["assumed_exit"] == ledger_audit.SAME_BAR_EXIT_TAKE_PROFIT
+    assert tp_first["exit_reason"] == "ambiguous_take_profit"
+    assert tp_first["exit_price"] == 120.0
+
+
+def test_same_bar_exit_handles_missing_nonfinite_bool_and_inverted_safely() -> None:
+    no_open = ledger_audit.resolve_same_bar_exit(
+        open_price=None, high_price=125.0, low_price=88.0, stop_loss=90.0, take_profit=120.0
+    )
+    assert no_open["same_bar_both_hit"] is True
+    assert no_open["first_hit"] == ledger_audit.SAME_BAR_EXIT_AMBIGUOUS
+    assert no_open["resolved_by"] == "open_missing_default"
+
+    inverted = ledger_audit.resolve_same_bar_exit(
+        open_price=100.0, high_price=130.0, low_price=80.0, stop_loss=120.0, take_profit=90.0
+    )
+    assert inverted["triggered"] is False
+    assert inverted["first_hit"] == ledger_audit.SAME_BAR_EXIT_INVALID
+
+    for bad in (float("nan"), float("inf"), True, False, -5.0):
+        out = ledger_audit.resolve_same_bar_exit(
+            open_price=bad,  # type: ignore[arg-type]
+            high_price=bad,  # type: ignore[arg-type]
+            low_price=bad,  # type: ignore[arg-type]
+            stop_loss=90.0,
+            take_profit=120.0,
+        )
+        assert out["triggered"] is False
+        assert out["same_bar_both_hit"] is False
+
+
+def test_validate_eval_start_enforces_strictly_after_signal_day() -> None:
+    ok = ledger_audit.validate_eval_start(
+        signal_generated_at="2026-10-09T14:30:00+08:00",
+        eval_start_date="2026-10-12",
+    )
+    assert ok["valid"] is True
+    assert ok["lookahead_leak"] is False
+    assert ok["reason"] == "ok"
+
+    same_day = ledger_audit.validate_eval_start(
+        signal_generated_at="2026-10-09T10:00:00+08:00",
+        eval_start_date="2026-10-09",
+    )
+    assert same_day["valid"] is False
+    assert same_day["lookahead_leak"] is True
+    assert same_day["reason"] == "eval_start_on_signal_date"
+
+    earlier = ledger_audit.validate_eval_start(
+        signal_generated_at="2026-10-09T15:05:00+08:00",
+        eval_start_date="2026-10-08",
+    )
+    assert earlier["valid"] is False
+    assert earlier["lookahead_leak"] is True
+    assert earlier["reason"] == "eval_start_before_signal_date"
+
+    for bad in (None, ""):
+        missing = ledger_audit.validate_eval_start(
+            signal_generated_at="2026-10-09T15:05:00+08:00",
+            eval_start_date=bad,
+        )
+        assert missing["valid"] is None
+        assert missing["lookahead_leak"] is False
+        assert missing["unparseable"] is False
+        assert missing["reason"] == "missing_date"
+
+    # 安全规范化常见无歧义日期格式（YYYY/MM/DD、YYYYMMDD）
+    slash_ok = ledger_audit.validate_eval_start(
+        signal_generated_at="2026-10-09T15:05:00+08:00",
+        eval_start_date="2026/10/12",
+    )
+    assert slash_ok["valid"] is True
+    assert slash_ok["eval_start_date"] == "2026-10-12"
+
+    compact_leak = ledger_audit.validate_eval_start(
+        signal_generated_at="2026-10-09T15:05:00+08:00",
+        eval_start_date="20261009",
+    )
+    assert compact_leak["valid"] is False
+    assert compact_leak["lookahead_leak"] is True
+    assert compact_leak["reason"] == "eval_start_on_signal_date"
+
+    # 非空不可解析值必须显式标为 unparseable_date，绝不静默归入 missing_date
+    for junk in ("not-a-date", "2026-13-40", "20261340", True, float("nan"), 12345):
+        bad_res = ledger_audit.validate_eval_start(
+            signal_generated_at="2026-10-09T15:05:00+08:00",
+            eval_start_date=junk,
+        )
+        assert bad_res["valid"] is False
+        assert bad_res["unparseable"] is True
+        assert bad_res["reason"] == "unparseable_date"
+
+
+def test_same_bar_exit_flags_malformed_bar_low_gt_high() -> None:
+    malformed = ledger_audit.resolve_same_bar_exit(
+        open_price=100.0,
+        high_price=95.0,
+        low_price=105.0,
+        stop_loss=90.0,
+        take_profit=120.0,
+    )
+    assert malformed["triggered"] is False
+    assert malformed["invalid_bar"] is True
+    assert malformed["first_hit"] == ledger_audit.SAME_BAR_EXIT_INVALID
+    assert malformed["exit_reason"] == "malformed_bar_low_gt_high"
+
+
+def test_audit_rows_splits_entry_and_trigger_bars_and_preserves_upstream_ambiguous() -> None:
+    items = [
+        {
+            "analysis_history_id": 201,
+            "code": "600519",
+            "outcome": "win",
+            "start_price": 100.0,
+            "stop_loss": 90.0,
+            "take_profit": 120.0,
+            "first_hit": "ambiguous",
+            "analysis_date": "2026-10-09",
+            "first_hit_date": "2026-10-09",
+        },
+        {
+            "analysis_history_id": 202,
+            "code": "000001",
+            "outcome": "win",
+            "start_price": 10.0,
+            "stop_loss": 9.0,
+            "take_profit": 12.0,
+            "analysis_date": "2026-10-09",
+            "first_hit_date": "2026-10-11",
+            "first_hit_trading_days": 3,
+        },
+        {
+            "analysis_history_id": 203,
+            "code": "300750",
+            "outcome": "loss",
+            "start_price": 200.0,
+            "stop_loss": 180.0,
+            "take_profit": 240.0,
+            "analysis_date": "2026-10-09",
+            "first_hit_date": "garbage-date",
+        },
+    ]
+    audit = ledger_audit.audit_rows(
+        items,
+        prev_close_by_history_id={201: 100.0},
+        # 仅入场 K 线（一字涨停）；201 注入非双触触发 K 线但上游已标 ambiguous；203 注入 low > high 畸形 K 线
+        entry_ohlc_by_history_id={
+            201: {"open": 110.0, "high": 110.0, "low": 110.0, "close": 110.0},
+            202: {"open": 10.0, "high": 12.5, "low": 8.5, "close": 11.0},
+        },
+        trigger_ohlc_by_history_id={
+            201: {"open": 102.0, "high": 115.0, "low": 95.0, "close": 108.0},
+            203: {"open": 200.0, "high": 190.0, "low": 210.0, "close": 195.0},
+        },
+    )
+    by_id = {row.analysis_history_id: row for row in audit.rows}
+
+    # 201: 入场 K 线判 A2 一字涨停；上游 ambiguous 在非双触 trigger_bar 下必须保留不洗白；first_hit_date <= analysis_date 判前视泄漏
+    assert by_id[201].unfillable == ledger_audit.UNFILLABLE_LIMIT_UP_ONE_WORD
+    assert by_id[201].same_bar_both_hit is True
+    assert by_id[201].same_bar_exit_resolution == "upstream_ambiguous_stop_loss"
+    assert by_id[201].eval_start_lookahead is True
+    assert by_id[201].eval_start_reason == "first_hit_on_or_before_signal_date"
+
+    # 202: 仅传 entry_ohlc 未传 trigger_ohlc 时，不误把入场 K 线当成触发 K 线；2日历日 < 3交易日推导出必然前视泄漏
+    assert by_id[202].same_bar_both_hit is False
+    assert by_id[202].eval_start_lookahead is True
+    assert by_id[202].eval_start_reason == "derived_eval_start_on_or_before_signal_date"
+
+    # 203: 畸形 K 线 low > high 显式标出；不可解析 first_hit_date 显式标为 unparseable_date
+    assert by_id[203].same_bar_exit_resolution == "malformed_bar_low_gt_high"
+    assert by_id[203].eval_start_reason == "unparseable_date"
+    assert audit.summary()["eval_start_unparseable_count"] == 1
+
+
+def test_audit_rows_surfaces_same_bar_and_eval_start_without_breaking_a1_a2_a7() -> None:
+    items = [
+        {
+            "analysis_history_id": 101,
+            "code": "600519",
+            "outcome": "loss",
+            "start_price": 100.0,
+            "stop_loss": 90.0,
+            "take_profit": 120.0,
+            "created_at": "2026-10-09T14:00:00+08:00",
+            "eval_start_date": "2026-10-09",
+        },
+        {
+            "analysis_history_id": 102,
+            "code": "000001",
+            "outcome": "win",
+            "start_price": 10.0,
+            "stop_loss": 9.0,
+            "take_profit": 12.0,
+            "created_at": "2026-10-09T15:05:00+08:00",
+            "eval_start_date": "2026-10-12",
+        },
+        {
+            "analysis_history_id": 103,
+            "code": "300750",
+            "outcome": "win",
+            "start_price": 200.0,
+            "created_at": "2026-10-09T15:05:00+08:00",
+            "eval_start_date": "2026-10-12",
+        },
+    ]
+    audit = ledger_audit.audit_rows(
+        items,
+        next_open_by_history_id={101: 101.0, 102: 10.2, 103: 220.0},
+        prev_close_by_history_id={103: 200.0},
+        ohlc_by_history_id={
+            101: {"open": 105.0, "high": 125.0, "low": 88.0, "close": 95.0},
+            102: {"open": 12.5, "high": 13.0, "low": 8.8, "close": 12.2},
+            103: {"open": 220.0, "high": 220.0, "low": 220.0, "close": 220.0},
+        },
+    )
+    by_id = {row.analysis_history_id: row for row in audit.rows}
+
+    assert by_id[101].entry_close == 100.0
+    assert by_id[101].entry_next_open == 101.0
+    assert by_id[103].unfillable == ledger_audit.UNFILLABLE_LIMIT_UP_ONE_WORD
+    assert by_id[103].in_denominator is False
+    assert by_id[101].same_bar_both_hit is True
+    assert by_id[101].same_bar_exit_resolution == "ambiguous_stop_loss"
+    assert by_id[102].same_bar_both_hit is True
+    assert by_id[102].same_bar_exit_resolution == "take_profit"
+    assert by_id[101].eval_start_lookahead is True
+    assert by_id[101].eval_start_reason == "eval_start_on_signal_date"
+    assert by_id[102].eval_start_lookahead is False
+    assert by_id[102].eval_start_reason == "ok"
+
+    summary = audit.summary()
+    assert summary["audit_status"] == ledger_audit.AUDIT_STATUS_UNAUDITED
+    assert summary["badge"] == ledger_audit.TSP_AUDIT_BADGE
+    assert summary["unfillable_count"] == 1
+    assert summary["same_bar_both_hit_count"] == 2
+    assert summary["eval_start_lookahead_count"] == 1
+
+
 def _ast_import():
     import ast
 
