@@ -765,3 +765,115 @@ def test_is_cross_origin_request_falls_back_to_referer_when_origin_and_sfs_missi
     bare = _make_request(host_header="127.0.0.1:3018")
     assert auth_api.is_cross_origin_request(bare) is False
 
+
+# --------------------------------------------------------------------------- #
+# 8. Wave 2 PR-4 顺带收口 PR #316 两项非阻断安全 P3 对抗用例
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "127.0.0.1:800²",
+        "localhost:800²",
+        "LOCALHOST:301⁸",
+        "[::1]:800²",
+        "127.0.0.1:٣٠١٨",
+    ],
+)
+def test_unicode_superscript_port_rejected_without_value_error(bad_host: str) -> None:
+    """P3: Latin-1 上标数字/非 ASCII 数字端口必须安全拒收，绝不抛 ValueError 触发 HTTP 500。"""
+    assert api_gateway.parse_ip(bad_host) is None
+    req = _make_request(
+        client_host="127.0.0.1",
+        host_header=None,
+        headers=[("Host", bad_host)],
+    )
+    assert auth_api.is_direct_loopback(req) is False
+
+
+def test_xff_with_unicode_superscript_port_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P3: X-Forwarded-For 携带上标数字端口时 parse_ip 返回 None，_client_ip fail-closed 为 unknown。"""
+    monkeypatch.delenv("TRUSTED_PROXY_IPS", raising=False)
+    for bad_xff in ("127.0.0.1:800²", "127.0.0.1, 192.168.1.1:80²", "[::1]:800²"):
+        req = _make_request(
+            client_host="127.0.0.1",
+            headers=[("X-Forwarded-For", bad_xff)],
+        )
+        assert auth_api._client_ip(req) == "unknown"
+
+
+@pytest.mark.parametrize(
+    "malformed_url",
+    [
+        "http://[::1",
+        "http://[::1:80",
+        "https://[invalid-ipv6",
+    ],
+)
+def test_malformed_ipv6_origin_and_referer_return_403_not_500(
+    malformed_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P3: 畸形 IPv6 Origin / Referer 必须被安全拒收为跨站 (HTTP 403)，绝不抛 ValueError 返回 500。"""
+    req_origin = _make_request(
+        host_header="127.0.0.1:3018",
+        headers=[("Origin", malformed_url)],
+    )
+    assert auth_api.is_cross_origin_request(req_origin) is True
+
+    req_ref = _make_request(
+        host_header="127.0.0.1:3018",
+        headers=[("Referer", malformed_url)],
+    )
+    assert auth_api.is_cross_origin_request(req_ref) is True
+
+    # 端到端 HTTP 验证：经 require_management / setup 返回 403 而非 500
+    monkeypatch.delenv("TSP_CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+    monkeypatch.setattr(auth_service, "is_configured", lambda: True)
+    monkeypatch.setattr(auth_service, "is_valid_session", lambda t: t == "valid-session")
+    app = FastAPI()
+    app.include_router(settings_api.router)
+    app.include_router(data_api.router)
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    with TestClient(app, base_url="http://127.0.0.1:3018", client=("127.0.0.1", 50000)) as client:
+        client.cookies.set(auth_api.COOKIE_NAME, "valid-session")
+        r_origin = client.get("/api/settings/api-tokens", headers={"Origin": malformed_url})
+        assert r_origin.status_code == 403
+        r_ref = client.get("/api/settings/api-tokens", headers={"Referer": malformed_url})
+        assert r_ref.status_code == 403
+        # Wave 2 新增写管理端点同样遵循 require_management 返回 403 而非 500
+        r_w2 = client.post(
+            "/api/data/daily/health/scan",
+            json={},
+            headers={"Origin": malformed_url},
+        )
+        assert r_w2.status_code == 403
+
+
+def test_non_ascii_port_origin_and_referer_rejected_as_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P3: 原始 ASGI 收到含 Latin-1 上标端口的 Origin/Referer 时 require_management 返回 403 而非 500。"""
+    from fastapi import HTTPException
+
+    monkeypatch.delenv("TSP_CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+    monkeypatch.setattr(auth_service, "is_configured", lambda: True)
+    monkeypatch.setattr(auth_service, "is_valid_session", lambda t: t == "valid-session")
+
+    for header_name in ("Origin", "Referer"):
+        req = _make_request(
+            host_header="127.0.0.1:3018",
+            headers=[
+                (header_name, "http://127.0.0.1:800²/path"),
+                ("Cookie", f"{auth_api.COOKIE_NAME}=valid-session"),
+            ],
+        )
+        assert auth_api.is_cross_origin_request(req) is True
+        with pytest.raises(HTTPException) as exc_info:
+            auth_api.require_management(req)
+        assert exc_info.value.status_code == 403
+

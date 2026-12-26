@@ -968,6 +968,7 @@ def run_now(
                 etf_inst = repo.get_etf_instruments()
                 if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
                     etf_symbols = sorted(set(etf_inst["symbol"].to_list()))
+                etf_adj_affected: list[str] = []
                 if etf_symbols:
                     try:
                         emit("sync_index", 88, "同步 ETF 除权因子…")
@@ -981,7 +982,8 @@ def run_now(
                         if outcome.skipped:
                             emit("sync_index", 88, "ETF 除权因子本周已同步, 跳过")
                         else:
-                            etf_adj_symbols = len(outcome.affected)
+                            etf_adj_affected = list(outcome.affected)
+                            etf_adj_symbols = len(etf_adj_affected)
                             emit(
                                 "sync_index", 88,
                                 f"ETF 除权因子完成,{etf_adj_symbols} 只"
@@ -1023,8 +1025,26 @@ def run_now(
                         logger.warning("%s", msg)
                         stage_errors.append(msg)
                 emit("sync_index", 88, f"ETF 日K完成,{written_etf_daily} 行")
+                if etf_adj_affected:
+                    try:
+                        from app.services import etf_adjustment
+
+                        reconciled = etf_adjustment.reconcile_etf_adjustments(
+                            repo,
+                            etf_adj_affected,
+                        )
+                        if reconciled.get("repaired_symbols"):
+                            emit(
+                                "sync_index",
+                                88,
+                                f"ETF 历史前复权精准重算完成, {len(reconciled['repaired_symbols'])} 只 / {reconciled['repaired_rows']} 行",
+                            )
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("ETF adjustment reconcile skipped: %s", e)
+                        stage_errors.append(f"ETF adjustment reconcile: {e}")
                 invalidate_data_cache("etf_instruments")
                 invalidate_data_cache("etf_daily")
+                invalidate_data_cache("etf_enriched")
 
             repo.refresh_index_views()
             emit(

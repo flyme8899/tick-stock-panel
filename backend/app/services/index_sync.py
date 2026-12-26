@@ -190,6 +190,73 @@ def sync_etf_instruments(repo: KlineRepository) -> int:
     return etf_df.height
 
 
+def _fetch_non_stock_daily_batch(
+    symbols: list[str],
+    capset: CapabilitySet | None,
+    *,
+    asset_label: str,
+    start_time: datetime,
+    end_time: datetime,
+) -> pl.DataFrame:
+    """按 index_sync 限流与分块口径批量拉取指数/ETF 日K（不落盘，供精准修补暂存校验使用）。"""
+    clean_symbols = sorted({s for s in symbols if s})
+    if not clean_symbols:
+        return pl.DataFrame()
+    if capset is None or not capset.has(Cap.KLINE_DAILY_BATCH):
+        raise ValueError(f"{asset_label}日K批量补拉需要 KLINE_DAILY_BATCH 权限")
+
+    limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
+    batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
+    frames: list[pl.DataFrame] = []
+    for i, chunk in enumerate(chunked(clean_symbols, batch_size)):
+        sleep_between_batches(i, limit.rpm)
+        raw = kline_sync.sync_daily_batch(
+            chunk,
+            batch_size=None,
+            start_time=start_time,
+            end_time=end_time,
+        )
+        if not raw.is_empty():
+            frames.append(raw)
+    if not frames:
+        return pl.DataFrame()
+    return pl.concat(frames, how="diagonal_relaxed")
+
+
+def fetch_index_daily_batch(
+    symbols: list[str],
+    capset: CapabilitySet | None,
+    *,
+    start_time: datetime,
+    end_time: datetime,
+) -> pl.DataFrame:
+    """拉取指定指数日K批次（不落盘，供日K修补阶段暂存校验）。"""
+    return _fetch_non_stock_daily_batch(
+        symbols,
+        capset,
+        asset_label="指数",
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+
+def fetch_etf_daily_batch(
+    symbols: list[str],
+    capset: CapabilitySet | None,
+    *,
+    start_time: datetime,
+    end_time: datetime,
+) -> pl.DataFrame:
+    """拉取指定 ETF 日K批次（不落盘，供日K修补阶段暂存校验）。"""
+    return _fetch_non_stock_daily_batch(
+        symbols,
+        capset,
+        asset_label="ETF",
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+
 def sync_and_persist_index_daily(
     repo: KlineRepository,
     capset: CapabilitySet,

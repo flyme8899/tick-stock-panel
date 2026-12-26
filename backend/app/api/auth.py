@@ -101,7 +101,7 @@ def _is_strict_loopback_host_header(request: Request) -> bool:
         return True
     if lowered.startswith("localhost:"):
         port = raw.split(":", 1)[1]
-        return port.isdigit() and 1 <= int(port) <= 65535
+        return port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
     if raw.count(":") > 1 and not raw.startswith("["):
         return False
     addr = _parse_ip(raw)
@@ -133,7 +133,10 @@ def _url_matches_same_origin_or_allowed(
     concrete_allowed: set[str],
 ) -> bool:
     """校验 Origin / Referer URL 是否同源或命中显式非 '*' 白名单。"""
-    parsed = urlsplit(raw_url)
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return False
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return False
     origin_norm = f"{parsed.scheme}://{parsed.netloc}".lower()
