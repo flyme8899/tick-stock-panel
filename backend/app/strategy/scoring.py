@@ -401,7 +401,12 @@ def materialize_scoring_columns(
 ) -> pl.DataFrame:
     # custom (DSL) 因子先物化: frame_transform 可能需要多阶段临时列 (嵌套窗口规避),
     # 与单表达式路径不同, 必须整体走帧变换 —— 与检验/试算共用同一条计算路径 (P3)。
+    from app.config import settings
+    from app.factors import materialize_cache as factor_cache
     from app.factors.dsl import FACTOR_COLUMN, compile_formula_cached
+
+    cache_enabled = bool(settings.factor_materialize_cache_enabled)
+    digest_memo: dict[str, str] = {}
 
     for name in names:
         spec = _registry_get_factor(str(name))
@@ -410,6 +415,23 @@ def materialize_scoring_columns(
         compiled = compile_formula_cached(spec.formula_text)
         if compiled.frame_transform is None:
             continue
+        key: str | None = None
+        if cache_enabled:
+            deps = set(compiled.dependencies) | set(compiled.referenced_factors)
+            key = factor_cache.cache_key(
+                spec.id,
+                spec.formula_text,
+                spec.version,
+                frame,
+                deps,
+                params={"allow_close_fallback": allow_close_fallback},
+                digest_memo=digest_memo,
+            )
+            if key is not None:
+                cached = factor_cache.get_cached(key, expected_rows=frame.height)
+                if isinstance(cached, pl.Series):
+                    frame = frame.with_columns(cached.alias(str(name)))
+                    continue
         transformed = compiled.frame_transform(frame)
         if transformed is None:
             continue
@@ -418,6 +440,8 @@ def materialize_scoring_columns(
         # 穿过 is_not_null 过滤或作为极端值扭曲截面排序。
         value = _finite_expr(pl.col(FACTOR_COLUMN))
         frame = transformed.with_columns(value.alias(str(name))).drop(FACTOR_COLUMN)
+        if key is not None:
+            factor_cache.put_cached(key, frame.get_column(str(name)))
     expressions = [
         _finite_expr(expression).alias(name)
         for name in names

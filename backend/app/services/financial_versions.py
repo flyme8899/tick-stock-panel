@@ -19,7 +19,7 @@ _PERIOD_CANDIDATES = ("period_end", "report_date", "end_date", "date")
 _ANNOUNCE_CANDIDATES = ("announce_date", "ann_date")
 _INTERNAL_COLUMNS = frozenset({"_period", "_published", "versions_available"})
 _ISO_DATE_PREFIX_RE = r"^\d{4}-\d{2}-\d{2}(?:$|\s|T)"
-_COMPACT_DATE_PREFIX_RE = r"^\d{8}(?:$|\s|T)"
+_COMPACT_DATE_PREFIX_RE = r"^\d{8}(?:$|\s|T|\.0+$)"
 
 
 class ReportConflictError(ValueError):
@@ -27,7 +27,7 @@ class ReportConflictError(ValueError):
 
 
 def report_day(column: str) -> pl.Expr:
-    """将日期列统一解析为 ``pl.Date``（兼容 Date/Datetime/YYYY-MM-DD/YYYYMMDD 及带时间戳字符串）。"""
+    """将日期列统一解析为 ``pl.Date``（兼容 Date/Datetime/YYYY-MM-DD/YYYYMMDD、精确整数 Float64 如 20240420.0 及带时间戳字符串）。"""
     text = pl.col(column).cast(pl.String).str.strip_chars()
     iso_part = (
         pl.when(text.str.contains(_ISO_DATE_PREFIX_RE))

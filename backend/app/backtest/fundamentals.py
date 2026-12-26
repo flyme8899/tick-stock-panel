@@ -316,18 +316,21 @@ def build_fundamental_matrices(
             # 最新一期整行的口径不一致。
             target[start:, column_index] = numeric if np.isfinite(numeric) else np.nan
 
-    has_raw_close = "raw_close" in market.fields
+    has_real_raw_close = (
+        "raw_close" in market.fields
+        and not bool(getattr(market, "raw_close_synthesized", False))
+    )
     ratio_names = [
         name
         for name in requested
         if FUNDAMENTAL_FACTORS[name]["price_ratio"] and name in resolved_names
     ]
-    if has_raw_close:
+    if has_real_raw_close:
         price_quote = market.fields["raw_close"]
     elif allow_close_fallback:
         if ratio_names:
             _warn_raw_close_fallback_once("build_fundamental_matrices", ratio_names)
-        price_quote = market.close
+        price_quote = market.fields.get("raw_close", market.close)
     else:
         price_quote = np.full(shape, np.nan, dtype=np.float32)
 
@@ -358,7 +361,13 @@ def build_fundamental_matrices(
     return result
 
 
-def attach_matrix_fundamental_fields(market: Any, data_dir: Path | None, names: Any) -> Any:
+def attach_matrix_fundamental_fields(
+    market: Any,
+    data_dir: Path | None,
+    names: Any,
+    *,
+    allow_close_fallback: bool = True,
+) -> Any:
     """把财务因子作为 matrix fields 附加到 (frozen) MarketDataMatrix 副本。"""
     import dataclasses
 
@@ -366,7 +375,12 @@ def attach_matrix_fundamental_fields(market: Any, data_dir: Path | None, names: 
     if not requested:
         return market
     snapshot = load_fundamental_snapshot(data_dir)
-    extra = build_fundamental_matrices(market, snapshot, requested)
+    extra = build_fundamental_matrices(
+        market,
+        snapshot,
+        requested,
+        allow_close_fallback=allow_close_fallback,
+    )
     if not extra:
         return market
     merged = {**dict(market.fields), **extra}

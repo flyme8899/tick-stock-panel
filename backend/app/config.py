@@ -1,6 +1,7 @@
 """全局配置 — 从环境变量 / .env 读取。"""
 from __future__ import annotations
 
+import math
 import os
 import sys
 from pathlib import Path
@@ -114,6 +115,60 @@ class Settings(BaseSettings):
     backtest_matrix_cache_max_mb: int = 512
     backtest_matrix_cache_prewarm: bool = True
     backtest_matrix_cache_prewarm_years: int = 5
+
+    # 轻量性能护栏（Wave 2 PR-5）：内存预算（0..64 GiB，0=自动探测 cgroup 或安全禁用）与因子物化缓存
+    memory_budget_gb: float = Field(
+        default=0.0,
+        validation_alias=AliasChoices("TSP_MEMORY_BUDGET_GB", "MEMORY_BUDGET_GB", "memory_budget_gb"),
+    )
+    memory_budget_timeout_s: float = Field(
+        default=30.0,
+        validation_alias=AliasChoices(
+            "TSP_MEMORY_BUDGET_TIMEOUT_S",
+            "MEMORY_BUDGET_TIMEOUT_S",
+            "memory_budget_timeout_s",
+        ),
+    )
+    factor_materialize_cache_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices(
+            "TSP_FACTOR_CACHE_ENABLED",
+            "FACTOR_MATERIALIZE_CACHE_ENABLED",
+            "factor_materialize_cache_enabled",
+        ),
+    )
+    factor_materialize_cache_max_entries: int = Field(
+        default=256,
+        validation_alias=AliasChoices(
+            "TSP_FACTOR_CACHE_MAX_ENTRIES",
+            "FACTOR_MATERIALIZE_CACHE_MAX_ENTRIES",
+            "factor_materialize_cache_max_entries",
+        ),
+    )
+    factor_materialize_cache_max_mb: int = Field(
+        default=256,
+        validation_alias=AliasChoices(
+            "TSP_FACTOR_CACHE_MAX_MB",
+            "FACTOR_MATERIALIZE_CACHE_MAX_MB",
+            "factor_materialize_cache_max_mb",
+        ),
+    )
+    factor_materialize_cache_min_rows: int = Field(
+        default=50_000,
+        validation_alias=AliasChoices(
+            "TSP_FACTOR_CACHE_MIN_ROWS",
+            "FACTOR_MATERIALIZE_CACHE_MIN_ROWS",
+            "factor_materialize_cache_min_rows",
+        ),
+    )
+    factor_materialize_cache_disk_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "TSP_FACTOR_CACHE_DISK_ENABLED",
+            "FACTOR_MATERIALIZE_CACHE_DISK_ENABLED",
+            "factor_materialize_cache_disk_enabled",
+        ),
+    )
 
     # polars collect 并发闸 — polars 共享执行器在多线程并发 collect 下存在死锁
     # (上游 #24448/#25754 同族), 限流并发是社区验证的缓解手段。background 限额
@@ -292,6 +347,18 @@ class Settings(BaseSettings):
             raise ValueError("strategy_run_all_workers must be >= 1")
         if self.strategy_run_all_first_return_s < 0:
             raise ValueError("strategy_run_all_first_return_s must be >= 0")
+        if not math.isfinite(self.memory_budget_gb) or self.memory_budget_gb < 0:
+            raise ValueError("memory_budget_gb must be finite and >= 0")
+        if self.memory_budget_gb > 64.0:
+            self.memory_budget_gb = 64.0
+        if not math.isfinite(self.memory_budget_timeout_s) or self.memory_budget_timeout_s < 0:
+            raise ValueError("memory_budget_timeout_s must be finite and >= 0")
+        if self.factor_materialize_cache_max_entries < 1:
+            raise ValueError("factor_materialize_cache_max_entries must be >= 1")
+        if self.factor_materialize_cache_max_mb < 1:
+            raise ValueError("factor_materialize_cache_max_mb must be >= 1")
+        if self.factor_materialize_cache_min_rows < 0:
+            raise ValueError("factor_materialize_cache_min_rows must be >= 0")
         return self
 
     @property

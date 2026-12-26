@@ -25,6 +25,8 @@ from app.backtest.fundamentals import (
     load_fundamental_snapshot,
 )
 from app.factors.registry import factor_columns_view as _factor_columns_view
+from app.services.memory_budget import reserve_memory
+from app.services.shared_work import SharedWork
 from app.strategy.scoring import (
     VIRTUAL_SCORING_DEPENDENCIES as DERIVED_FACTOR_DEPENDENCIES,
 )
@@ -166,6 +168,8 @@ class FactorBatchResult:
 
 
 class FactorBacktestService:
+    _panel_work = SharedWork("factor_panel_load", max_pending=16, max_entries=0, max_bytes=0)
+
     def __init__(self, engine: BacktestEngine) -> None:
         self.engine = engine
 
@@ -267,6 +271,30 @@ class FactorBacktestService:
                 elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
             )
 
+        with reserve_memory(max(0, int(panel.estimated_size())), operation="factor_batch"):
+            return self._evaluate_batch_panel(
+                panel,
+                config,
+                factor_names,
+                result_config,
+                run_id,
+                t0,
+                generation=generation,
+                regime_by_date=regime_by_date,
+            )
+
+    def _evaluate_batch_panel(
+        self,
+        panel: pl.DataFrame,
+        config: FactorBatchConfig,
+        factor_names: list[str],
+        result_config: dict,
+        run_id: str,
+        t0: float,
+        *,
+        generation: str | None,
+        regime_by_date: Mapping[object, Any] | None = None,
+    ) -> FactorBatchResult:
         # P1: 预计算共享下期收益 (仅依赖 close/date/symbol), 避免每个因子重复 shift/调仓日 JOIN。
         trading_dates = self._global_trading_dates(config)
         self._assert_data_generation(config.asset_type, generation)
@@ -408,6 +436,32 @@ class FactorBacktestService:
             verifier(asset_type, expected)
 
     def _load_factor_panel(
+        self,
+        config: FactorConfig | FactorBatchConfig,
+        factor_names: list[str],
+        *,
+        expected_generation: str | None = None,
+    ) -> pl.DataFrame:
+        work_key = (
+            id(self.engine),
+            None if config.symbols is None else tuple(sorted(str(s) for s in config.symbols)),
+            config.start,
+            config.end,
+            config.asset_type,
+            tuple(sorted(str(name) for name in factor_names)),
+            expected_generation,
+        )
+
+        def _load_once() -> pl.DataFrame:
+            return self._load_factor_panel_uncached(
+                config,
+                factor_names,
+                expected_generation=expected_generation,
+            )
+
+        return self._panel_work.run(work_key, _load_once)
+
+    def _load_factor_panel_uncached(
         self,
         config: FactorConfig | FactorBatchConfig,
         factor_names: list[str],
