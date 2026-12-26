@@ -12,9 +12,9 @@
 | ``/api/dsa/stock-context`` ``/api/dsa/sniper-lines`` 带错令牌 | 404 | 同上 |
 | ``/api/watchlist`` 无会话 | 401/403 | 业务数据一律要认证 |
 
-另外守住两个**默认值**: CORS 默认仍是 ``*``(自托管局域网不能一升级就白屏),
-cookie ``secure`` 默认仍是 False(纯 http 部署不能被锁在登录页外), 两者都要能被
-环境变量显式打开。
+另外守住两个**默认值**: CORS 默认收紧为**仅同源** (不返回通配 ``*``; 局域网/独立前端
+跨域需通过 ``TSP_CORS_ORIGINS`` 或 ``CORS_ALLOW_ORIGINS`` 显式配置), cookie ``secure``
+默认仍是 False(纯 http 部署不能被锁在登录页外), 两者都要能被环境变量显式控制。
 """
 from __future__ import annotations
 
@@ -175,37 +175,68 @@ def test_invalid_session_cookie_is_rejected(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 # --------------------------------------------------------------------------- #
-# CORS 默认值
+# CORS 默认值 (收紧为仅同源, 保留显式环境变量白名单与向后兼容)
 # --------------------------------------------------------------------------- #
 
-def test_cors_defaults_to_wildcard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """未设 TSP_CORS_ORIGINS 时仍放开所有来源。
-
-    收紧默认值会让所有"局域网另一台机器打开面板"的现有部署前端直接白屏 ——
-    安全边界的收紧必须是显式动作, 不能是升级副作用。
-    """
-    main_module = _fresh_main(monkeypatch, TSP_CORS_ORIGINS=None)
-    assert main_module._CORS_ORIGINS == ["*"]
+def test_cors_defaults_to_same_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未设 TSP_CORS_ORIGINS / CORS_ALLOW_ORIGINS 时默认仅同源, 不返回通配 '*'。"""
+    main_module = _fresh_main(
+        monkeypatch, TSP_CORS_ORIGINS=None, CORS_ALLOW_ORIGINS=None, TSP_ENABLE_API_DOCS=None,
+    )
+    assert main_module._CORS_ORIGINS == []
+    assert main_module._CORS_ALLOW_CREDENTIALS is False
+    with TestClient(main_module.app) as client:
+        resp = client.get("/health", headers={"origin": "https://evil.example.com"})
+        assert resp.headers.get("access-control-allow-origin") is None
 
 
 def test_cors_env_narrows_the_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
-    """设了就只放行列出的来源, 顺带打开 credentials。"""
+    """显式配置具体来源白名单时放行该列表并安全打开 credentials。"""
     main_module = _fresh_main(
         monkeypatch,
         TSP_CORS_ORIGINS="https://panel.example.com, http://192.168.1.20:5173/",
+        CORS_ALLOW_ORIGINS=None,
     )
     assert main_module._CORS_ORIGINS == [
         "https://panel.example.com",
         "http://192.168.1.20:5173",
     ]
+    assert main_module._CORS_ALLOW_CREDENTIALS is True
 
 
-def test_cors_env_with_only_separators_falls_back_to_wildcard(
+def test_cors_allow_origins_alias_works(monkeypatch: pytest.MonkeyPatch) -> None:
+    """兼容上游 v0.4.2 环境变量名 CORS_ALLOW_ORIGINS。"""
+    main_module = _fresh_main(
+        monkeypatch,
+        TSP_CORS_ORIGINS=None,
+        CORS_ALLOW_ORIGINS="http://192.168.1.30:5173/",
+    )
+    assert main_module._CORS_ORIGINS == ["http://192.168.1.30:5173"]
+    assert main_module._CORS_ALLOW_CREDENTIALS is True
+
+
+def test_cors_env_with_only_separators_stays_same_origin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """写成一串逗号空格不能把 allowlist 变成空列表 —— 那会让所有跨域请求全挂。"""
-    main_module = _fresh_main(monkeypatch, TSP_CORS_ORIGINS=" , ,  ")
+    """仅逗号空格的配置 fail-closed 保持仅同源, 不再静默回退通配 '*'。"""
+    main_module = _fresh_main(
+        monkeypatch, TSP_CORS_ORIGINS=" , ,  ", CORS_ALLOW_ORIGINS=None,
+    )
+    assert main_module._CORS_ORIGINS == []
+    assert main_module._CORS_ALLOW_CREDENTIALS is False
+
+
+def test_cors_explicit_wildcard_disables_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """显式 opt-in 通配 '*' 时必须关闭 allow_credentials (严禁 '*' + credentials 组合)。"""
+    main_module = _fresh_main(
+        monkeypatch, TSP_CORS_ORIGINS="*", CORS_ALLOW_ORIGINS=None, TSP_ENABLE_API_DOCS=None,
+    )
     assert main_module._CORS_ORIGINS == ["*"]
+    assert main_module._CORS_ALLOW_CREDENTIALS is False
+    with TestClient(main_module.app) as client:
+        resp = client.get("/health", headers={"origin": "https://any.example.com"})
+        assert resp.headers.get("access-control-allow-origin") == "*"
+        assert resp.headers.get("access-control-allow-credentials") is None
 
 
 def test_cors_policy_uses_the_env_value_on_a_real_request(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,13 +244,48 @@ def test_cors_policy_uses_the_env_value_on_a_real_request(monkeypatch: pytest.Mo
     main_module = _fresh_main(
         monkeypatch,
         TSP_CORS_ORIGINS="https://panel.example.com",
+        CORS_ALLOW_ORIGINS=None,
         TSP_ENABLE_API_DOCS=None,
     )
     with TestClient(main_module.app) as client:
         allowed = client.get("/health", headers={"origin": "https://panel.example.com"})
         assert allowed.headers.get("access-control-allow-origin") == "https://panel.example.com"
+        assert allowed.headers.get("access-control-allow-credentials") == "true"
         blocked = client.get("/health", headers={"origin": "https://evil.example.com"})
         assert blocked.headers.get("access-control-allow-origin") is None
+
+
+# --------------------------------------------------------------------------- #
+# 高危管理接口: 显式 require_management 门禁覆盖
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("GET", "/api/settings/api-tokens"),
+        ("POST", "/api/settings/api-tokens"),
+        ("GET", "/api/settings/api-tokens/audit"),
+        ("POST", "/api/settings/plugins/baostock/install"),
+        ("POST", "/api/strategies/code/save"),
+        ("GET", "/api/ext-data/demo/api-key"),
+    ],
+)
+def test_management_routes_reject_unauthenticated_and_bearer(
+    monkeypatch: pytest.MonkeyPatch, method: str, path: str,
+) -> None:
+    """高危管理路由在已设密码下: 未认证 → 401, 带任意 Authorization → 403/401。"""
+    from app.services import auth
+
+    monkeypatch.setattr(auth, "is_configured", lambda: True)
+    monkeypatch.setattr(auth, "is_valid_session", lambda token: False)
+    main_module = _fresh_main(
+        monkeypatch, TSP_CORS_ORIGINS=None, CORS_ALLOW_ORIGINS=None, TSP_ENABLE_API_DOCS=None,
+    )
+    with TestClient(main_module.app) as client:
+        unauth = client.request(method, path)
+        assert unauth.status_code == 401, (method, path, unauth.status_code)
+        bearer = client.request(method, path, headers={"authorization": "Bearer tsp_fake"})
+        assert bearer.status_code in (401, 403), (method, path, bearer.status_code)
 
 
 # --------------------------------------------------------------------------- #

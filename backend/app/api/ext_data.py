@@ -13,8 +13,10 @@ from pathlib import Path
 from typing import Literal
 
 import polars as pl
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
+
+from app.api.auth import require_management
 
 from app.market_time import CN_TZ, cn_today
 from app.services.ext_data import (
@@ -1164,7 +1166,10 @@ def configure_pull(request: Request, config_id: str, body: PullConfigReq):
     return {"status": "ok", "pull": config.pull.to_dict()}
 
 
-@router.get("/{config_id}/api-key")
+_MANAGE = [Depends(require_management)]
+
+
+@router.get("/{config_id}/api-key", dependencies=_MANAGE)
 def get_pull_api_key(request: Request, config_id: str):
     """查询拉取接口 API Key 状态。只返回脱敏值, 不返回明文。"""
     store = _store(request)
@@ -1178,7 +1183,7 @@ def get_pull_api_key(request: Request, config_id: str):
     return {"key_set": bool(key), "masked_key": secrets_store.mask(key) if key else ""}
 
 
-@router.put("/{config_id}/api-key")
+@router.put("/{config_id}/api-key", dependencies=_MANAGE)
 def set_pull_api_key(request: Request, config_id: str, body: ApiKeyReq):
     """设置 (或空串清除) 拉取接口的 API Key, 存 secrets.json (权限 0600)。"""
     store = _store(request)

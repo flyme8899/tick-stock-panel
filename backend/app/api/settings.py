@@ -8,10 +8,11 @@ import logging
 import time
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import secrets_store
+from app.api.auth import require_management
 from app.data_providers.custom.config import MAX_TIMEOUT
 from app.tickflow import client as tf_client
 from app.tickflow.policy import (
@@ -25,6 +26,7 @@ from app.tickflow.policy import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+_MANAGE = [Depends(require_management)]
 
 # 默认端点 —— endpoints.json 列表第一项,UI"当前使用"始终对齐此项。
 # 注意:Free 模式 SDK 实际走 free-api(免费数据通道),但 UI 显示统一用默认节点。
@@ -130,7 +132,7 @@ def switch_endpoint(req: SwitchEndpointIn, request: Request) -> dict:
     }
 
 
-@router.post("/tickflow-key")
+@router.post("/tickflow-key", dependencies=_MANAGE)
 def save_tickflow_key(req: TickflowKeyIn, request: Request) -> dict:
     """保存 TickFlow API Key 并立即重新探测能力。
 
@@ -213,7 +215,7 @@ def save_tickflow_key(req: TickflowKeyIn, request: Request) -> dict:
     }
 
 
-@router.delete("/tickflow-key")
+@router.delete("/tickflow-key", dependencies=_MANAGE)
 def clear_tickflow_key(request: Request) -> dict:
     """清除 Key,退回无档(none)。
 
@@ -262,7 +264,7 @@ class AiSettingsIn(BaseModel):
     round_checkpoint: int | None = None    # 助手工具轮次检查点; 0=不检查
 
 
-@router.post("/ai")
+@router.post("/ai", dependencies=_MANAGE)
 def save_ai_settings(req: AiSettingsIn) -> dict:
     """保存 AI 配置（全部持久化到 secrets.json）"""
     from app.config import settings
@@ -366,7 +368,7 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
     }
 
 
-@router.delete("/ai")
+@router.delete("/ai", dependencies=_MANAGE)
 def clear_ai_settings() -> dict:
     """一键清空 AI 配置(provider / base_url / api_key / model)。
 
@@ -646,7 +648,7 @@ def get_capability_matrix() -> dict:
     )
 
 
-@router.post("/plugin-key")
+@router.post("/plugin-key", dependencies=_MANAGE)
 def save_plugin_key(req: PluginKeyIn) -> dict:
     """保存插件 API Key(先探后存, 对齐 /tickflow-key 语义)。
 
@@ -673,7 +675,7 @@ def save_plugin_key(req: PluginKeyIn) -> dict:
     }
 
 
-@router.delete("/plugin-key/{name}")
+@router.delete("/plugin-key/{name}", dependencies=_MANAGE)
 def clear_plugin_key(name: str) -> dict:
     """清除插件的界面配置 Key(secrets.json);.env 里的同名变量仍然生效。"""
     from app.data_providers import custom as custom_sources
@@ -693,7 +695,7 @@ def clear_plugin_key(name: str) -> dict:
     }
 
 
-@router.post("/data-sources/reload")
+@router.post("/data-sources/reload", dependencies=_MANAGE)
 def reload_data_sources() -> dict:
     """重新加载 data_sources/*.yaml。"""
     from app.data_providers import custom as custom_sources
@@ -701,7 +703,7 @@ def reload_data_sources() -> dict:
     return list_data_sources()
 
 
-@router.post("/plugins/{name}/install")
+@router.post("/plugins/{name}/install", dependencies=_MANAGE)
 def install_plugin(name: str) -> dict:
     """安装指定插件的依赖 (npm install / pip install), 完成后重新扫描。
 
@@ -720,7 +722,7 @@ def install_plugin(name: str) -> dict:
     return result
 
 
-@router.delete("/plugins/{name}/install")
+@router.delete("/plugins/{name}/install", dependencies=_MANAGE)
 def uninstall_plugin(name: str) -> dict:
     """卸载指定插件的依赖 (删除 node_modules / pip uninstall), 完成后重新扫描。
 
@@ -757,7 +759,7 @@ def get_data_source(name: str) -> dict:
     return cfg
 
 
-@router.post("/data-sources")
+@router.post("/data-sources", dependencies=_MANAGE)
 def save_data_source(req: CustomSourceIn) -> dict:
     """创建或更新一个自定义数据源 yaml, 保存后自动 reload。"""
     from app.data_providers import custom as custom_sources
@@ -771,7 +773,7 @@ def save_data_source(req: CustomSourceIn) -> dict:
     return list_data_sources()
 
 
-@router.delete("/data-sources/{name}")
+@router.delete("/data-sources/{name}", dependencies=_MANAGE)
 def delete_data_source(name: str, request: Request) -> dict:
     """删除一个自定义数据源 yaml, 保存后自动 reload。
 
@@ -2020,28 +2022,35 @@ def update_review_push(req: ReviewPushIn) -> dict:
 class ApiTokenCreateIn(BaseModel):
     name: str
     scopes: list[str]
+    mcp_only: bool = False
+    local_mcp: bool = False
 
 
-@router.get("/api-tokens")
+@router.get("/api-tokens", dependencies=_MANAGE)
 def api_tokens_list(request: Request) -> dict:
     from app.services import api_tokens as svc
 
     return {"tokens": svc.list_tokens(request.app.state.repo.store.data_dir)}
 
 
-@router.post("/api-tokens")
+@router.post("/api-tokens", dependencies=_MANAGE)
 def api_tokens_create(body: ApiTokenCreateIn, request: Request) -> dict:
     """创建 Token — 明文只在本次响应出现一次, 前端弹窗提示立即保存。"""
     from app.services import api_tokens as svc
 
     try:
-        record, plaintext = svc.create_token(request.app.state.repo.store.data_dir, body.name, body.scopes)
+        record, plaintext = svc.create_token(
+            request.app.state.repo.store.data_dir,
+            body.name,
+            body.scopes,
+            mcp_only=bool(body.mcp_only or body.local_mcp),
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"token": record, "plaintext": plaintext}
 
 
-@router.delete("/api-tokens/{token_id}")
+@router.delete("/api-tokens/{token_id}", dependencies=_MANAGE)
 def api_tokens_revoke(token_id: str, request: Request) -> dict:
     from app.services import api_tokens as svc
 
@@ -2050,7 +2059,7 @@ def api_tokens_revoke(token_id: str, request: Request) -> dict:
     return {"status": "revoked", "id": token_id}
 
 
-@router.get("/api-tokens/audit")
+@router.get("/api-tokens/audit", dependencies=_MANAGE)
 def api_tokens_audit(request: Request) -> dict:
     """Token 审计: 哪些该轮换、哪些长期没用过(只读, 不改任何存储)。
 

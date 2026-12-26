@@ -38,6 +38,8 @@ def issue_ticket(request: Request):
     record = api_tokens.verify_token(request.app.state.repo.store.data_dir, plaintext)
     if record is None:
         raise HTTPException(status_code=401, detail="API Token 无效或已吊销")
+    if api_tokens.is_mcp_token_plaintext(plaintext) or api_tokens.is_mcp_token_record(record):
+        raise HTTPException(status_code=403, detail="MCP 专用令牌不支持事件流票据")
     try:
         ticket, ttl = event_tickets.issue(record.get("scopes", []))
     except RuntimeError as e:

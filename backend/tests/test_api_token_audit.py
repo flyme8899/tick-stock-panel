@@ -218,17 +218,19 @@ def test_audit_does_not_leak_the_hash(tmp_path: Path) -> None:
 # 端点接线
 # --------------------------------------------------------------------------- #
 
-def test_audit_endpoint_is_wired(tmp_path: Path) -> None:
+def test_audit_endpoint_is_wired(tmp_path: Path, monkeypatch) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
     from app.api import settings as settings_api
+    from app.services import auth as auth_service
 
+    monkeypatch.setattr(auth_service, "is_configured", lambda: False)
     _write_tokens(tmp_path, [_record("a", age_days=100, idle_days=1)])
     app = FastAPI()
     app.include_router(settings_api.router)
     app.state.repo = type("R", (), {"store": type("S", (), {"data_dir": tmp_path})()})()
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:3018", client=("127.0.0.1", 50000)) as client:
         resp = client.get("/api/settings/api-tokens/audit")
         assert resp.status_code == 200, resp.text
         body = resp.json()

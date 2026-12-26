@@ -1,6 +1,7 @@
 """PR #284 收口 P2：真实 main app 中间件顺序 CORS → auth → IngestBodyLimit → router。"""
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,9 +21,11 @@ def _oversized_body() -> bytes:
 
 
 @pytest.fixture
-def main_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, object]:
+def main_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TSP_CORS_ORIGINS", _ORIGIN)
     from app import main as main_module
 
+    main_module = importlib.reload(main_module)
     monkeypatch.setattr(main_module, "settings", SimpleNamespace(data_dir=tmp_path))
 
     def _configured() -> bool:
@@ -33,7 +36,9 @@ def main_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestCl
 
     monkeypatch.setattr(auth_service, "is_configured", _configured)
     monkeypatch.setattr(auth_service, "is_valid_session", _invalid_session)
-    return TestClient(main_module.app), main_module
+    yield TestClient(main_module.app), main_module
+    monkeypatch.delenv("TSP_CORS_ORIGINS", raising=False)
+    importlib.reload(main_module)
 
 
 def _has_cors_header(resp) -> bool:

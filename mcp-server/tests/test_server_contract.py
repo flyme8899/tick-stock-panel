@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import os
+import subprocess
 import sys
 from datetime import date
 from pathlib import Path
@@ -37,14 +39,14 @@ class _Recorder:
         return httpx.Response(
             200,
             text='{"ok": true}',
-            request=httpx.Request(method, "http://panel.test" + path),
+            request=httpx.Request(method, "http://127.0.0.1:3018" + path),
         )
 
 
 @pytest.fixture
 def srv(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("TSP_TOKEN", "tsp_test_token")
-    monkeypatch.setenv("TSP_BASE", "http://panel.test")
+    monkeypatch.setenv("TSP_TOKEN", "tspmcp_test_token")
+    monkeypatch.setenv("TSP_BASE", "http://127.0.0.1:3018")
     monkeypatch.setenv(
         "TSP_SCOPES", "read:market,read:ext,read:analysis,run:backtest,write:ext"
     )
@@ -54,6 +56,7 @@ def srv(monkeypatch: pytest.MonkeyPatch):
     fresh_client = module._client
     recorder = _Recorder()
     recorder.default_timeout = fresh_client.timeout  # 记录未覆盖 timeout 时的默认值（60s）
+    recorder.fresh_client = fresh_client
     module._client = recorder
     try:
         yield module, recorder
@@ -213,7 +216,7 @@ def test_missing_token_returns_readable_error_without_request(srv, monkeypatch) 
 
 def test_call_http_status_error_returns_readable_error(srv) -> None:
     module, _recorder = srv
-    request = httpx.Request("GET", "http://panel.test/api/overview/market")
+    request = httpx.Request("GET", "http://127.0.0.1:3018/api/overview/market")
     response = httpx.Response(422, json={"detail": "bad symbol"}, request=request)
 
     class _StatusErrorClient:
@@ -226,7 +229,7 @@ def test_call_http_status_error_returns_readable_error(srv) -> None:
 
 def test_call_http_status_error_non_json_body_falls_back_to_text(srv) -> None:
     module, _recorder = srv
-    request = httpx.Request("GET", "http://panel.test/api/overview/market")
+    request = httpx.Request("GET", "http://127.0.0.1:3018/api/overview/market")
     response = httpx.Response(500, text="oops", request=request)
 
     class _TextErrorClient:
@@ -242,7 +245,7 @@ def test_call_http_error_returns_readable_error(srv) -> None:
 
     class _ConnectErrorClient:
         def request(self, method: str, path: str, **kwargs) -> httpx.Response:
-            raise httpx.ConnectError("boom", request=httpx.Request(method, "http://panel.test" + path))
+            raise httpx.ConnectError("boom", request=httpx.Request(method, "http://127.0.0.1:3018" + path))
 
     module._client = _ConnectErrorClient()
     out = module.get_market_overview()
@@ -415,3 +418,100 @@ def test_run_backtest_rejects_out_of_range_days_without_request(srv, bad) -> Non
 
     assert "10..2000" in out
     assert recorder.calls == []
+
+
+# ── 本机回环与专用 MCP Token 隔离契约 ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("http://127.0.0.1:3018/", "http://127.0.0.1:3018"),
+        ("http://LOCALHOST:3001", "http://127.0.0.1:3001"),
+        ("https://[::1]", "https://[::1]"),
+        ("http://[::1]:3018/", "http://[::1]:3018"),
+    ],
+)
+def test_local_base_accepts_explicit_loopback_origins(srv, raw: str, expected: str) -> None:
+    module, _ = srv
+    assert module._local_base(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "http://0.0.0.0:3018",
+        "http://192.168.1.42:3018",
+        "https://panel.example",
+        "http://localhost.example",
+        "http://127.0.0.1@panel.example",
+        "http://user@localhost:3018",
+        "http://[::]:3018",
+        "http://[::ffff:10.0.0.1]:3018",
+        "http://localhost:3018/path",
+        "http://localhost:3018?q=1",
+        "http://localhost:3018#frag",
+        "ftp://localhost:3018",
+        "http://localhost:0",
+        "http://localhost:65536",
+    ],
+)
+def test_local_base_rejects_non_loopback_and_malformed_urls(srv, raw: str) -> None:
+    module, _ = srv
+    with pytest.raises(ValueError, match="TSP_BASE"):
+        module._local_base(raw)
+
+
+def test_http_client_disables_proxy_env_redirects_and_tags_mcp_channel(srv) -> None:
+    _module, recorder = srv
+    client = recorder.fresh_client
+    assert client._trust_env is False
+    assert client.follow_redirects is False
+    assert client.headers.get("x-tsp-channel") == "mcp"
+
+
+def test_call_rejects_non_mcp_token_at_runtime_without_request(srv, monkeypatch) -> None:
+    module, recorder = srv
+    monkeypatch.setattr(module, "TOKEN", "tsp_regular_token_should_be_blocked")
+
+    out = module.get_market_overview()
+
+    assert "tspmcp_" in out
+    assert "tsp_regular_token_should_be_blocked" not in out
+    assert recorder.calls == []
+
+
+@pytest.mark.parametrize(
+    "base,token,expected_field",
+    [
+        ("https://remote.example", "tspmcp_secret_val_123", "TSP_BASE"),
+        ("http://192.168.1.10:3018", "tspmcp_secret_val_456", "TSP_BASE"),
+        ("http://127.0.0.1:3018", "tsp_regular_secret_789", "TSP_TOKEN"),
+    ],
+)
+def test_startup_fails_closed_without_leaking_token(
+    base: str, token: str, expected_field: str,
+) -> None:
+    env = {
+        **os.environ,
+        "TSP_BASE": base,
+        "TSP_TOKEN": token,
+        "PYTHONPATH": str(_SRC),
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "tsp_mcp_server.server"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert expected_field in result.stderr
+    assert token not in result.stderr
+    assert token not in result.stdout

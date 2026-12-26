@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
@@ -20,6 +21,7 @@ from pydantic import Field
 
 logger = logging.getLogger(__name__)
 
+MCP_TOKEN_PREFIX = "tspmcp_"
 MAX_EXT_QUERY_LIMIT = 200
 MAX_WRITE_EXT_ROWS = 1000  # 面板 IngestReq.rows 上限 5000；MCP 侧更保守，要求分批
 MAX_BACKTEST_SYMBOLS = 50
@@ -27,8 +29,31 @@ MIN_BACKTEST_DAYS = 10
 MAX_BACKTEST_DAYS = 2000
 CN_TZ = timezone(timedelta(hours=8))
 
-BASE = os.environ.get("TSP_BASE", "http://127.0.0.1:3018").rstrip("/")
+
+def _local_base(raw: str) -> str:
+    """只接受显式本机回环源地址并规范化重构 URL，防止 DNS / 代理 / 解析差异转向远端。"""
+    match = re.fullmatch(
+        r"(https?)://(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?/?",
+        raw.strip(),
+        re.ASCII | re.IGNORECASE,
+    )
+    if not match or (match[3] and not 1 <= int(match[3]) <= 65535):
+        raise ValueError("TSP_BASE 仅支持本机回环后端地址，例如 http://127.0.0.1:3018")
+    scheme, host, port = match.groups()
+    norm_host = "[::1]" if host.lower() == "[::1]" else "127.0.0.1"
+    return f"{scheme.lower()}://{norm_host}" + (f":{int(port)}" if port else "")
+
+
+try:
+    BASE = _local_base(os.environ.get("TSP_BASE", "http://127.0.0.1:3018"))
+except ValueError as exc:
+    raise SystemExit(str(exc)) from None
+
 TOKEN = os.environ.get("TSP_TOKEN", "")
+if TOKEN and not TOKEN.startswith(MCP_TOKEN_PREFIX):
+    raise SystemExit(
+        "TSP_TOKEN 需要本机 MCP 专用令牌 (tspmcp_ 开头)，请在面板「设置 → 开放接口」新建 Token 并启用本机 MCP 隔离"
+    )
 SCOPES = {s.strip() for s in os.environ.get(
     "TSP_SCOPES", "read:market,read:ext,read:analysis",
 ).split(",") if s.strip()}
@@ -43,7 +68,12 @@ mcp = MCPServer(
 
 _client = httpx.Client(
     base_url=BASE,
-    headers={"Authorization": f"Bearer {TOKEN}"},
+    trust_env=False,
+    follow_redirects=False,
+    headers={
+        "Authorization": f"Bearer {TOKEN}",
+        "X-TSP-Channel": "mcp",
+    },
     timeout=60.0,
 )
 
@@ -51,7 +81,9 @@ _client = httpx.Client(
 def _call(method: str, path: str, **kw) -> str:
     """调面板开放接口; 非 2xx 返回可读错误 (LLM 能据此纠正参数)。"""
     if not TOKEN:
-        return "错误: 未设置 TSP_TOKEN (面板 → 设置 → 开放接口 → 新建 Token)"
+        return "错误: 未设置 TSP_TOKEN (面板 → 设置 → 开放接口 → 新建本机 MCP 专用令牌 tspmcp_)"
+    if not TOKEN.startswith(MCP_TOKEN_PREFIX):
+        return "错误: TSP_TOKEN 必须是本机 MCP 专用令牌 (tspmcp_ 开头)"
     try:
         r = _client.request(method, path, **kw)
         r.raise_for_status()
@@ -248,8 +280,8 @@ if _has("run:backtest"):
 
 def main() -> None:
     if not TOKEN:
-        raise SystemExit("未设置 TSP_TOKEN 环境变量 — 面板 → 设置 → 开放接口 → 新建 Token")
-    mcp.run()  # stdio 传输, 由 MCP 客户端拉起
+        raise SystemExit("未设置 TSP_TOKEN，请在面板「设置 → 开放接口」新建本机 MCP 专用令牌 (tspmcp_)")
+    mcp.run(transport="stdio")  # stdio 传输, 由 MCP 客户端拉起
 
 
 if __name__ == "__main__":

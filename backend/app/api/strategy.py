@@ -14,9 +14,11 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from app.api.auth import require_management
 
 from app.backtest.minute_trigger import MINUTE_EXIT_TRIGGER_SIGNALS
 from app.services.ndjson_heartbeat import with_heartbeat
@@ -33,6 +35,7 @@ from app.strategy.scoring import (
 from app.strategy.validation_status import LABELS as VALIDATION_LABELS
 
 router = APIRouter(prefix="/api/strategies", tags=["strategies"])
+_MANAGE = [Depends(require_management)]
 logger = logging.getLogger(__name__)
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -1091,7 +1094,7 @@ def validate_strategy_code(req: StrategyCodeValidateRequest, request: Request):
         return {"valid": False, "error": str(e), "code": req.code, "meta": {}}
 
 
-@router.post("/code/save")
+@router.post("/code/save", dependencies=_MANAGE)
 def save_strategy_code(req: StrategyCodeSaveRequest, request: Request):
     try:
         return _save_strategy_code(req, request)
@@ -1218,7 +1221,7 @@ def _save_composite_strategy(req: StrategyCompositeSaveRequest, request: Request
     }
 
 
-@router.post("/composite/save")
+@router.post("/composite/save", dependencies=_MANAGE)
 def save_composite_strategy(req: StrategyCompositeSaveRequest, request: Request):
     try:
         return _save_composite_strategy(req, request)
@@ -1226,7 +1229,7 @@ def save_composite_strategy(req: StrategyCompositeSaveRequest, request: Request)
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
-@router.post("/ai/save")
+@router.post("/ai/save", dependencies=_MANAGE)
 async def ai_save(req: AISaveRequest, request: Request):
     try:
         save_req = StrategyCodeSaveRequest(
@@ -1244,7 +1247,7 @@ async def ai_save(req: AISaveRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
-@router.post("/{strategy_id}/publish")
+@router.post("/{strategy_id}/publish", dependencies=_MANAGE)
 def publish_ai_strategy(strategy_id: str, request: Request):
     """把 research_only 的 AI 草稿策略翻转为公开(research_only=False)。
 
@@ -1283,7 +1286,7 @@ def publish_ai_strategy(strategy_id: str, request: Request):
     return {"ok": True, "strategy_id": sid}
 
 
-@router.delete("/{strategy_id}")
+@router.delete("/{strategy_id}", dependencies=_MANAGE)
 def delete_strategy(strategy_id: str, request: Request):
     """删除自定义策略 — 清除源文件、运行时注册和关联状态。内置策略不可删除。"""
 
@@ -1343,7 +1346,7 @@ def delete_strategy(strategy_id: str, request: Request):
 # ── 热重载 ───────────────────────────────────────────────────────────
 
 
-@router.post("/reload")
+@router.post("/reload", dependencies=_MANAGE)
 def reload_strategies(request: Request):
     engine = _get_engine(request)
     try:

@@ -667,23 +667,40 @@ def _split_origins(raw: str) -> list[str]:
 
 
 def _cors_origins() -> list[str]:
-    """CORS 允许的来源: ``TSP_CORS_ORIGINS`` 未设时保持 ``*``(自托管局域网场景)。
+    """CORS 允许的来源: 默认为空 (仅允许同源访问, 不返回通配 ``*``)。
 
-    设了就**只**放行列出的来源。收紧到具体来源时顺手打开 credentials: 浏览器规范
-    禁止 ``allow_origins=["*"]`` 与 ``allow_credentials=True`` 共存, 但具体来源没有这个
-    限制 —— 收紧来源的人通常正是想用 cookie/凭据的那类部署。
-
-    不改成"默认只允许同源": 这是自托管面板, 用户常从局域网另一台机器开页面, 默认收紧
-    会让一大批现有部署的前端直接白屏。安全边界的收紧应当是显式动作, 不是升级副作用。
+    兼容性:
+      - 优先读取 ``TSP_CORS_ORIGINS``, 其次 ``CORS_ALLOW_ORIGINS`` (兼容上游 v0.4.2
+        环境变量名), 均未设时回退 ``settings.cors_allow_origins``。
+      - 生产静态托管 / Docker / Vite dev proxy 均天然同源; 确需独立外部前端或局域网
+        跨源访问时, 请显式配置具体来源白名单 (或显式设为 ``*`` 启用无凭据通配)。
+      - 仅分隔符/空白的配置 fail-closed 返回空列表, 不再静默回退 ``*``。
     """
-    raw = os.environ.get("TSP_CORS_ORIGINS", "").strip()
+    if "TSP_CORS_ORIGINS" in os.environ:
+        raw = os.environ["TSP_CORS_ORIGINS"].strip()
+    elif "CORS_ALLOW_ORIGINS" in os.environ:
+        raw = os.environ["CORS_ALLOW_ORIGINS"].strip()
+    else:
+        raw = settings.cors_allow_origins.strip()
     if not raw:
-        return ["*"]
-    origins = _split_origins(raw)
-    return origins or ["*"]
+        return []
+    return _split_origins(raw)
 
 
 _CORS_ORIGINS = _cors_origins()
+# 浏览器规范严禁 allow_origins 含 "*" 与 allow_credentials=True 共存:
+# 仅在显式配置具体来源白名单 (且不含 "*") 时允许凭据, 通配 "*" 一律关闭 credentials。
+_CORS_ALLOW_CREDENTIALS = bool(_CORS_ORIGINS) and ("*" not in _CORS_ORIGINS)
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _is_mcp_channel_request(request: Request) -> bool:
+    """是否声明来自本机 MCP 桥接通道 (X-TSP-Channel: mcp 或 X-TSP-MCP: 1)。"""
+    channel = (request.headers.get("x-tsp-channel") or "").strip().lower()
+    if channel == "mcp":
+        return True
+    flag = (request.headers.get("x-tsp-mcp") or "").strip().lower()
+    return flag in ("1", "true", "yes", "on")
 
 app = FastAPI(
     title="Tick Stock Panel",
@@ -757,6 +774,14 @@ async def auth_middleware(request: Request, call_next):
     # CORS 预检不带凭据, 直接放行 (CORSMiddleware 在外层应答)
     if request.method == "OPTIONS":
         return await call_next(request)
+    # 防跨站写请求 (CSRF / 恶意网页直打本机面板): 非 Bearer 写操作拒绝跨站 Origin / Sec-Fetch-Site
+    authz = request.headers.get("authorization", "")
+    if (
+        request.method in _MUTATING_METHODS
+        and not authz.startswith("Bearer ")
+        and auth_api.is_cross_origin_request(request, _CORS_ORIGINS)
+    ):
+        return JSONResponse(status_code=403, content={"detail": "拒绝跨站写请求"})
     # 白名单放行(设密码/登录/探活本身不拦)
     if path.startswith(_AUTH_WHITELIST_PREFIX) or path in _AUTH_WHITELIST_EXACT:
         return await call_next(request)
@@ -786,11 +811,16 @@ async def auth_middleware(request: Request, call_next):
         return JSONResponse(status_code=404, content={"detail": "未启用"})
 
     # ── API Token 通道 (外部调用方; 与密码会话并行, 见 open-platform-plan §4) ──
-    authz = request.headers.get("authorization", "")
     if authz.startswith("Bearer "):
         from app.services import api_gateway
+        plaintext = authz[len("Bearer "):].strip()
         verdict = api_gateway.evaluate(
-            settings.data_dir, request.method, path, authz[len("Bearer "):].strip(),
+            settings.data_dir,
+            request.method,
+            path,
+            plaintext,
+            direct_loopback=auth_api.is_direct_loopback(request),
+            mcp_channel=_is_mcp_channel_request(request),
         )
         if verdict["status"] is not None:
             return JSONResponse(
@@ -833,18 +863,17 @@ async def auth_middleware(request: Request, call_next):
     return JSONResponse(status_code=401, content={"detail": "未登录或会话已过期"})
 
 
-# CORS: 默认放开所有来源 (自托管场景, 局域网访问)。最后注册，确保它位于最外层，
-# auth/体积限制的 401/413 拒绝响应也带 CORS 头。
-# 注: allow_credentials=True 与 allow_origins=['*'] 不能共存 (浏览器规范),
-# 所以通配时关闭 credentials, 认证本就走 cookie/header 二选一 —— 需要凭据的部署
-# 请设 TSP_CORS_ORIGINS 收窄到具体来源, 那时 credentials 自动打开。
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_CORS_ORIGINS,
-    allow_credentials=_CORS_ORIGINS != ["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# CORS: 默认仅同源 (_CORS_ORIGINS 为空时不挂载 CORSMiddleware, 不返回 Access-Control-Allow-Origin)。
+# 显式配置 TSP_CORS_ORIGINS / CORS_ALLOW_ORIGINS 时注册在最外层, 确保 auth/体积限制的
+# 401/413 拒绝响应也带合法 CORS 头。含 "*" 时强制 allow_credentials=False。
+if _CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_CORS_ORIGINS,
+        allow_credentials=_CORS_ALLOW_CREDENTIALS,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 # 路由
 app.include_router(core_router)
