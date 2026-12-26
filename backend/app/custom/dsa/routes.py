@@ -271,7 +271,7 @@ def build_router() -> APIRouter:
             ]
             raise HTTPException(status_code=422, detail=errors) from exc
         try:
-            return register(body.model_dump())
+            return register(body.model_dump(exclude_unset=True))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -365,7 +365,7 @@ def _lines_from_payload_checked(
     name = str(payload.get("name") or "")[:40]
     nested = payload.get("levels") if isinstance(payload.get("levels"), dict) else {}
     raw_levels = {
-        key: (payload.get(key) if key in payload else nested.get(key))
+        key: (payload[key] if payload.get(key) is not None else nested.get(key))
         for key, _kind, _label, _direction in _LEVELS
     }
     validation = validate_sniper_levels(raw_levels, source=payload)

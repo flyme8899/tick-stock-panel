@@ -562,3 +562,137 @@ def test_sniper_line_request_model_rejects_bool_and_nonfinite_before_coercion(ba
         SniperLineRequest.model_validate({"symbol": "000005", "ideal_buy": bad_val})
     with pytest.raises(ValidationError):
         SniperLineRequest.model_validate({"symbol": "000005", "stop_loss": bad_val})
+
+
+# ── R3 [P2-1]：FastAPI 嵌套 levels 透传、倒挂拦截与 bool/NaN 422 拒收 ──
+
+
+def test_route_sniper_lines_nested_levels_valid_inverted_and_422(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, path = _route_client(tmp_path, monkeypatch)
+    fresh_ts = datetime.now(CN).isoformat(timespec="seconds")
+
+    # 1) 合法嵌套 levels（顶层不传价位，不应被 None 遮蔽）
+    ok_resp = client.post(
+        "/api/dsa/sniper-lines",
+        json={
+            "symbol": "600519",
+            "name": "贵州茅台",
+            "analysis_id": "nested-ok",
+            "analyzed_at": fresh_ts,
+            "levels": {
+                "ideal_buy": 100.0,
+                "secondary_buy": 95.0,
+                "stop_loss": 90.0,
+                "take_profit": 120.0,
+            },
+        },
+    )
+    assert ok_resp.status_code == 200
+    ok_body = ok_resp.json()
+    assert ok_body["replaced"] is True
+    assert ok_body["rejected"] is False
+    assert {row["kind"]: row["price"] for row in ok_body["lines"]} == {
+        "buy": 100.0,
+        "secondary_buy": 95.0,
+        "stop": 90.0,
+        "target": 120.0,
+    }
+
+    # 2) 嵌套 levels 倒挂（secondary_buy=13 > take_profit=12）必须返回 rejected=True 且不覆盖旧线
+    inv_resp = client.post(
+        "/api/dsa/sniper-lines",
+        json={
+            "symbol": "600519",
+            "name": "贵州茅台",
+            "analysis_id": "nested-inv",
+            "analyzed_at": fresh_ts,
+            "ideal_buy": None,
+            "levels": {
+                "secondary_buy": 13.0,
+                "take_profit": 12.0,
+            },
+        },
+    )
+    assert inv_resp.status_code == 200
+    inv_body = inv_resp.json()
+    assert inv_body["replaced"] is False
+    assert inv_body["rejected"] is True
+    assert "inverted:take_profit<=secondary_buy" in inv_body["rejected_reasons"]
+    assert {row["kind"]: row["price"] for row in sniper.chart_levels("600519.SH", path=path)} == {
+        "buy": 100.0,
+        "secondary_buy": 95.0,
+        "stop": 90.0,
+        "target": 120.0,
+    }
+
+    # 3) 嵌套 levels 含 bool / NaN 必须返回 HTTP 422
+    for raw_json in (
+        '{"symbol": "600519", "levels": {"ideal_buy": true}}',
+        '{"symbol": "600519", "levels": {"stop_loss": "NaN"}}',
+        '{"symbol": "600519", "levels": {"take_profit": NaN}}',
+    ):
+        bad_resp = client.post(
+            "/api/dsa/sniper-lines",
+            content=raw_json.encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert bad_resp.status_code == 422, f"expected 422 for {raw_json}, got {bad_resp.status_code}"
+
+
+# ── R3 [P2-2]：中文买点纪律文案放行 vs 纯非买/追高警示/离场抑制 ──
+
+
+@pytest.mark.parametrize(
+    "advice",
+    [
+        "回调买入，切勿追高",
+        "低吸买入，不要追高",
+        "逢低买，勿追高",
+        "建议买入，跌破95止损离场",
+        "分批买入，跌破MA20止损离场",
+    ],
+)
+def test_chinese_buy_advice_with_chase_caution_or_stop_loss_exit_is_allowed(advice: str) -> None:
+    res = SimpleNamespace(
+        success=True,
+        code="600519",
+        name="贵州茅台",
+        operation_advice=advice,
+        get_sniper_points=lambda: {"ideal_buy": 100.0, "stop_loss": 95.0, "take_profit": 120.0},
+    )
+    payload = bridge.sniper_payload(res, query_id="q-zh-buy", history_id=31)
+    assert payload is not None
+    assert payload["ideal_buy"] == 100.0
+    assert payload["stop_loss"] == 95.0
+    assert payload["take_profit"] == 120.0
+    assert not payload.get("rejected_reasons")
+
+
+@pytest.mark.parametrize(
+    "advice",
+    [
+        "切勿追高",
+        "不要追高",
+        "勿追高",
+        "建议离场",
+        "不建议追高买入",
+        "卖出离场",
+        "清仓离场",
+    ],
+)
+def test_chinese_non_buy_or_pure_chase_caution_suppresses_buy(advice: str) -> None:
+    res = SimpleNamespace(
+        success=True,
+        code="600519",
+        name="贵州茅台",
+        operation_advice=advice,
+        get_sniper_points=lambda: {"ideal_buy": 100.0, "stop_loss": 95.0, "take_profit": 120.0},
+    )
+    payload = bridge.sniper_payload(res, query_id="q-zh-block", history_id=32)
+    assert payload is not None
+    assert payload["ideal_buy"] is None
+    assert payload["stop_loss"] == 95.0
+    assert payload["take_profit"] == 120.0
+    assert any(r.startswith("guardrail_suppressed_buy:") for r in payload.get("rejected_reasons", []))

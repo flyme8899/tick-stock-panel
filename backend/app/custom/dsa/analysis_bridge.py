@@ -52,7 +52,6 @@ _HARD_NON_BUY_ADVICE_ZH = (
     "清仓",
     "空仓",
     "回避",
-    "离场",
     "建议离场",
     "暂不买入",
     "不建议买入",
@@ -65,11 +64,15 @@ _HARD_NON_BUY_ADVICE_ZH = (
     "勿买",
     "先不买",
 )
+_HARD_EXIT_ADVICE_ZH_RE = re.compile(r"(?<!止损)离场")
 _NEGATED_BUY_ADVICE_ZH_RE = re.compile(
-    r"(?:(?:暂不|不建议|不宜|不应|禁止|不要|避免|别|勿|先不|切忌|切勿)[^，,。；;！!？?\r\n]{0,12}(?:买入|加仓|建仓|增持|追高|追涨|买)|(?<!买)不买(?:入)?)"
+    r"(?:(?:暂不|不建议|不宜|不应|禁止|不要|避免|别|勿|先不|切忌|切勿)[^，,。；;！!？?\r\n]{0,12}(?:买入|加仓|建仓|增持|买)|(?<!买)不买(?:入)?)"
+)
+_CHASE_CAUTION_ZH_RE = re.compile(
+    r"(?:暂不|不建议|不宜|不应|禁止|不要|避免|别|勿|先不|切忌|切勿)[^，,。；;！!？?\r\n]{0,8}(?:追高|追涨)"
 )
 _PASSIVE_ADVICE_ZH = ("观望", "等待", "持有")
-_BUY_ADVICE_ZH = ("买入", "加仓", "建仓", "增持")
+_BUY_ADVICE_ZH = ("买入", "加仓", "建仓", "增持", "逢低买")
 _HARD_NON_BUY_ADVICE_EN_RE = re.compile(
     r"(?<![a-z0-9_])("
     r"do\s+not\s+buy|don['’]t\s+buy|not\s+(?:recommended|advised|suggested)\s+to\s+buy|"
@@ -390,12 +393,16 @@ def _classify_non_buy_text(text: str) -> bool:
         return False
     if any(marker in cleaned for marker in _HARD_NON_BUY_ADVICE_ZH):
         return True
+    if _HARD_EXIT_ADVICE_ZH_RE.search(cleaned):
+        return True
     if _NEGATED_BUY_ADVICE_ZH_RE.search(cleaned):
         return True
     if _HARD_NON_BUY_ADVICE_EN_RE.search(cleaned):
         return True
     has_buy_zh = any(marker in cleaned for marker in _BUY_ADVICE_ZH)
     has_buy_en = bool(_BUY_ADVICE_EN_RE.search(cleaned))
+    if not has_buy_zh and _CHASE_CAUTION_ZH_RE.search(cleaned):
+        return True
     if not has_buy_zh and any(marker in cleaned for marker in _PASSIVE_ADVICE_ZH):
         return True
     if not has_buy_en and not has_buy_zh and _PASSIVE_ADVICE_EN_RE.search(cleaned):
