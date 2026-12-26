@@ -334,6 +334,14 @@ def _load_compact_factor_panel(
         for name in factor_names
     ):
         panel_columns.append("consecutive_limit_ups")
+    from app.factors.registry import RAW_CLOSE_FACTORS, factor_dependencies
+    from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+
+    required = set(factor_dependencies(factor_names))
+    if RAW_CLOSE_FACTORS.intersection(factor_names):
+        required.add("raw_close")
+    for column in sorted((required & set(ENRICHED_STORAGE_COLS)) - set(panel_columns)):
+        panel_columns.append(column)
     load_start = (
         config.start
         if all(name == "turnover_rate" for name in factor_names)

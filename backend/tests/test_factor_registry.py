@@ -76,7 +76,7 @@ GOLDEN_COLUMNS: list[dict] = [
     {"id": "vol_trend_5_60", "label": "量能趋势(5/60)", "group": "量价", "desc": "5日平均成交量 / 60日平均成交量 - 1"},
     {"id": "limit_up_count_20d", "label": "涨停基因(20日)", "group": "涨停基因", "desc": "近20个交易日涨停次数"},
     {"id": "limit_up_count_60d", "label": "涨停基因(60日)", "group": "涨停基因", "desc": "近60个交易日涨停次数"},
-    {"id": "pb_latest", "label": "市净率(最新公告)", "group": "财务", "desc": "收盘价 / 最新已公告每股净资产; 无财务数据或公告前为空"},
+    {"id": "pb_latest", "label": "市净率(最新公告)", "group": "财务", "desc": "原始收盘价 / 最新已公告每股净资产(无 raw_close 时回退收盘价); 无财务数据或公告前为空"},
     {"id": "roe_latest", "label": "ROE(最新公告)", "group": "财务", "desc": "最新已公告净资产收益率(%); 无财务数据或公告前为空"},
     {"id": "gross_margin_latest", "label": "毛利率(最新公告)", "group": "财务", "desc": "最新已公告销售毛利率(%)"},
     {"id": "net_margin_latest", "label": "净利率(最新公告)", "group": "财务", "desc": "最新已公告销售净利率(%)"},
@@ -84,7 +84,7 @@ GOLDEN_COLUMNS: list[dict] = [
     {"id": "net_income_yoy_latest", "label": "净利增速(最新公告)", "group": "财务", "desc": "最新已公告归母净利润同比(%)"},
     {"id": "debt_ratio_latest", "label": "资产负债率(最新公告)", "group": "财务", "desc": "最新已公告资产负债率(%)"},
     # --- 扩充批次 (2026-09-05): 追加于目录尾部, 前 48 项挖掘调度顺序不变 ---
-    {"id": "log_float_mv", "label": "流通市值对数", "group": "规模", "desc": "ln(收盘价 x 当日成交量 / 换手率), 由换手率反推流通股本, 高值代表大盘"},
+    {"id": "log_float_mv", "label": "流通市值对数", "group": "规模", "desc": "ln(原始收盘价 x 当日成交量 / 换手率), 由换手率反推流通股本(无 raw_close 时回退收盘价), 高值代表大盘"},
     {"id": "momentum_120d", "label": "120日动量", "group": "动量", "desc": "120个交易日累计收益率 (中期动量, 与短窗口互补)"},
     {"id": "mom_accel_20_60", "label": "动量加速度", "group": "动量", "desc": "20日动量 - 60日动量, 衡量近期动量相对中期是否增强"},
     {"id": "rsi_14_delta_5d", "label": "RSI五日变化", "group": "超买超卖", "desc": "RSI(14) - 5日前的RSI(14), 衡量强弱指标的边际变化"},
@@ -102,7 +102,7 @@ GOLDEN_COLUMNS: list[dict] = [
     {"id": "kdj_kd_diff", "label": "KDJ K-D差", "group": "趋势", "desc": "KDJ K值 - D值, 正值代表快线在慢线上方"},
     {"id": "bps_latest", "label": "每股净资产(最新公告)", "group": "财务", "desc": "最新已公告每股净资产; 公告前为空"},
     {"id": "eps_latest", "label": "每股收益(最新公告)", "group": "财务", "desc": "最新已公告基本每股收益。按 basic_eps、eps、eps_basic 的顺序取第一列，列都没有时为空"},
-    {"id": "pe_latest", "label": "收盘价/最新报告期每股收益（未年化）", "group": "财务", "desc": "收盘价 / 最新报告期基本每股收益。报告期未年化，一季报会把比值放大到约四倍；不是市盈率TTM。收益缺失或非正时为空"},
+    {"id": "pe_latest", "label": "收盘价/最新报告期每股收益（未年化）", "group": "财务", "desc": "原始收盘价 / 最新报告期基本每股收益(无 raw_close 时回退收盘价)。报告期未年化，一季报会把比值放大到约四倍；不是市盈率TTM。收益缺失或非正时为空"},
     {"id": "roa_latest", "label": "ROA(最新公告)", "group": "财务", "desc": "最新已公告总资产收益率。财务表无 roa 列时为空"},
     {"id": "ocf_to_revenue_latest", "label": "经营现金流/营收(最新公告)", "group": "财务", "desc": "最新已公告经营现金净额/营业收入。列缺失时为空"},
 ]

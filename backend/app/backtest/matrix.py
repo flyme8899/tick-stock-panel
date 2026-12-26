@@ -685,6 +685,9 @@ def build_market_data_matrix(
             continue
         if column in panel.columns and panel[column].dtype.is_numeric():
             fields[column] = float_matrix(column)
+        elif column == "raw_close" and column in panel.columns and panel[column].dtype == pl.Null:
+            # 面板显式带了全空 raw_close 列时保持全 NaN，不静默回退到复权 close。
+            fields[column] = np.full(shape, np.nan, dtype=np.float32)
         elif column == "raw_close":
             # A live quote is already an unadjusted price when no separate raw
             # field is supplied. Keep this explicit compatibility contract for
@@ -4528,10 +4531,24 @@ def matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
     )
     if not supported:
         raise ValueError(f"unsupported matrix feature: {name}")
+    cache_inputs: tuple[np.ndarray, ...]
+    if name == "vwap_bias":
+        quote = market.fields.get("raw_close", market.close)
+        optional_raw = tuple(
+            arr
+            for key in ("raw_low", "raw_high")
+            if (arr := market.fields.get(key)) is not None
+        )
+        cache_inputs = (market.close, quote, market.volume, market.field("amount"), *optional_raw)
+    elif name == "log_float_mv":
+        quote = market.fields.get("raw_close", market.close)
+        cache_inputs = (market.close, quote, market.volume, market.field("turnover_rate"))
+    else:
+        cache_inputs = (market.close,)
     with _activate_valid_bar_index(market.valid_bars):
         return _cached_matrix_operation(
             "matrix_feature",
-            (market.close,),
+            cache_inputs,
             {"name": name},
             lambda: _compute_matrix_feature(market, name),
         )
@@ -4781,14 +4798,23 @@ def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
         return valid_rolling_sum(hits, close_valid, window)
     # --- 扩充批次 (2026-09-05): numpy 内核实现, 口径与 strategy/scoring.py 一致 ---
     if name == "log_float_mv":
-        # 口径备注: market.close 是前复权价, 与 raw_close 不是同一口径; 由此推算的
-        # 历史流通市值会随未来分红送转复权变化。口径切换须单独立项并出新旧差异报告。
+        # 优先使用交易所原始收盘价 raw_close，无 raw_close 字段时兼容回退 market.close
+        # (与 strategy/scoring.py 同口径)。
+        price = market.fields.get("raw_close", market.close)
         turnover = market.field("turnover_rate")
-        valid = close_valid & np.isfinite(turnover) & (turnover > 0) & (market.volume > 0)
+        valid = (
+            np.isfinite(price)
+            & (price > 0)
+            & np.isfinite(turnover)
+            & (turnover > 0)
+            & np.isfinite(market.volume)
+            & (market.volume > 0)
+        )
         out = np.full(market.shape, np.nan, dtype=np.float32)
-        np.multiply(market.close, market.volume, out=out, where=valid)
+        np.multiply(price, market.volume, out=out, where=valid)
         np.divide(out, turnover, out=out, where=valid)
         np.log(out, out=out, where=valid)
+        out[~np.isfinite(out)] = np.nan
         return out
     if name == "mom_accel_20_60" or name == "kdj_kd_diff":
         left, right = (

@@ -256,12 +256,21 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
         return hit.rolling_sum(window, min_samples=window).over("symbol")
     # ── 扩充批次 (2026-09-05): 全部滚动窗口默认 min_samples=窗口长 (fail-closed) ──
     if name == "log_float_mv":
-        # 换手率 = 成交量/流通股本 → 股本 = volume/turnover_rate, 市值 = close x 股本
-        # 口径备注: close 为前复权价 (非 raw_close), 历史流通市值会受未来复权影响;
-        # 与 matrix.py 的 log_float_mv 同口径, 口径切换须单独立项并出差异报告。
+        # 换手率 = 成交量/流通股本 → 股本 = volume/turnover_rate, 市值 = raw_close x 股本。
+        # 优先使用交易所原始收盘价 raw_close，无 raw_close 列时兼容回退 close。
+        price = pl.col("raw_close" if "raw_close" in available else "close").cast(pl.Float64)
+        volume = pl.col("volume").cast(pl.Float64)
+        turnover = pl.col("turnover_rate").cast(pl.Float64)
         return (
-            pl.when((pl.col("turnover_rate") > 0) & (pl.col("volume") > 0))
-            .then((pl.col("close") * pl.col("volume") / pl.col("turnover_rate")).log())
+            pl.when(
+                price.is_finite()
+                & (price > 0)
+                & volume.is_finite()
+                & (volume > 0)
+                & turnover.is_finite()
+                & (turnover > 0)
+            )
+            .then((price * volume / turnover).log())
             .otherwise(None)
         )
     if name == "momentum_120d":

@@ -4,8 +4,8 @@
 - 输入为 data/financials/metrics/part.parquet, 每行一份报告期指标;
 - ``announce_date`` 是公告日。因子只在 **严格晚于公告日的交易日** 才有值
   (公告多在盘后发布, 保守取 T+1 生效), 此前保持 null;
-- 财报历史按 (symbol, period_end) 累积 (见 services/financial_sync.py),
-  同一期以最新公告为准;
+- 保留同一报告期的各次公告版本。按当日已生效的最新报告期取整行，旧期重述不覆盖新期；
+  同报告期同公告日出现实质指标冲突时抛出 ``ReportConflictError``；
 - 无财务数据的标的/日期一律为 null, 绝不填 0 (填 0 会污染截面排名,
   例如资产负债率 0 会被当成最优杠杆)。下游 IC/分层/评分对 null 自动剔除。
 
@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+from datetime import date
 import logging
 from pathlib import Path
 from types import MappingProxyType
@@ -24,13 +25,17 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from app.services.financial_versions import (
+    ReportConflictError,
+    build_conflict_error,
+    report_day,
+)
+
 logger = logging.getLogger(__name__)
 
-# 财务因子名 -> (metrics 表列名, 是否需要除以收盘价)
-# pb_latest 单列声明为 bps 倒数口径: 因子值 = close / bps。
-# 口径备注: pb_latest / pe_latest (price_ratio=True) 的分子是前复权 close, 与
-# raw_close 不是同一口径 —— 前复权价会随未来分红送转而重算, 历史估值会被之后
-# 的复权影响。口径切换必须单独立项并出新旧差异报告, 不在这里顺手改。
+# 财务因子名 -> (metrics 表列名, 是否需要除以原始收盘价)
+# pb_latest / pe_latest (price_ratio=True) 统一使用交易所原始收盘价 raw_close
+# 作为分子（无 raw_close 列时兼容回退 close），消除高分红/高送转前复权缩放失真。
 FUNDAMENTAL_FACTORS: dict[str, dict[str, Any]] = {
     "pb_latest": {"column": "bps", "price_ratio": True},
     "roe_latest": {"column": "roe", "price_ratio": False},
@@ -75,10 +80,15 @@ def _resolve_source_column(spec: dict[str, Any], columns: set[str]) -> str | Non
     return None
 
 
-def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
+def load_fundamental_snapshot(
+    data_dir: Path | None,
+    *,
+    as_of: date | None = None,
+) -> pl.DataFrame | None:
     """读取财务指标快照; 文件缺失或无有效行时返回 None。
 
-    返回列: symbol, _announce (Date), 以及各因子对应的 metrics 列。
+    返回列: symbol, announce_date (String), _announce (Date), 以及各因子对应的 metrics 列。
+    同报告期同公告日出现实质指标冲突时抛出 ``ReportConflictError``。
     """
     if data_dir is None:
         return None
@@ -101,16 +111,43 @@ def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
         for column in _source_columns(spec)
         if column in frame.columns
     }
+    period = "period_end" if "period_end" in frame.columns else "announce_date"
+    selected_cols = sorted((needed | optional) - {"announce_date"})
     snapshot = (
-        frame.select(sorted(needed | optional))
-        .filter(
-            pl.col("symbol").is_not_null()
-            & pl.col("announce_date").is_not_null()
+        frame.select(
+            *selected_cols,
+            report_day("announce_date").alias("_announce"),
+            report_day(period).alias("_period"),
         )
-        .with_columns(
-            pl.col("announce_date").cast(pl.Utf8).str.slice(0, 10).str.to_date().alias("_announce")
+        .drop_nulls(["symbol", "_announce", "_period"])
+        .filter(pl.col("_period") <= pl.col("_announce"))
+    )
+    if as_of is not None:
+        snapshot = snapshot.filter(pl.col("_announce") <= as_of)
+    snapshot = (
+        snapshot
+        .unique()
+        .sort("symbol", "_announce", "_period")
+        # 同日先选最新报告期。更早报告期的补发公告不能使已知的报告期倒退。
+        .filter(pl.col("_period") == pl.col("_period").max().over("symbol", "_announce"))
+        .filter(pl.col("_period") == pl.col("_period").cum_max().over("symbol"))
+    )
+    conflicts = snapshot.filter(pl.struct("symbol", "_announce").is_duplicated())
+    if not conflicts.is_empty():
+        first = conflicts.row(0, named=True)
+        pair_rows = conflicts.filter(
+            (pl.col("symbol") == first["symbol"]) & (pl.col("_announce") == first["_announce"])
         )
-        .sort(["symbol", "_announce"])
+        raise build_conflict_error(
+            str(first["symbol"]),
+            "metrics",
+            first["_period"],
+            first["_announce"],
+            pair_rows,
+            ignore_columns={"symbol", "_announce", "_period"},
+        )
+    snapshot = snapshot.drop("_period").with_columns(
+        pl.col("_announce").cast(pl.String).alias("announce_date")
     )
     if snapshot.is_empty():
         return None
@@ -171,19 +208,26 @@ def attach_fundamental_factors(
         check_sortedness=False,  # 双侧均已按 (symbol, key) 排序, 免除逐组检查开销
     )
     announced = pl.col("_announce").is_not_null() & (pl.col("date") > pl.col("_announce"))
+    quote = pl.col("raw_close" if "raw_close" in panel.columns else "close").cast(pl.Float64)
     expressions = []
     for name, source_name in resolved:
         spec = FUNDAMENTAL_FACTORS[name]
-        source = pl.col(source_name)
+        source = pl.col(source_name).cast(pl.Float64)
         if spec["price_ratio"]:
-            # 分子是前复权 close (非 raw_close): 历史估值可能受未来复权影响。
+            # 分子优先使用交易所原始收盘价 raw_close (无 raw_close 列时兼容回退 close);
+            # 任一端缺失/非正/非有限一律置 null。
             value = (
-                pl.when(source > 0)
-                .then(pl.col("close") / source)
+                pl.when(
+                    source.is_finite()
+                    & (source > 0)
+                    & quote.is_finite()
+                    & (quote > 0)
+                )
+                .then(quote / source)
                 .otherwise(None)
             )
         else:
-            value = source
+            value = pl.when(source.is_finite()).then(source).otherwise(None)
         expressions.append(
             pl.when(announced).then(value).otherwise(None).alias(name)
         )
@@ -198,7 +242,8 @@ def build_fundamental_matrices(
     """为 MarketDataMatrix 构建财务因子 TxN float32 字段。
 
     与 attach_fundamental_factors 同一口径: 公告日次一交易日起前向填充,
-    无数据为 NaN。pb 类因子在矩阵侧用 close / bps 现算。
+    无数据为 NaN。pb_latest / pe_latest 优先使用原始收盘价 raw_close，
+    兼容没有原价列的历史输入。
     """
     requested = [str(name) for name in names if str(name) in FUNDAMENTAL_FACTOR_NAMES]
     if not requested:
@@ -224,7 +269,7 @@ def build_fundamental_matrices(
         source: np.full(shape, np.nan, dtype=np.float32)
         for source in set(resolved_names.values())
     }
-    announce_text = snapshot["announce_date"].str.slice(0, 10)
+    announce_text = snapshot["announce_date"].cast(pl.String).str.slice(0, 10)
     for row_index, symbol in enumerate(snapshot["symbol"].to_list()):
         column_index = asset_index.get(symbol)
         if column_index is None:
@@ -252,12 +297,19 @@ def build_fundamental_matrices(
             continue
         source = raw_columns[source_name]
         if spec["price_ratio"]:
-            # 与 attach_fundamental_factors 同口径: 分子为前复权 market.close,
-            # 非 raw_close; 口径切换须单独立项并出差异报告。
+            # 与 attach_fundamental_factors 同口径: 分子优先取交易所原始收盘价
+            # raw_close，无 raw_close 字段时兼容回退 market.close；缺失/非正/非有限置 NaN。
+            quote = market.fields.get("raw_close", market.close)
+            valid = (
+                np.isfinite(source)
+                & (source > 0)
+                & np.isfinite(quote)
+                & (quote > 0)
+            )
+            matrix = np.full(shape, np.nan, dtype=np.float32)
             with np.errstate(divide="ignore", invalid="ignore"):
-                matrix = (market.close / source).astype(np.float32)
-            matrix[~(source > 0)] = np.nan
-            matrix[np.isinf(matrix)] = np.nan
+                np.divide(quote, source, out=matrix, where=valid)
+            matrix[~np.isfinite(matrix)] = np.nan
         else:
             matrix = source
         result[name] = matrix
