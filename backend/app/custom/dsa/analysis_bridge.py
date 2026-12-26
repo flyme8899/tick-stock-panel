@@ -6,7 +6,10 @@ DSA 进程启动时由 dsa_bootstrap 调用 install()。不改 vendor 文件。
 from __future__ import annotations
 
 import logging
+import math
 import os
+import re
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -18,8 +21,43 @@ _CONTEXT_PATH = "/api/dsa/stock-context"
 _SNIPER_PATH = "/api/dsa/sniper-lines"
 _ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal", "app", "tsp"}
 _LEVEL_KEYS = ("ideal_buy", "stop_loss", "take_profit")
+_ALL_SNIPER_KEYS = ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")
 _MAX_BLOCK = 2000
 _CONTEXT_TIMEOUT = 3
+
+_PLACEHOLDER_STRINGS = frozenset({"", "-", "—", "--", "无", "n/a", "na", "null", "none"})
+_NON_FINITE_OR_BOOL_TOKENS = frozenset({"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "true", "false"})
+_EXACT_NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.+-])([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
+_NON_BUY_ACTION_VALUES = frozenset({"sell", "reduce", "avoid", "wait", "watch", "hold", "alert", "cash", "strong_sell"})
+_HARD_NON_BUY_ADVICE_ZH = (
+    "卖出",
+    "减仓",
+    "清仓",
+    "回避",
+    "暂不买入",
+    "不建议买入",
+    "不宜买入",
+    "不应买入",
+    "禁止买入",
+    "不要买入",
+    "避免买入",
+    "别买",
+    "勿买",
+    "先不买",
+)
+_PASSIVE_ADVICE_ZH = ("观望", "等待", "持有")
+_BUY_ADVICE_ZH = ("买入", "加仓", "建仓", "增持")
+_HARD_NON_BUY_ADVICE_EN_RE = re.compile(
+    r"(?<![a-z0-9_])("
+    r"do\s+not\s+buy|don['’]t\s+buy|not\s+(?:recommended|advised|suggested)\s+to\s+buy|"
+    r"avoid\s+buy(?:ing)?|never\s+buy|no\s+buy|"
+    r"strong\s+sell|sell|reduce|trim|avoid"
+    r")(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+_PASSIVE_ADVICE_EN_RE = re.compile(r"(?<![a-z0-9_])(?:wait|hold|watch)(?![a-z0-9_])", re.IGNORECASE)
+_BUY_ADVICE_EN_RE = re.compile(r"(?<![a-z0-9_])(?:strong\s+buy|buy|add|accumulate)(?![a-z0-9_])", re.IGNORECASE)
 
 
 def feed_base_url() -> str:
@@ -68,11 +106,29 @@ def sniper_payload(result: Any, *, query_id: str = "", history_id: int = 0) -> d
     if result is None or getattr(result, "success", True) is False:
         return None
     points = _sniper_points(result)
-    levels = {key: _parse_price(points.get(key)) for key in _LEVEL_KEYS}
-    if not any(value is not None for value in levels.values()):
+    validation = validate_sniper_levels(points, source=result)
+    levels = validation["levels"]
+    if validation["inverted"]:
+        logger.warning(
+            "拒收倒挂狙击价位 %s：%s",
+            str(getattr(result, "code", "") or ""),
+            ",".join(validation["rejected_reasons"]),
+        )
         return None
-    analysis_id = str(history_id) if isinstance(history_id, int) and history_id > 0 else str(query_id or "")
-    return {
+    if not any(levels[key] is not None for key in _ALL_SNIPER_KEYS):
+        if validation["rejected_reasons"]:
+            logger.info(
+                "跳过无有效价位的狙击登记 %s：%s",
+                str(getattr(result, "code", "") or ""),
+                ",".join(validation["rejected_reasons"]),
+            )
+        return None
+    analysis_id = (
+        str(history_id)
+        if isinstance(history_id, int) and not isinstance(history_id, bool) and history_id > 0
+        else str(query_id or "")
+    )
+    payload: dict[str, Any] = {
         "symbol": str(getattr(result, "code", "") or "")[:32],
         "name": str(getattr(result, "name", "") or "")[:40],
         "analysis_id": analysis_id[:64],
@@ -81,6 +137,11 @@ def sniper_payload(result: Any, *, query_id: str = "", history_id: int = 0) -> d
         "stop_loss": levels["stop_loss"],
         "take_profit": levels["take_profit"],
     }
+    if levels["secondary_buy"] is not None:
+        payload["secondary_buy"] = levels["secondary_buy"]
+    if validation["rejected_reasons"]:
+        payload["rejected_reasons"] = list(validation["rejected_reasons"])
+    return payload
 
 
 def fetch_context_text(symbol: str, *, getter=None) -> str:
@@ -163,49 +224,267 @@ def _sniper_points(result: Any) -> dict:
     getter = getattr(result, "get_sniper_points", None)
     if callable(getter):
         raw = getter() or {}
-        if isinstance(raw, dict) and _has_price(raw):
-            return raw
+        if isinstance(raw, Mapping) and _has_any_supplied_point(raw):
+            return dict(raw)
     dashboard = getattr(result, "dashboard", None)
-    if isinstance(dashboard, dict):
+    if isinstance(dashboard, Mapping):
         battle = dashboard.get("battle_plan")
-        if isinstance(battle, dict) and isinstance(battle.get("sniper_points"), dict):
-            return battle["sniper_points"]
+        if isinstance(battle, Mapping) and isinstance(battle.get("sniper_points"), Mapping):
+            return dict(battle["sniper_points"])
     return {}
 
 
-def _has_price(points: dict) -> bool:
-    return any(_parse_price(points.get(key)) is not None for key in _LEVEL_KEYS)
+def _has_any_supplied_point(points: Mapping[str, Any]) -> bool:
+    return any(not is_placeholder_value(points.get(key)) for key in _ALL_SNIPER_KEYS)
 
 
-def _parse_price(value: Any) -> float | None:
+def _has_price(points: Mapping[str, Any]) -> bool:
+    return any(parse_positive_price(points.get(key)) is not None for key in _ALL_SNIPER_KEYS)
+
+
+def is_placeholder_value(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in _PLACEHOLDER_STRINGS
+    return False
+
+
+def is_positive_finite(value: Any) -> bool:
+    """严格判定正有限实数：显式拒收 bool / NaN / Inf / 非正数。"""
+    if isinstance(value, bool) or value is None:
+        return False
+    if not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and number > 0
+
+
+def validate_positive_finite(value: Any, *, field_name: str = "value") -> float:
+    """校验告警/价位数值阈值：严禁 bool、NaN、Inf、非正数或不可解析文本。"""
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field_name}: bool is not allowed")
+    if value is None:
+        raise ValueError(f"invalid {field_name}: None")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() in _NON_FINITE_OR_BOOL_TOKENS:
+            raise ValueError(f"invalid {field_name}: {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid {field_name}: {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{field_name} must be finite")
+    if number <= 0:
+        raise ValueError(f"{field_name} must be > 0")
+    return number
+
+
+def parse_positive_price(value: Any) -> float | None:
+    """严格解析正有限价格，拒收 bool / NaN / Inf / <=0 / 负数文案 / 纯百分比。"""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, str):
-        text = value.strip().replace(",", "").replace("元", "")
-        if not text or text in {"-", "—", "无", "N/A", "null", "None"}:
-            return None
-        token = []
-        started = False
-        for char in text:
-            if char.isdigit() or (char == "." and started):
-                token.append(char)
-                started = True
-                continue
-            if started:
-                break
-        if not token:
-            return None
         try:
-            number = float("".join(token))
-        except ValueError:
+            number = float(value)
+        except OverflowError:
             return None
-    else:
+        if math.isfinite(number) and number > 0:
+            return round(number, 4)
         return None
-    if number > 0 and number == number and number != float("inf"):
-        return round(number, 4)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or raw.lower() in _PLACEHOLDER_STRINGS or raw.lower() in _NON_FINITE_OR_BOOL_TOKENS:
+        return None
+    cleaned = raw.replace(",", "").replace("，", "").replace("元", "").replace("¥", "").replace("￥", "").replace("$", "").strip()
+    lowered = cleaned.lower()
+    if not cleaned or lowered in _PLACEHOLDER_STRINGS or lowered in _NON_FINITE_OR_BOOL_TOKENS:
+        return None
+    if _EXACT_NUMBER_RE.fullmatch(cleaned):
+        try:
+            number = float(cleaned)
+        except (ValueError, OverflowError):
+            return None
+        if math.isfinite(number) and number > 0:
+            return round(number, 4)
+        return None
+    if re.search(r"(?<![A-Za-z0-9_])(?:nan|inf|infinity)(?![A-Za-z0-9_])", lowered):
+        return None
+    for match in _NUMBER_TOKEN_RE.finditer(cleaned):
+        start, end = match.span(1)
+        if start >= 2 and cleaned[start - 2 : start].upper() == "MA":
+            continue
+        trailing = cleaned[end:].lstrip()
+        if trailing.startswith(("%", "％")):
+            continue
+        try:
+            number = float(match.group(1))
+        except (ValueError, OverflowError):
+            return None
+        if math.isfinite(number) and number > 0:
+            return round(number, 4)
+        return None
     return None
+
+
+def _parse_price(value: Any) -> float | None:
+    return parse_positive_price(value)
+
+
+def _extract_attr_or_key(source: Any, key: str) -> Any:
+    if isinstance(source, Mapping):
+        return source.get(key)
+    return getattr(source, key, None)
+
+
+def _collect_guardrail_sources(source: Any) -> tuple[Any, ...]:
+    if source is None:
+        return ()
+    layers: list[Any] = [source]
+    dashboard = _extract_attr_or_key(source, "dashboard")
+    if isinstance(dashboard, Mapping):
+        layers.append(dashboard)
+        for subkey in ("risk_control", "guardrail", "daily_market_context_guardrail", "core_conclusion"):
+            sub = dashboard.get(subkey)
+            if isinstance(sub, Mapping):
+                layers.append(sub)
+    for subkey in ("risk_control", "guardrail", "daily_market_context_guardrail"):
+        sub = _extract_attr_or_key(source, subkey)
+        if isinstance(sub, Mapping):
+            layers.append(sub)
+    return tuple(layers)
+
+
+def detect_non_buy_or_downgraded(source: Any) -> tuple[bool, str | None]:
+    """检测显式风控否决、护栏降档或非买/观望动作，避免产生矛盾买入告警。
+
+    对不携带动作/风控元数据的合法旧输出返回 ``(False, None)``，保持 100% 向后兼容。
+    """
+    if source is None:
+        return False, None
+    layers = _collect_guardrail_sources(source)
+
+    for layer in layers:
+        veto = _extract_attr_or_key(layer, "risk_veto")
+        if isinstance(veto, Mapping) and veto.get("veto") is True:
+            return True, "risk_veto"
+        trigger = str(_extract_attr_or_key(layer, "trigger") or "").strip().lower()
+        if trigger == "risk_veto":
+            return True, "risk_veto"
+        if trigger == "risk_downgrade":
+            return True, "risk_downgrade"
+        for flag in ("risk_downgraded", "guardrail_downgraded", "buy_softened"):
+            if _extract_attr_or_key(layer, flag) is True:
+                return True, "risk_downgrade"
+        adjustments = _extract_attr_or_key(layer, "adjustments")
+        if isinstance(adjustments, (list, tuple, set)):
+            lowered_adj = {str(item).strip().lower() for item in adjustments}
+            if any("buy_softened" in item or "downgrade" in item for item in lowered_adj):
+                return True, "risk_downgrade"
+
+    for layer in layers:
+        for field in ("action", "decision_type"):
+            raw_action = _extract_attr_or_key(layer, field)
+            if not isinstance(raw_action, str):
+                continue
+            token = raw_action.strip().lower().replace("-", "_").replace(" ", "_")
+            if not token:
+                continue
+            if token in _NON_BUY_ACTION_VALUES:
+                return True, f"non_buy_action:{token}"
+
+    for layer in layers:
+        advice = _extract_attr_or_key(layer, "operation_advice")
+        if not isinstance(advice, str) or not advice.strip():
+            continue
+        text = advice.strip()
+        if any(marker in text for marker in _HARD_NON_BUY_ADVICE_ZH):
+            return True, "non_buy_advice"
+        if _HARD_NON_BUY_ADVICE_EN_RE.search(text):
+            return True, "non_buy_advice"
+        has_buy_zh = any(marker in text for marker in _BUY_ADVICE_ZH)
+        has_buy_en = bool(_BUY_ADVICE_EN_RE.search(text))
+        if not has_buy_zh and any(marker in text for marker in _PASSIVE_ADVICE_ZH):
+            return True, "non_buy_advice"
+        if not has_buy_en and not has_buy_zh and _PASSIVE_ADVICE_EN_RE.search(text):
+            return True, "non_buy_advice"
+
+    return False, None
+
+
+def validate_sniper_levels(
+    raw_levels: Mapping[str, Any],
+    *,
+    source: Any = None,
+) -> dict[str, Any]:
+    """对狙击点位做严格数值校验、多头倒挂拦截与护栏动作一致性校验。
+
+    多头倒挂判定：
+    - ``stop_loss >= ideal_buy``
+    - ``stop_loss >= secondary_buy``
+    - ``secondary_buy > ideal_buy``
+    - ``take_profit <= ideal_buy``
+    - ``take_profit <= secondary_buy``
+    - ``take_profit <= stop_loss``
+    """
+    parsed: dict[str, float | None] = {}
+    rejected_reasons: list[str] = []
+
+    for key in _ALL_SNIPER_KEYS:
+        raw_val = raw_levels.get(key)
+        price = parse_positive_price(raw_val)
+        parsed[key] = price
+        if price is None and not is_placeholder_value(raw_val):
+            rejected_reasons.append(f"invalid_price:{key}")
+
+    ideal_buy = parsed["ideal_buy"]
+    secondary_buy = parsed["secondary_buy"]
+    stop_loss = parsed["stop_loss"]
+    take_profit = parsed["take_profit"]
+
+    inverted = False
+    if stop_loss is not None and ideal_buy is not None and stop_loss >= ideal_buy:
+        rejected_reasons.append("inverted:stop_loss>=ideal_buy")
+        inverted = True
+    if stop_loss is not None and secondary_buy is not None and stop_loss >= secondary_buy:
+        rejected_reasons.append("inverted:stop_loss>=secondary_buy")
+        inverted = True
+    if secondary_buy is not None and ideal_buy is not None and secondary_buy > ideal_buy:
+        rejected_reasons.append("inverted:secondary_buy>ideal_buy")
+        inverted = True
+    if take_profit is not None and ideal_buy is not None and take_profit <= ideal_buy:
+        rejected_reasons.append("inverted:take_profit<=ideal_buy")
+        inverted = True
+    if take_profit is not None and secondary_buy is not None and take_profit <= secondary_buy:
+        rejected_reasons.append("inverted:take_profit<=secondary_buy")
+        inverted = True
+    if take_profit is not None and stop_loss is not None and take_profit <= stop_loss:
+        rejected_reasons.append("inverted:take_profit<=stop_loss")
+        inverted = True
+
+    guardrail_blocked = False
+    check_target = source if source is not None else raw_levels
+    blocked, block_reason = detect_non_buy_or_downgraded(check_target)
+    if blocked and not inverted:
+        if parsed["ideal_buy"] is not None or parsed["secondary_buy"] is not None:
+            parsed["ideal_buy"] = None
+            parsed["secondary_buy"] = None
+            guardrail_blocked = True
+            rejected_reasons.append(f"guardrail_suppressed_buy:{block_reason}")
+
+    has_any = any(value is not None for value in parsed.values())
+    return {
+        "valid": (not inverted) and has_any,
+        "inverted": inverted,
+        "guardrail_blocked": guardrail_blocked,
+        "levels": parsed,
+        "rejected_reasons": rejected_reasons,
+    }
 
 
 def _headers() -> dict:

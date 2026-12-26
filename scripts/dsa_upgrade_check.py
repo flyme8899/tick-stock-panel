@@ -1,30 +1,29 @@
 #!/usr/bin/env python3
-"""DSA 钉一致性、钩子挂载与 sidecar manifest 自检（只读，不改工作树）。
+"""DSA 钉一致性、钩子挂载、离线脱敏自检（--doctor）与 vendor 补丁基线守卫（只读，不改工作树）。
 
-流程见 ``docs/dsa-upgrade.md``。``--check`` 是唯一模式：只读文件、只比对，
-不写盘、不调 git、不起容器，重复执行结果一致，适合在开 PR 前跑一次。
+流程见 ``docs/dsa-upgrade.md``。
+- ``--check``（默认）：检查四处钉、6 个钩子文件与 compose sidecar manifest；
+- ``--doctor``：离线脱敏自检（零外网请求、严禁回显密钥/Webhook/密码原文），
+  覆盖 Python/关键依赖、目录与核心配置、``templates/`` 模板契约、
+  7 独有 + 25 本地 vendor 补丁基线防漂移、以及 ``custom/dsa/`` 桥接健康边界；
+- ``--baseline``：单独执行 7 独有 + 25 本地 vendor 补丁基线与 ``templates/`` 校验。
 
-检查项：
-
-* 四处钉同值且都是 40 位小写十六进制；钉不是 ``latest`` / ``main`` /
-  ``HEAD`` 之类浮动引用；
-* 钩子文件齐全，且 compose 把钩子逐个只读挂进 ``/opt/tsp/``；
-* ``quant_evidence.yaml`` 单文件只读挂载与 ``TSP_QUANT_EVIDENCE_FILE`` 成对；
-* ``dsa_bootstrap.py`` 单文件只读挂载与 ``entrypoint`` 一致；
-* ``ENV_FILE`` ↔ ``./.env:/app/config/.env``（可写单文件挂载）；
-* ``INDUSTRY_MAP_FILES`` 指向 ``ext_hy_ths`` 只读挂载目录内；
-* ``TSP_NEWS_BASE_URL`` 指向 compose 内网 ``app:3018``，且 ``app`` 服务声明 3018。
-
-退出码：``0`` 全部一致，``1`` 有不一致（逐条打印原因）。
+退出码：``0`` 全部通过，``1`` 有阻断失败项（逐条打印原因）。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
+import os
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -80,6 +79,60 @@ _INDUSTRY_HOST_MOUNT = "./data/ext_data/ext_hy_ths"
 _NEWS_APP_SERVICE = "app"
 _NEWS_APP_PORT = 3018
 _RO = "ro"
+
+_VENDOR_DIR = "vendor/daily_stock_analysis"
+_BASELINE_RELATIVE = "docs/dsa-vendor-patch-baseline.json"
+_EXPECTED_UNIQUE_COUNT = 7
+_EXPECTED_MODIFIED_COUNT = 25
+_REQUIRED_TEMPLATES = (
+    "templates/_macros.j2",
+    "templates/report_brief.j2",
+    "templates/report_markdown.j2",
+    "templates/report_wechat.j2",
+)
+_BRIDGE_MODULES = (
+    "analysis_bridge.py",
+    "sniper_alerts.py",
+    "ledger_audit.py",
+    "stock_context.py",
+    "dsa_bootstrap.py",
+    "catalog.py",
+    "proxy.py",
+    "routes.py",
+)
+_DOCTOR_CORE_DEPS = ("fastapi", "pydantic", "polars")
+_DOCTOR_OPTIONAL_DEPS = ("httpx", "yaml", "jinja2")
+_DOCTOR_ENV_KEYS = (
+    "DSA_BASE_URL",
+    "NEWS_DSA_FEED_TOKEN",
+    "DSA_REVIEW_DINGTALK_WEBHOOK_URL",
+    "DINGTALK_WEBHOOK_URL",
+    "DINGTALK_SECRET",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+)
+_SENSITIVE_KEY_TOKENS = (
+    "KEY",
+    "SECRET",
+    "TOKEN",
+    "WEBHOOK",
+    "PASSWORD",
+    "PASSWD",
+    "PWD",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "PRIVATE",
+    "DSN",
+    "DATABASE_URL",
+)
+_SECRET_TEXT_PATTERNS = (
+    re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{6,}"),
+    re.compile(r"(?i)([?&](?:access_token|token|key|secret|api_key|apikey|password|pwd|sign)=)[^&\s'\"]+"),
+    re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{16,})\b"),
+)
 
 
 @dataclass
@@ -375,14 +428,435 @@ def run(root: Path = ROOT) -> Report:
     return report
 
 
+def is_sensitive_key(key: str) -> bool:
+    upper = key.strip().upper()
+    return any(token in upper for token in _SENSITIVE_KEY_TOKENS)
+
+
+def redact_text(text: str) -> str:
+    """对任意诊断文本做兜底脱敏，防止密钥、Token 或 Webhook 凭据回显。"""
+    sanitized = str(text)
+    sanitized = _SECRET_TEXT_PATTERNS[0].sub(r"\1<REDACTED>", sanitized)
+    sanitized = _SECRET_TEXT_PATTERNS[1].sub(r"\1<REDACTED>", sanitized)
+    sanitized = _SECRET_TEXT_PATTERNS[2].sub(r"\1<REDACTED>:<REDACTED>@", sanitized)
+    sanitized = _SECRET_TEXT_PATTERNS[3].sub("<REDACTED>", sanitized)
+    return sanitized
+
+
+def _sanitize_url_for_doctor(raw_url: str) -> str:
+    text = raw_url.strip()
+    if not text:
+        return "unset"
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return "<REDACTED>"
+    if not parts.scheme or not parts.hostname:
+        return "<REDACTED>"
+    host = parts.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port is not None else ""
+    return f"{parts.scheme}://{host}{port}"
+
+
+def redact_env_value(key: str, value: str | None) -> str:
+    """将环境变量转成脱敏状态摘要：绝不输出敏感键原文。"""
+    text = (value or "").strip()
+    if not text:
+        return "unset"
+    if is_sensitive_key(key):
+        return f"configured(redacted,len={len(text)})"
+    if key.strip().upper().endswith("_URL"):
+        return _sanitize_url_for_doctor(text)
+    return redact_text(text)
+
+
+def _parse_dotenv_keys(path: Path) -> dict[str, str]:
+    """只读解析 .env 键值用于脱敏存在性检查，不修改环境、不回显原文。"""
+    if not path.is_file():
+        return {}
+    result: dict[str, str] = {}
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key:
+            result[key] = _strip_quotes(value.strip())
+    return result
+
+
+def _file_sha256_lf(path: Path) -> str:
+    raw = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def check_templates(root: Path) -> dict[str, Any]:
+    """校验 vendor/daily_stock_analysis/templates/ 完整性与 Dockerfile.tsp 打包覆盖。"""
+    vendor_root = root / _VENDOR_DIR
+    templates_dir = vendor_root / "templates"
+    errors: list[str] = []
+    present: list[str] = []
+    missing: list[str] = []
+
+    if not templates_dir.is_dir():
+        errors.append(f"缺少模板目录 {_VENDOR_DIR}/templates/")
+        missing = list(_REQUIRED_TEMPLATES)
+    else:
+        for rel in _REQUIRED_TEMPLATES:
+            target = vendor_root / rel
+            if not target.is_file():
+                missing.append(rel)
+                errors.append(f"缺少必备模板 {_VENDOR_DIR}/{rel}")
+                continue
+            try:
+                text = target.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                errors.append(f"模板不可读或非 UTF-8：{_VENDOR_DIR}/{rel}")
+                continue
+            if not text.strip():
+                errors.append(f"模板文件为空：{_VENDOR_DIR}/{rel}")
+                continue
+            present.append(rel)
+
+    dockerfile_path = vendor_root / "Dockerfile.tsp"
+    dockerfile_copies_templates = False
+    if not dockerfile_path.is_file():
+        errors.append(f"缺少 {_VENDOR_DIR}/Dockerfile.tsp")
+    else:
+        docker_text = _read(root, f"{_VENDOR_DIR}/Dockerfile.tsp") or ""
+        for line in docker_text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if re.match(r"^COPY\s+\.\s+\.\s*$", stripped) or re.match(
+                r"^COPY\s+templates/?\s+\.?/?templates/?\s*$", stripped
+            ):
+                dockerfile_copies_templates = True
+                break
+        if not dockerfile_copies_templates:
+            errors.append(f"{_VENDOR_DIR}/Dockerfile.tsp 未显式复制 templates/（缺少 COPY . . 或 COPY templates/）")
+
+    return {
+        "ok": not errors,
+        "required_count": len(_REQUIRED_TEMPLATES),
+        "present": present,
+        "missing": missing,
+        "dockerfile_copies_templates": dockerfile_copies_templates,
+        "errors": errors,
+    }
+
+
+def check_vendor_baseline(
+    root: Path,
+    *,
+    baseline_path: Path | None = None,
+) -> dict[str, Any]:
+    """离线校验钉死提交下 7 个本仓独有文件 + 25 处本地 vendor 补丁基线，检测缺失与漂移。"""
+    target_baseline = baseline_path or (root / _BASELINE_RELATIVE)
+    errors: list[str] = []
+    if not target_baseline.is_file():
+        return {
+            "ok": False,
+            "baseline_file": str(target_baseline.name),
+            "upstream_commit": None,
+            "expected_unique": _EXPECTED_UNIQUE_COUNT,
+            "expected_modified": _EXPECTED_MODIFIED_COUNT,
+            "unique_ok": 0,
+            "modified_ok": 0,
+            "missing_unique": [],
+            "drifted_unique": [],
+            "missing_modified": [],
+            "drifted_modified": [],
+            "errors": [f"缺少 vendor 补丁基线清单 {_BASELINE_RELATIVE}"],
+        }
+
+    try:
+        baseline = json.loads(target_baseline.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "ok": False,
+            "baseline_file": str(target_baseline.name),
+            "upstream_commit": None,
+            "expected_unique": _EXPECTED_UNIQUE_COUNT,
+            "expected_modified": _EXPECTED_MODIFIED_COUNT,
+            "unique_ok": 0,
+            "modified_ok": 0,
+            "missing_unique": [],
+            "drifted_unique": [],
+            "missing_modified": [],
+            "drifted_modified": [],
+            "errors": [f"vendor 补丁基线 JSON 解析失败：{exc}"],
+        }
+
+    upstream_commit = str(baseline.get("upstream_commit") or "").strip()
+    if not SHA_RE.fullmatch(upstream_commit):
+        errors.append(f"基线 upstream_commit 不是 40 位小写十六进制：{upstream_commit}")
+
+    unique_entries = baseline.get("unique_files") if isinstance(baseline.get("unique_files"), list) else []
+    modified_entries = baseline.get("modified_files") if isinstance(baseline.get("modified_files"), list) else []
+
+    if len(unique_entries) != _EXPECTED_UNIQUE_COUNT:
+        errors.append(f"基线独有文件数应为 {_EXPECTED_UNIQUE_COUNT}，实际 {len(unique_entries)}")
+    if len(modified_entries) != _EXPECTED_MODIFIED_COUNT:
+        errors.append(f"基线本地补丁文件数应为 {_EXPECTED_MODIFIED_COUNT}，实际 {len(modified_entries)}")
+
+    vendor_root = root / _VENDOR_DIR
+    missing_unique: list[str] = []
+    drifted_unique: list[str] = []
+    unique_ok = 0
+    for entry in unique_entries:
+        rel = str(entry.get("path") or "").strip()
+        expected_sha = str(entry.get("sha256_lf") or "").strip().lower()
+        fpath = vendor_root / rel
+        if not rel or not fpath.is_file():
+            missing_unique.append(rel)
+            errors.append(f"缺失本仓独有 vendor 文件：{_VENDOR_DIR}/{rel}")
+            continue
+        actual_sha = _file_sha256_lf(fpath)
+        if expected_sha and actual_sha != expected_sha:
+            drifted_unique.append(rel)
+            errors.append(f"本仓独有 vendor 文件发生漂移：{_VENDOR_DIR}/{rel}")
+            continue
+        unique_ok += 1
+
+    missing_modified: list[str] = []
+    drifted_modified: list[str] = []
+    modified_ok = 0
+    for entry in modified_entries:
+        rel = str(entry.get("path") or "").strip()
+        expected_sha = str(entry.get("sha256_lf") or "").strip().lower()
+        fpath = vendor_root / rel
+        if not rel or not fpath.is_file():
+            missing_modified.append(rel)
+            errors.append(f"缺失本地补丁 vendor 文件：{_VENDOR_DIR}/{rel}")
+            continue
+        actual_sha = _file_sha256_lf(fpath)
+        if expected_sha and actual_sha != expected_sha:
+            drifted_modified.append(rel)
+            errors.append(f"本地补丁 vendor 文件发生漂移：{_VENDOR_DIR}/{rel}")
+            continue
+        modified_ok += 1
+
+    return {
+        "ok": not errors,
+        "baseline_file": _BASELINE_RELATIVE,
+        "upstream_commit": upstream_commit,
+        "expected_unique": len(unique_entries),
+        "expected_modified": len(modified_entries),
+        "unique_ok": unique_ok,
+        "modified_ok": modified_ok,
+        "missing_unique": missing_unique,
+        "drifted_unique": drifted_unique,
+        "missing_modified": missing_modified,
+        "drifted_modified": drifted_modified,
+        "errors": errors,
+    }
+
+
+def doctor(
+    root: Path = ROOT,
+    *,
+    env: Mapping[str, str] | None = None,
+    baseline_path: Path | None = None,
+) -> dict[str, Any]:
+    """离线脱敏环境与集成健康自检（零外网请求、严禁输出任何敏感原文）。"""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_ok = sys.version_info >= (3, 10)
+    if not py_ok:
+        errors.append(f"Python 版本过低：{py_ver}（要求 >= 3.10）")
+    deps_core = {name: (importlib.util.find_spec(name) is not None) for name in _DOCTOR_CORE_DEPS}
+    deps_opt = {name: (importlib.util.find_spec(name) is not None) for name in _DOCTOR_OPTIONAL_DEPS}
+    missing_core_deps = [name for name, ok in deps_core.items() if not ok]
+    if missing_core_deps:
+        warnings.append(f"当前解释器缺少可选运行库（如在非 backend venv 下运行可忽略）：{', '.join(missing_core_deps)}")
+
+    pin_report = run(root)
+    if not pin_report.ok:
+        errors.extend(pin_report.errors)
+
+    required_paths = (
+        _HOOK_DIR,
+        _VENDOR_DIR,
+        f"{_VENDOR_DIR}/Dockerfile.tsp",
+        "docs/dsa-upgrade.md",
+        "docs/dsa-integration.md",
+        _COMPOSE,
+    )
+    missing_paths = [rel for rel in required_paths if not (root / rel).exists()]
+    for rel in missing_paths:
+        errors.append(f"缺少关键目录或文件：{rel}")
+
+    dotenv_path = root / ".env"
+    dotenv_map = _parse_dotenv_keys(dotenv_path)
+    active_env = os.environ if env is None else env
+    redacted_config: dict[str, str] = {}
+    for key in _DOCTOR_ENV_KEYS:
+        raw_val = active_env.get(key)
+        if not (raw_val or "").strip():
+            raw_val = dotenv_map.get(key)
+        redacted_config[key] = redact_env_value(key, raw_val)
+    extra_sensitive_present = sorted(
+        key
+        for key in set(dotenv_map) | set(active_env)
+        if is_sensitive_key(key) and key not in _DOCTOR_ENV_KEYS and str(active_env.get(key) or dotenv_map.get(key) or "").strip()
+    )
+
+    templates_result = check_templates(root)
+    if not templates_result["ok"]:
+        errors.extend(templates_result["errors"])
+
+    baseline_result = check_vendor_baseline(root, baseline_path=baseline_path)
+    if not baseline_result["ok"]:
+        errors.extend(baseline_result["errors"])
+
+    missing_bridge = [name for name in _BRIDGE_MODULES if not (root / _HOOK_DIR / name).is_file()]
+    for name in missing_bridge:
+        errors.append(f"缺少桥接模块：{_HOOK_DIR}/{name}")
+    pinned_values = {v for v in pin_report.pins.values() if v}
+    baseline_commit = baseline_result.get("upstream_commit")
+    if len(pinned_values) == 1 and baseline_commit and next(iter(pinned_values)) != baseline_commit:
+        errors.append(
+            f"vendor 补丁基线 commit ({baseline_commit}) 与四处钉 ({next(iter(pinned_values))}) 不一致"
+        )
+
+    sanitized_errors = [redact_text(msg) for msg in errors]
+    sanitized_warnings = [redact_text(msg) for msg in warnings]
+    overall_ok = len(sanitized_errors) == 0
+    status = "fail" if not overall_ok else ("warn" if sanitized_warnings else "ok")
+
+    return {
+        "ok": overall_ok,
+        "status": status,
+        "offline": True,
+        "redacted": True,
+        "checks": {
+            "python_runtime": {
+                "ok": py_ok,
+                "version": py_ver,
+                "core_dependencies": deps_core,
+                "optional_dependencies": deps_opt,
+            },
+            "pins_hooks_compose": {
+                "ok": pin_report.ok,
+                "pins": pin_report.pins,
+                "error_count": len(pin_report.errors),
+            },
+            "directories_and_config": {
+                "ok": not missing_paths,
+                "missing_paths": missing_paths,
+                "dotenv_present": dotenv_path.is_file(),
+                "config_status": redacted_config,
+                "extra_sensitive_keys_configured_count": len(extra_sensitive_present),
+            },
+            "templates_contract": templates_result,
+            "vendor_patch_baseline": baseline_result,
+            "bridge_boundary": {
+                "ok": not missing_bridge,
+                "checked_modules": list(_BRIDGE_MODULES),
+                "missing_modules": missing_bridge,
+            },
+        },
+        "warnings": sanitized_warnings,
+        "errors": sanitized_errors,
+    }
+
+
+def _print_doctor_human(result: dict[str, Any]) -> None:
+    checks = result["checks"]
+    py_info = checks["python_runtime"]
+    tpl_info = checks["templates_contract"]
+    base_info = checks["vendor_patch_baseline"]
+    cfg_info = checks["directories_and_config"]
+    header = "OK" if result["ok"] else "FAIL"
+    print(f"{header} DSA 离线脱敏自检（status={result['status']}, offline=true, redacted=true）")
+    print(f"  - Python: {py_info['version']} (ok={py_info['ok']})")
+    print(
+        f"  - Pins/Hooks/Compose: ok={checks['pins_hooks_compose']['ok']} "
+        f"(hooks={len(_HOOKS)})"
+    )
+    print(
+        f"  - Templates: ok={tpl_info['ok']} "
+        f"({len(tpl_info['present'])}/{tpl_info['required_count']}, "
+        f"dockerfile_copy={tpl_info['dockerfile_copies_templates']})"
+    )
+    print(
+        f"  - Vendor Baseline: ok={base_info['ok']} "
+        f"(unique={base_info['unique_ok']}/{base_info['expected_unique']}, "
+        f"modified={base_info['modified_ok']}/{base_info['expected_modified']})"
+    )
+    print(
+        f"  - Bridge Boundary: ok={checks['bridge_boundary']['ok']} "
+        f"(modules={len(checks['bridge_boundary']['checked_modules'])})"
+    )
+    print(
+        f"  - Config (.env present={cfg_info['dotenv_present']}, redacted): "
+        + ", ".join(f"{k}={v}" for k, v in cfg_info["config_status"].items())
+    )
+    for warn in result["warnings"]:
+        print(f"  [WARN] {warn}")
+    for err in result["errors"]:
+        print(f"  [ERR]  {err}")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="DSA 钉一致性、钩子挂载与 sidecar manifest 自检（只读）")
-    parser.add_argument("--check", action="store_true", help="只检查不改动（默认行为）")
+    parser = argparse.ArgumentParser(
+        description="DSA 钉一致性、钩子挂载、离线脱敏 --doctor 与 vendor 补丁基线自检（只读）"
+    )
+    parser.add_argument("--check", action="store_true", help="只检查四处钉、钩子与 compose manifest（默认行为）")
+    parser.add_argument("--doctor", action="store_true", help="运行离线脱敏全项体检（含 templates 与 7+25 vendor 补丁基线）")
+    parser.add_argument("--baseline", action="store_true", help="仅校验 7 独有 + 25 本地 vendor 补丁基线与 templates 契约")
     parser.add_argument("--root", default=str(ROOT), help="仓库根目录，默认脚本上一级")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     args = parser.parse_args(argv)
 
-    report = run(Path(args.root).resolve())
+    root = Path(args.root).resolve()
+
+    if args.doctor:
+        result = doctor(root)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            _print_doctor_human(result)
+        return 0 if result["ok"] else 1
+
+    if args.baseline:
+        templates_result = check_templates(root)
+        baseline_result = check_vendor_baseline(root)
+        ok = templates_result["ok"] and baseline_result["ok"]
+        errors = [*templates_result["errors"], *baseline_result["errors"]]
+        payload = {
+            "ok": ok,
+            "templates_contract": templates_result,
+            "vendor_patch_baseline": baseline_result,
+            "errors": errors,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif ok:
+            print(
+                f"OK vendor 基线一致（unique={baseline_result['unique_ok']}/{baseline_result['expected_unique']}, "
+                f"modified={baseline_result['modified_ok']}/{baseline_result['expected_modified']}, "
+                f"templates={len(templates_result['present'])}/{templates_result['required_count']}）"
+            )
+        else:
+            print("FAIL vendor 基线 / templates 校验未通过：")
+            for message in errors:
+                print(f"  - {message}")
+        return 0 if ok else 1
+
+    report = run(root)
     if args.json:
         payload = {"ok": report.ok, "pins": report.pins, "errors": report.errors}
         print(json.dumps(payload, ensure_ascii=False, indent=2))

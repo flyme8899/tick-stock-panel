@@ -58,6 +58,7 @@ P-arg-snap 增量（四字段 + snapshot 冻结）
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -157,6 +158,26 @@ DEFAULT_EVAL_WINDOW_DAYS: int = 10
 NEUTRAL_BAND_PCT: float = 2.0
 LIMIT_PCT_MAIN_BOARD: float = 10.0
 LIMIT_TOLERANCE_PCT: float = 0.15
+
+# ===== 同日双触开盘价判定与评估起点校验（净室对齐 P4）=====
+SAME_BAR_EXIT_STOP_LOSS: str = "stop_loss"
+SAME_BAR_EXIT_TAKE_PROFIT: str = "take_profit"
+SAME_BAR_EXIT_AMBIGUOUS: str = "ambiguous"
+SAME_BAR_EXIT_NONE: str = "none"
+SAME_BAR_EXIT_INVALID: str = "invalid"
+
+AMBIGUOUS_POLICY_STOP_FIRST: str = "stop_first"
+AMBIGUOUS_POLICY_TAKE_PROFIT_FIRST: str = "take_profit_first"
+AMBIGUOUS_POLICIES: frozenset[str] = frozenset(
+    {AMBIGUOUS_POLICY_STOP_FIRST, AMBIGUOUS_POLICY_TAKE_PROFIT_FIRST}
+)
+
+EVAL_START_KEYS: tuple[str, ...] = (
+    "eval_start_date",
+    "eval_window_start",
+    "first_forward_date",
+    "eval_start",
+)
 
 # ===== 样本门槛（A4）=====
 MIN_SAMPLE_FOR_PERCENT: int = 30
@@ -441,18 +462,19 @@ def is_unfillable_limit_up(
 ) -> bool:
     """一字涨停：全天开=高=低=收，且相对昨收达到涨停。
 
-    判不出来的情况（缺价、昨收非正）一律返回 ``False`` —— 宁可把样本留在
-    分母里，也不要凭猜测把样本剔掉。剔除必须能被证据支持。
+    判不出来的情况（缺价、非有限值、bool、昨收非正）一律返回 ``False`` ——
+    宁可把样本留在分母里，也不要凭猜测把样本剔掉。剔除必须能被证据支持。
     """
-    values = (open_price, high_price, low_price, close_price)
-    if prev_close is None or prev_close <= 0:
+    prev = _positive_finite_or_none(prev_close)
+    o = _positive_finite_or_none(open_price)
+    h = _positive_finite_or_none(high_price)
+    lo = _positive_finite_or_none(low_price)
+    c = _positive_finite_or_none(close_price)
+    if prev is None or o is None or h is None or lo is None or c is None:
         return False
-    if any(value is None for value in values):
-        return False
-    o, h, lo, c = (float(value) for value in values)  # type: ignore[arg-type]
     if not (o == h == lo == c):
         return False
-    change_pct = (c / float(prev_close) - 1.0) * 100.0
+    change_pct = (c / prev - 1.0) * 100.0
     return change_pct >= limit_pct - tolerance
 
 
@@ -477,16 +499,178 @@ def unfillable_reason(
         tolerance=tolerance,
     ):
         return UNFILLABLE_LIMIT_UP_ONE_WORD
-    values = (open_price, high_price, low_price, close_price)
-    if prev_close is None or prev_close <= 0 or any(v is None for v in values):
+    prev = _positive_finite_or_none(prev_close)
+    o = _positive_finite_or_none(open_price)
+    h = _positive_finite_or_none(high_price)
+    lo = _positive_finite_or_none(low_price)
+    c = _positive_finite_or_none(close_price)
+    if prev is None or o is None or h is None or lo is None or c is None:
         return None
-    o, h, lo, c = (float(v) for v in values)  # type: ignore[arg-type]
     if not (o == h == lo == c):
         return None
-    change_pct = (c / float(prev_close) - 1.0) * 100.0
+    change_pct = (c / prev - 1.0) * 100.0
     if change_pct <= -limit_pct + tolerance:
         return UNFILLABLE_LIMIT_DOWN_ONE_WORD
     return None
+
+
+def resolve_same_bar_exit(
+    *,
+    open_price: float | None,
+    high_price: float | None,
+    low_price: float | None,
+    stop_loss: float | None,
+    take_profit: float | None,
+    ambiguous_policy: str = AMBIGUOUS_POLICY_STOP_FIRST,
+) -> dict[str, Any]:
+    """同根 K 线触及止损/止盈的开盘价先后判定（净室只读审计口径）。"""
+    if ambiguous_policy not in AMBIGUOUS_POLICIES:
+        raise ValueError(f"unsupported ambiguous_policy: {ambiguous_policy!r}")
+
+    o = _positive_finite_or_none(open_price)
+    h = _positive_finite_or_none(high_price)
+    lo = _positive_finite_or_none(low_price)
+    sl = _positive_finite_or_none(stop_loss)
+    tp = _positive_finite_or_none(take_profit)
+
+    if sl is not None and tp is not None and sl >= tp:
+        return {
+            "triggered": False,
+            "first_hit": SAME_BAR_EXIT_INVALID,
+            "same_bar_both_hit": False,
+            "ambiguous": False,
+            "assumed_exit": None,
+            "exit_price": None,
+            "exit_reason": "inverted_targets",
+            "resolved_by": "invalid_targets",
+        }
+
+    stop_hit = lo is not None and sl is not None and lo <= sl
+    tp_hit = h is not None and tp is not None and h >= tp
+
+    if stop_hit and tp_hit:
+        assert sl is not None and tp is not None
+        if o is not None and o <= sl:
+            return {
+                "triggered": True,
+                "first_hit": SAME_BAR_EXIT_STOP_LOSS,
+                "same_bar_both_hit": True,
+                "ambiguous": False,
+                "assumed_exit": SAME_BAR_EXIT_STOP_LOSS,
+                "exit_price": round(o, 4),
+                "exit_reason": SAME_BAR_EXIT_STOP_LOSS,
+                "resolved_by": "open_gap_stop_loss",
+            }
+        if o is not None and o >= tp:
+            return {
+                "triggered": True,
+                "first_hit": SAME_BAR_EXIT_TAKE_PROFIT,
+                "same_bar_both_hit": True,
+                "ambiguous": False,
+                "assumed_exit": SAME_BAR_EXIT_TAKE_PROFIT,
+                "exit_price": round(tp, 4),
+                "exit_reason": SAME_BAR_EXIT_TAKE_PROFIT,
+                "resolved_by": "open_gap_take_profit",
+            }
+        if ambiguous_policy == AMBIGUOUS_POLICY_TAKE_PROFIT_FIRST:
+            assumed = SAME_BAR_EXIT_TAKE_PROFIT
+            exit_price = tp
+            exit_reason = "ambiguous_take_profit"
+        else:
+            assumed = SAME_BAR_EXIT_STOP_LOSS
+            exit_price = sl
+            exit_reason = "ambiguous_stop_loss"
+        return {
+            "triggered": True,
+            "first_hit": SAME_BAR_EXIT_AMBIGUOUS,
+            "same_bar_both_hit": True,
+            "ambiguous": True,
+            "assumed_exit": assumed,
+            "exit_price": round(exit_price, 4),
+            "exit_reason": exit_reason,
+            "resolved_by": "open_missing_default" if o is None else "conservative_default",
+        }
+
+    if stop_hit:
+        assert sl is not None
+        fill = min(o, sl) if o is not None else sl
+        return {
+            "triggered": True,
+            "first_hit": SAME_BAR_EXIT_STOP_LOSS,
+            "same_bar_both_hit": False,
+            "ambiguous": False,
+            "assumed_exit": SAME_BAR_EXIT_STOP_LOSS,
+            "exit_price": round(fill, 4),
+            "exit_reason": SAME_BAR_EXIT_STOP_LOSS,
+            "resolved_by": "single_hit_stop_loss",
+        }
+
+    if tp_hit:
+        assert tp is not None
+        return {
+            "triggered": True,
+            "first_hit": SAME_BAR_EXIT_TAKE_PROFIT,
+            "same_bar_both_hit": False,
+            "ambiguous": False,
+            "assumed_exit": SAME_BAR_EXIT_TAKE_PROFIT,
+            "exit_price": round(tp, 4),
+            "exit_reason": SAME_BAR_EXIT_TAKE_PROFIT,
+            "resolved_by": "single_hit_take_profit",
+        }
+
+    return {
+        "triggered": False,
+        "first_hit": SAME_BAR_EXIT_NONE,
+        "same_bar_both_hit": False,
+        "ambiguous": False,
+        "assumed_exit": None,
+        "exit_price": None,
+        "exit_reason": "none",
+        "resolved_by": "no_hit",
+    }
+
+
+def validate_eval_start(
+    *,
+    signal_generated_at: object,
+    eval_start_date: object,
+) -> dict[str, Any]:
+    """校验评估窗口起点必须严格晚于信号生成日（Asia/Shanghai 日历日）。"""
+    signal_ts = normalize_ts(signal_generated_at)
+    eval_ts = normalize_ts(eval_start_date)
+    signal_day = signal_ts.date().isoformat() if signal_ts is not None else None
+    eval_day = eval_ts.date().isoformat() if eval_ts is not None else None
+    if signal_ts is None or eval_ts is None:
+        return {
+            "valid": None,
+            "lookahead_leak": False,
+            "signal_date": signal_day,
+            "eval_start_date": eval_day,
+            "reason": "missing_date",
+        }
+    if eval_ts.date() > signal_ts.date():
+        return {
+            "valid": True,
+            "lookahead_leak": False,
+            "signal_date": signal_day,
+            "eval_start_date": eval_day,
+            "reason": "ok",
+        }
+    if eval_ts.date() == signal_ts.date():
+        return {
+            "valid": False,
+            "lookahead_leak": True,
+            "signal_date": signal_day,
+            "eval_start_date": eval_day,
+            "reason": "eval_start_on_signal_date",
+        }
+    return {
+        "valid": False,
+        "lookahead_leak": True,
+        "signal_date": signal_day,
+        "eval_start_date": eval_day,
+        "reason": "eval_start_before_signal_date",
+    }
 
 
 def exclude_from_denominator(*, outcome: str | None, unfillable: str | None) -> bool:
@@ -523,6 +707,12 @@ class AuditedRow:
     snapshot_asof: str | None = None
     advice_generated_at: str | None = None
     snapshot_late: bool = False
+    # ── P4 同日双触与评估起点只读审计增量（不改既有 A1–A7 胜率/论据分母）──
+    same_bar_both_hit: bool = False
+    same_bar_exit_resolution: str | None = None
+    eval_start_date: str | None = None
+    eval_start_lookahead: bool = False
+    eval_start_reason: str | None = None
 
     @property
     def in_denominator(self) -> bool:
@@ -543,11 +733,11 @@ class AuditedRow:
     @property
     def entry_gap_pct(self) -> float | None:
         """次日开盘相对收盘入场的偏离（%）。正=开盘更高，上游偏保守；负=更乐观。"""
-        if self.entry_close is None or self.entry_next_open is None:
+        entry_close = _positive_finite_or_none(self.entry_close)
+        entry_next_open = _positive_finite_or_none(self.entry_next_open)
+        if entry_close is None or entry_next_open is None:
             return None
-        if self.entry_close <= 0:
-            return None
-        return (self.entry_next_open / self.entry_close - 1.0) * 100.0
+        return (entry_next_open / entry_close - 1.0) * 100.0
 
     @property
     def entry_basis(self) -> str:
@@ -580,6 +770,12 @@ class AuditedRow:
             "advice_generated_at": self.advice_generated_at,
             "snapshot_late": self.snapshot_late,
             "in_argument_quality_denominator": self.in_argument_quality_denominator,
+            # ── P4 同日双触与评估起点审计 ──
+            "same_bar_both_hit": self.same_bar_both_hit,
+            "same_bar_exit_resolution": self.same_bar_exit_resolution,
+            "eval_start_date": self.eval_start_date,
+            "eval_start_lookahead": self.eval_start_lookahead,
+            "eval_start_reason": self.eval_start_reason,
         }
 
 
@@ -643,6 +839,9 @@ class LedgerAudit:
             # 论据质量**率**本拍不给：分母门槛、多空非空门槛都还挂档。
             # 留一个恒 null 的占位键，比"以后再说"更容易被前端诚实渲染成「—」。
             "argument_quality_pct": None,
+            # ── P4 同日双触与评估起点只读审计计数 ──
+            "same_bar_both_hit_count": sum(1 for r in self.rows if r.same_bar_both_hit),
+            "eval_start_lookahead_count": sum(1 for r in self.rows if r.eval_start_lookahead),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -662,8 +861,72 @@ def _float_or_none(value: object) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        try:
+            parsed = float(value)
+        except OverflowError:
+            return None
+        return parsed if math.isfinite(parsed) else None
     return None
+
+
+def _positive_finite_or_none(value: object) -> float | None:
+    parsed = _float_or_none(value)
+    if parsed is None or parsed <= 0:
+        return None
+    return parsed
+
+
+def _parse_eval_start_date(raw: Mapping[str, Any]) -> object:
+    for layer in _raw_sources(raw):
+        for key in EVAL_START_KEYS:
+            value = layer.get(key)
+            if value is not None and (not isinstance(value, str) or value.strip()):
+                return value
+    return None
+
+
+def _extract_bar_mapping(
+    raw: Mapping[str, Any],
+    ohlc_map: Mapping[int, Mapping[str, Any]],
+    history_id: int,
+) -> Mapping[str, Any] | None:
+    injected = ohlc_map.get(history_id)
+    if isinstance(injected, Mapping):
+        return injected
+    for key in ("trigger_bar", "first_hit_bar", "exit_bar"):
+        candidate = raw.get(key)
+        if isinstance(candidate, Mapping):
+            return candidate
+    return None
+
+
+def _audit_same_bar_row(
+    raw: Mapping[str, Any],
+    bar: Mapping[str, Any] | None,
+    *,
+    ambiguous_policy: str,
+) -> tuple[bool, str | None]:
+    if bar is not None:
+        res = resolve_same_bar_exit(
+            open_price=bar.get("open"),
+            high_price=bar.get("high"),
+            low_price=bar.get("low"),
+            stop_loss=raw.get("stop_loss"),
+            take_profit=raw.get("take_profit"),
+            ambiguous_policy=ambiguous_policy,
+        )
+        if res["same_bar_both_hit"]:
+            return True, str(res["exit_reason"])
+        return False, None
+    first_hit = str(raw.get("first_hit") or "").strip().lower()
+    if first_hit == SAME_BAR_EXIT_AMBIGUOUS:
+        fallback = (
+            "ambiguous_take_profit"
+            if ambiguous_policy == AMBIGUOUS_POLICY_TAKE_PROFIT_FIRST
+            else "ambiguous_stop_loss"
+        )
+        return True, fallback
+    return False, None
 
 
 def _source_of(raw: Mapping[str, Any]) -> str:
@@ -681,14 +944,19 @@ def audit_rows(
     *,
     next_open_by_history_id: Mapping[int, float] | None = None,
     prev_close_by_history_id: Mapping[int, float] | None = None,
+    ohlc_by_history_id: Mapping[int, Mapping[str, Any]] | None = None,
+    ambiguous_policy: str = AMBIGUOUS_POLICY_STOP_FIRST,
 ) -> LedgerAudit:
     """把 ``/backtest/results`` 的 items 审计成行。
 
-    ``next_open_by_history_id`` / ``prev_close_by_history_id`` 由调用方按需注入；
-    缺的时候对应列就是 ``None``，绝不猜。
+    ``next_open_by_history_id`` / ``prev_close_by_history_id`` / ``ohlc_by_history_id``
+    由调用方按需注入；缺的时候对应列就是 ``None``，绝不猜。
     """
+    if ambiguous_policy not in AMBIGUOUS_POLICIES:
+        raise ValueError(f"unsupported ambiguous_policy: {ambiguous_policy!r}")
     next_open_map = next_open_by_history_id or {}
     prev_close_map = prev_close_by_history_id or {}
+    ohlc_map = ohlc_by_history_id or {}
     rows: list[AuditedRow] = []
     for raw in items:
         if not isinstance(raw, Mapping):
@@ -696,11 +964,27 @@ def audit_rows(
         history_id = raw.get("analysis_history_id")
         if isinstance(history_id, bool) or not isinstance(history_id, int):
             continue
-        reason = unfillable_reason(prev_close=prev_close_map.get(history_id))
-        # P-arg-snap：四字段全部**只读解析**上游 items，没有一个字是算出来的。
-        # 缺键 → None；解析不出时间 → None。不许用 evaluated_at / 今天 顶替。
+        entry_bar = ohlc_map.get(history_id) if isinstance(ohlc_map.get(history_id), Mapping) else None
+        reason = unfillable_reason(
+            open_price=entry_bar.get("open") if entry_bar else None,
+            high_price=entry_bar.get("high") if entry_bar else None,
+            low_price=entry_bar.get("low") if entry_bar else None,
+            close_price=entry_bar.get("close") if entry_bar else None,
+            prev_close=prev_close_map.get(history_id),
+        )
         advice_generated_at = parse_advice_generated_at(raw)
         snapshot_asof = parse_snapshot_asof(raw)
+        bar = _extract_bar_mapping(raw, ohlc_map, history_id)
+        same_bar_both_hit, same_bar_resolution = _audit_same_bar_row(
+            raw, bar, ambiguous_policy=ambiguous_policy
+        )
+        eval_start_raw = _parse_eval_start_date(raw)
+        signal_ref = advice_generated_at or raw.get("analysis_date")
+        eval_check = (
+            validate_eval_start(signal_generated_at=signal_ref, eval_start_date=eval_start_raw)
+            if eval_start_raw is not None
+            else None
+        )
         rows.append(
             AuditedRow(
                 analysis_history_id=history_id,
@@ -720,6 +1004,11 @@ def audit_rows(
                     snapshot_asof=snapshot_asof,
                     advice_generated_at=advice_generated_at,
                 ),
+                same_bar_both_hit=same_bar_both_hit,
+                same_bar_exit_resolution=same_bar_resolution,
+                eval_start_date=eval_check["eval_start_date"] if eval_check else None,
+                eval_start_lookahead=bool(eval_check["lookahead_leak"]) if eval_check else False,
+                eval_start_reason=eval_check["reason"] if eval_check else None,
             )
         )
     rows.sort(key=lambda row: (row.code, row.analysis_history_id))
@@ -807,7 +1096,10 @@ def ledger_audit_payload(
             "id": "A3",
             "title": "窗口 / 中性带 / ambiguous",
             "state": "pinned",
-            "detail": f"eng={ENGINE_VERSION_TIP} 窗={DEFAULT_EVAL_WINDOW_DAYS} 中性带={NEUTRAL_BAND_PCT}%；改默认须显式",
+            "detail": (
+                f"eng={ENGINE_VERSION_TIP} 窗={DEFAULT_EVAL_WINDOW_DAYS} "
+                f"中性带={NEUTRAL_BAND_PCT}%；同日双触按开盘价判定（跳空低开止损/高开止盈，区间内默认保守止损优先并标 same_bar_both_hit）；改默认须显式"
+            ),
         },
         {
             "id": "A4",
@@ -825,7 +1117,8 @@ def ledger_audit_payload(
             "detail": (
                 "证据重放登记 run_truncated_replay / assert_truncated；截断失效 fail-closed；"
                 "snapshot_asof 不得晚于 advice_generated_at（秒级·Asia/Shanghai），"
-                "迟到或缺失只排除论据质量，不并入 A2 胜率分母"
+                "迟到或缺失只排除论据质量，不并入 A2 胜率分母；"
+                "评估窗口起点 eval_start 须严格晚于信号生成日，防当日盘中 K 线前视泄漏"
             ),
         },
         {

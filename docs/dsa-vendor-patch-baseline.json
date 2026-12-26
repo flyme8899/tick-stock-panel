@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "upstream_repo": "ZhuLinsen/daily_stock_analysis",
+  "upstream_commit": "ce364e457aab288863a5707e7b3df79786ad07f2",
+  "baseline_date": "2026-12-26",
+  "hash_algorithm": "sha256_lf",
+  "required_templates": [
+    "templates/_macros.j2",
+    "templates/report_brief.j2",
+    "templates/report_markdown.j2",
+    "templates/report_wechat.j2"
+  ],
+  "unique_files": [
+    {
+      "path": "Dockerfile.tsp",
+      "sha256_lf": "92ff109b91143762f3b39b2d134ee7f44b165f1d31abdcca078ceeef85d324f2",
+      "purpose": "TSP API-only sidecar Docker image definition"
+    },
+    {
+      "path": "VENDOR.md",
+      "sha256_lf": "d387c6da28c07eb83dc03ddd93a92d8ef0c47402a64af28ea12857c8138dd44c",
+      "purpose": "Pinned upstream commit declaration and omit-tree rules"
+    },
+    {
+      "path": "src/core/market_review_daily_cap.py",
+      "sha256_lf": "28124363bcaeb638ca3579c2f995d9783c27adcf64adeb4122299e748f1fa951",
+      "purpose": "Persistent per-calendar-day market review cap across restarts"
+    },
+    {
+      "path": "src/services/dashboard_history.py",
+      "sha256_lf": "d1b2682efd20787dd2b2539fdbd4ac23f7e222ac0aef8a98e52234ad006c9465",
+      "purpose": "Same-day market review deduplication keeping latest record"
+    },
+    {
+      "path": "src/services/market_review_push.py",
+      "sha256_lf": "6522d61b1837fb658171dc64173737f2a0be935c9dd6c7bc9714f368586d83af",
+      "purpose": "Isolated DSA_REVIEW_DINGTALK_WEBHOOK_URL push gate"
+    },
+    {
+      "path": "tests/test_dashboard_history.py",
+      "sha256_lf": "9e44ea0e046845b64e29161152a17f978140c366526c0acb71649188efda53a8",
+      "purpose": "Unit tests for local dashboard_history deduplication"
+    },
+    {
+      "path": "tests/test_watchlist_remove.py",
+      "sha256_lf": "77386e96922bb83652da4bf6ec97416dd9ee32b90ce1d69b0d6a62f212a99235",
+      "purpose": "Unit tests for local watchlist batch-remove endpoint"
+    }
+  ],
+  "modified_files": [
+    {
+      "path": "api/v1/endpoints/history.py",
+      "sha256_lf": "a4804d497ca47408edc79356ad4075e6f8152b4b5f1b228fc80fa32fa8adfe04",
+      "purpose": "Local history/dismiss endpoint and history response patch"
+    },
+    {
+      "path": "api/v1/endpoints/stocks.py",
+      "sha256_lf": "a0b46edc1ac30f6b77c9320e4b639d617e1e2dc16fec7fb9b981dba77c39f0b5",
+      "purpose": "Local stocks/watchlist/remove-batch endpoint"
+    },
+    {
+      "path": "api/v1/schemas/history.py",
+      "sha256_lf": "a1b4769c09b633e3bc23ead6cb53d874c716b09d5dd91f1495dc4ca5472307eb",
+      "purpose": "Schema support for history dismiss/read fields"
+    },
+    {
+      "path": "data_provider/akshare_fetcher.py",
+      "sha256_lf": "c0dcef4067880fc13ffa5cd7c5e25085bea0cae9cff68811ed02344d6bdd98e7",
+      "purpose": "Local AkShare fetcher resilience patch"
+    },
+    {
+      "path": "docs/etf-rotation.md",
+      "sha256_lf": "8e8e2d74da8dfe06787a285790bdfe49c67123796956170fb0e222e9d9de0828",
+      "purpose": "Documentation for local blended_bucket ETF rotation mode"
+    },
+    {
+      "path": "main.py",
+      "sha256_lf": "ebc453fbd7d29dbcda031c3e2f3a91dd6deae269a427e1ad364bbdb0b6b3647d",
+      "purpose": "Sidecar CLI/startup integration hooks"
+    },
+    {
+      "path": "requirements.txt",
+      "sha256_lf": "0cc4b062608abc999e09a1cae08dba458781913f75f9e2d7100e7563c196ee6a",
+      "purpose": "Added pyarrow>=16.0 for ext_hy_ths parquet industry map"
+    },
+    {
+      "path": "src/config.py",
+      "sha256_lf": "c27c592e10ca6b21c2a1f957c55b646a4a341666ae231c5ab668e4cedb588a82",
+      "purpose": "Local config keys including DSA_REVIEW_DINGTALK_WEBHOOK_URL"
+    },
+    {
+      "path": "src/core/config_manager.py",
+      "sha256_lf": "b8122d27d58c1c34ae58ab4414064d635bf2a024513cf58a4fbe046a1d59da27",
+      "purpose": "Single-file mounted .env in-place write compatibility"
+    },
+    {
+      "path": "src/core/config_registry.py",
+      "sha256_lf": "929918b745ed7b07594d3dfc887be64e65541fa7bb7f5ffc95797f2ebb783baf",
+      "purpose": "Registry entries for local config fields"
+    },
+    {
+      "path": "src/core/etf_rotation.py",
+      "sha256_lf": "b2338000e18cac920e5a56d4d200644f4f5e58a19a0c1d24a62068e00e3b7288",
+      "purpose": "Local blended_bucket and inv_vol ETF rotation modes"
+    },
+    {
+      "path": "src/core/market_review.py",
+      "sha256_lf": "4917966b5aa68272a9fab032f9d75d8d76ff8ec3ad01089ae0c5dd3acee880b2",
+      "purpose": "Market review daily cap and isolated push routing"
+    },
+    {
+      "path": "src/notification.py",
+      "sha256_lf": "b268e6da178d9fd13cc0e170f56ba026f80dcf28d348539cd6a3012b2f98204e",
+      "purpose": "Isolated DingTalk review webhook routing"
+    },
+    {
+      "path": "src/notification_sender/dingtalk_sender.py",
+      "sha256_lf": "e691c1248bd930a86cab5f461a5c8586e57bc74bc0d10e4c08c7f849f0e4f339",
+      "purpose": "DingTalk review sender isolation patch"
+    },
+    {
+      "path": "src/services/backtest_service.py",
+      "sha256_lf": "8b2e7a3f42436f7e0b1f7ae13795a02218222ae4a0249d7744343377863e374d",
+      "purpose": "Local backtest service compatibility patch"
+    },
+    {
+      "path": "src/services/daily_market_context.py",
+      "sha256_lf": "859e8e0da44994ee7ed007e09d6c5146bc15b942076a716dfbb8d3852b6cf9f9",
+      "purpose": "Local daily market context integration patch"
+    },
+    {
+      "path": "src/services/etf_rotation_service.py",
+      "sha256_lf": "91dcbeb8324adac0c1aea47b597c21ec762b3abad3819b58e0de14c8ec95cf3f",
+      "purpose": "Local ETF rotation service mode wiring"
+    },
+    {
+      "path": "src/services/history_service.py",
+      "sha256_lf": "b9a208e6feb9a060b5ff4fe3ce68d935ea356ef17b10dfc3856feb111e8d6fe4",
+      "purpose": "Dashboard history deduplication and dismiss support"
+    },
+    {
+      "path": "src/services/run_diagnostics.py",
+      "sha256_lf": "a70572d48313eac0ac6f4811743c3d2d6331453f8a26c3a8ae6581a30f98e279",
+      "purpose": "Local run diagnostics adjustment"
+    },
+    {
+      "path": "src/services/run_flow.py",
+      "sha256_lf": "a1694df394e13dee6dceb47a766a364dba7b5d4a8194a6ac8b1047797974d590",
+      "purpose": "Local run flow wiring for market review cap"
+    },
+    {
+      "path": "src/services/screening/config.py",
+      "sha256_lf": "cb14512f9f73b953f7f18c2dd95d99f2d1002df960298e53527ae4e4632eab0b",
+      "purpose": "Local screening config for ext_hy_ths industry map"
+    },
+    {
+      "path": "src/services/screening/industry.py",
+      "sha256_lf": "7e112e952be1e67efcfb66a1d3841049a07dc4a91441e4d710b129e61b2a5966",
+      "purpose": "Local pyarrow ext_hy_ths industry mapping loader"
+    },
+    {
+      "path": "src/services/screening/pipeline.py",
+      "sha256_lf": "f71338e5a2c2508a739b7fcd61da74e4af9ab9e21d070a824d8fde2d21b6854d",
+      "purpose": "Local screening pipeline balanced_alpha industry support"
+    },
+    {
+      "path": "src/services/screening/risk.py",
+      "sha256_lf": "fd4901b09cd3d155f3905626350c888ad288f5bb16ff1582eda4253e0024f047",
+      "purpose": "Local screening risk filter adjustment"
+    },
+    {
+      "path": "src/storage.py",
+      "sha256_lf": "2d856b01ba92afc43e724e517551902a5fdef008de239447b13c53c75dd5f385",
+      "purpose": "Local history dismiss/storage compatibility patch"
+    }
+  ]
+}
