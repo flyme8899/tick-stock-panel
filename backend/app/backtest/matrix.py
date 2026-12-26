@@ -26,11 +26,14 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as pads
+import pyarrow.parquet as pq
 
 from app.backtest.liquidity import release_one_price_boards
 from app.backtest.minute_trigger import build_minute_exit_reference
 from app.backtest.numba_runtime import run_numba_parallel
 from app.market_time import CN_TZ, cn_now
+from app.services.memory_budget import estimate_matrix_bytes, reserve_memory
+from app.services.shared_work import SharedWork
 from app.price_limits import (
     LEGACY_MAIN_BOARD_ST_LIMIT,
     MAIN_BOARD_LIMIT,
@@ -66,12 +69,19 @@ _MATRIX_CACHE_VERSION = 1
 # 6: total_shares 从「当前股本广播」改为按交易日的股本矩阵。
 # 7: price_limit_pct / ST 过滤按 st_history 区间, 不再把当前名称套到每一天。
 # 8: 历史总股本严格按公告日 (缺 announce_date 的行不再回退 period_end), 旧缓存作废。
-_DIRECT_MATRIX_LOADER_VERSION = 8
+# 9: 按分区解析 raw_close 统一 schema 并持久化 allow_close_fallback 与 raw_close_synthesized 元信息。
+_DIRECT_MATRIX_LOADER_VERSION = 9
 _MATRIX_AXIS_INDEX_VERSION = 1
 _ARROW_BATCH_SIZE = 131_072
 _SCORE_ASSET_CHUNK_SIZE = 256
 _ROLLING_MATERIALIZED_WINDOW_BUDGET_BYTES = 32 * 1024 * 1024
 _MATRIX_DISK_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+_MATRIX_CACHE_BUILD_WORK = SharedWork(
+    "matrix_disk_cache_build",
+    max_pending=16,
+    max_entries=0,
+    max_bytes=0,
+)
 
 logger = logging.getLogger(__name__)
 _warned_missing_announce_date = False
@@ -516,6 +526,8 @@ class MarketDataMatrix:
     cache_timing_ms: Mapping[str, float] = field(default_factory=dict)
     # False: 面板没有成交量列, volume 是 1 手占位, 不能用于参与率裁剪。
     volume_observed: bool = True
+    # True: fields["raw_close"] 系缺 raw_close 列时由前复权 close 兼容合成，非真实交易所原始价。
+    raw_close_synthesized: bool = False
     # st_point_in_time 为真时 is_st[d, symbol] 来自 st_history (start <= d < end)。
     # 为假或 is_st 为空时, 过滤回退到当前名称。
     is_st: np.ndarray | None = None
@@ -651,6 +663,7 @@ def build_market_data_matrix(
     panel: pl.DataFrame,
     *,
     field_columns: set[str] | frozenset[str] | None = None,
+    allow_close_fallback: bool = True,
 ) -> MarketDataMatrix:
     """Encode a long base panel into immutable ``time x asset`` arrays."""
     if panel.is_empty():
@@ -692,6 +705,7 @@ def build_market_data_matrix(
     }
     wanted_fields = set(field_columns or ()) - core_columns
     fields: dict[str, np.ndarray] = {}
+    raw_close_synthesized = False
     for column in sorted(wanted_fields):
         if column == "price_limit_pct":
             continue
@@ -701,11 +715,15 @@ def build_market_data_matrix(
             # 面板显式带了全空 raw_close 列时保持全 NaN，不静默回退到复权 close。
             fields[column] = np.full(shape, np.nan, dtype=np.float32)
         elif column == "raw_close":
-            # A live quote is already an unadjusted price when no separate raw
-            # field is supplied. Keep this explicit compatibility contract for
-            # strategies that estimate market value from historical raw prices.
-            _warn_raw_close_fallback_once("build_market_data_matrix")
-            fields[column] = np.array(close, copy=True)
+            if allow_close_fallback:
+                # A live quote is already an unadjusted price when no separate raw
+                # field is supplied. Keep this explicit compatibility contract for
+                # strategies that estimate market value from historical raw prices.
+                _warn_raw_close_fallback_once("build_market_data_matrix")
+                fields[column] = np.array(close, copy=True)
+                raw_close_synthesized = True
+            else:
+                fields[column] = np.full(shape, np.nan, dtype=np.float32)
 
     names = [""] * len(symbol_values)
     if "name" in panel.columns:
@@ -761,6 +779,7 @@ def build_market_data_matrix(
         limit_down_locked=limit_down_locked,
         fields=MappingProxyType(fields),
         volume_observed="volume" in panel.columns,
+        raw_close_synthesized=raw_close_synthesized,
     )
 
 
@@ -800,14 +819,74 @@ def _skipped_live_partitions(root: Path, now: datetime | None = None) -> frozens
     return frozenset({live})
 
 
-def _open_matrix_parquet_dataset(root: Path, *, skip: frozenset[date]) -> pads.Dataset:
+def _inspect_raw_close_partitions(
+    root: Path,
+    start: date,
+    end: date,
+    *,
+    skip: frozenset[date],
+) -> str:
+    """按分区检查 [start, end] 内 raw_close 列与类型。
+
+    返回值：
+    - ``"numeric"``：至少一个分区包含数值型 raw_close（保留全部有效分区值，不整体覆盖为 close）；
+    - ``"null_only"``：无数值型分区，但至少一个分区显式带有 Null 类型 raw_close（保持全 NaN，不回退）；
+    - ``"missing"``：范围内所有分区均不含 raw_close 列。
+    """
+    has_null = False
+    for partition in sorted(root.glob("date=*")):
+        try:
+            partition_date = date.fromisoformat(partition.name.removeprefix("date="))
+        except ValueError:
+            continue
+        if partition_date in skip or partition_date < start or partition_date > end:
+            continue
+        for parquet_file in sorted(partition.rglob("*.parquet")):
+            try:
+                schema = pq.read_schema(parquet_file)
+            except OSError:
+                continue
+            if "raw_close" not in schema.names:
+                continue
+            dtype = schema.field("raw_close").type
+            if _arrow_numeric(dtype):
+                return "numeric"
+            if pa.types.is_null(dtype):
+                has_null = True
+    return "null_only" if has_null else "missing"
+
+
+def _open_matrix_parquet_dataset(
+    root: Path,
+    *,
+    skip: frozenset[date],
+    force_raw_close_float: bool = False,
+) -> pads.Dataset:
     """Open the hive dataset without a partition that is still being replaced."""
     partitioning = pads.partitioning(
         pa.schema([("date", pa.date32())]),
         flavor="hive",
     )
     if not skip:
-        return pads.dataset(str(root), format="parquet", partitioning=partitioning)
+        dataset = pads.dataset(str(root), format="parquet", partitioning=partitioning)
+        if not force_raw_close_float:
+            return dataset
+        if "raw_close" in dataset.schema.names and _arrow_numeric(
+            dataset.schema.field("raw_close").type
+        ):
+            return dataset
+        unified_fields = [
+            pa.field("raw_close", pa.float64()) if f.name == "raw_close" else f
+            for f in dataset.schema
+        ]
+        if "raw_close" not in dataset.schema.names:
+            unified_fields.append(pa.field("raw_close", pa.float64()))
+        return pads.dataset(
+            str(root),
+            format="parquet",
+            partitioning=partitioning,
+            schema=pa.schema(unified_fields),
+        )
     files: list[str] = []
     for partition in sorted(root.glob("date=*")):
         try:
@@ -819,11 +898,30 @@ def _open_matrix_parquet_dataset(root: Path, *, skip: frozenset[date]) -> pads.D
         files.extend(str(path) for path in sorted(partition.rglob("*.parquet")))
     if not files:
         raise ValueError("本地指标数据为空，请先在数据页面同步日K并完成指标计算")
+    dataset = pads.dataset(
+        files,
+        format="parquet",
+        partitioning=partitioning,
+        partition_base_dir=str(root),
+    )
+    if not force_raw_close_float:
+        return dataset
+    if "raw_close" in dataset.schema.names and _arrow_numeric(
+        dataset.schema.field("raw_close").type
+    ):
+        return dataset
+    unified_fields = [
+        pa.field("raw_close", pa.float64()) if f.name == "raw_close" else f
+        for f in dataset.schema
+    ]
+    if "raw_close" not in dataset.schema.names:
+        unified_fields.append(pa.field("raw_close", pa.float64()))
     return pads.dataset(
         files,
         format="parquet",
         partitioning=partitioning,
         partition_base_dir=str(root),
+        schema=pa.schema(unified_fields),
     )
 
 
@@ -844,6 +942,7 @@ def load_market_data_matrix_from_parquet(
     profile_generation: str = "default",
     source_generation: str | None = None,
     cancel_event: threading.Event | None = None,
+    allow_close_fallback: bool = True,
 ) -> MarketDataMatrix:
     """Load a daily market matrix, reusing a covering read-only mmap when possible.
 
@@ -867,6 +966,7 @@ def load_market_data_matrix_from_parquet(
             profile_generation=profile_generation,
             source_generation=source_generation,
             cancel_event=cancel_event,
+            allow_close_fallback=allow_close_fallback,
         )
     except OSError as exc:
         logger.warning("matrix parquet scan failed (%s); retrying once", exc)
@@ -886,6 +986,7 @@ def load_market_data_matrix_from_parquet(
             profile_generation=profile_generation,
             source_generation=source_generation,
             cancel_event=cancel_event,
+            allow_close_fallback=allow_close_fallback,
         )
 
 
@@ -906,6 +1007,7 @@ def _load_market_data_matrix_from_parquet_once(
     profile_generation: str = "default",
     source_generation: str | None = None,
     cancel_event: threading.Event | None = None,
+    allow_close_fallback: bool = True,
 ) -> MarketDataMatrix:
     _raise_if_matrix_cancelled(cancel_event)
     if start > end:
@@ -938,8 +1040,19 @@ def _load_market_data_matrix_from_parquet_once(
         # 财务股本文件更新后, 按日总股本矩阵必须重算。
         instrument_fingerprint += ":" + _share_history_fingerprint(root)
     history_fingerprint = st_history_fingerprint(root.parent)
+    inspect_start = effective_start if cache_root is None else build_start
+    inspect_end = effective_end if cache_root is None else build_end
+    raw_close_status = (
+        _inspect_raw_close_partitions(root, inspect_start, inspect_end, skip=skip)
+        if ("raw_close" in requested_fields or "raw_close" in build_fields)
+        else "missing"
+    )
 
-    dataset = _open_matrix_parquet_dataset(root, skip=skip)
+    dataset = _open_matrix_parquet_dataset(
+        root,
+        skip=skip,
+        force_raw_close_float=(raw_close_status == "numeric"),
+    )
     _validate_matrix_dataset_schema(dataset)
 
     if cache_root is None:
@@ -954,6 +1067,8 @@ def _load_market_data_matrix_from_parquet_once(
             batch_size=batch_size,
             cache_status="disabled",
             cancel_event=cancel_event,
+            raw_close_status=raw_close_status,
+            allow_close_fallback=allow_close_fallback,
         )
 
     cache_dir = Path(cache_root)
@@ -980,6 +1095,7 @@ def _load_market_data_matrix_from_parquet_once(
         instrument_fingerprint,
         source_generation,
         history_fingerprint,
+        allow_close_fallback=allow_close_fallback,
     )
     if covering is not None:
         path, status = covering
@@ -1015,6 +1131,7 @@ def _load_market_data_matrix_from_parquet_once(
         profile_generation,
         source_generation,
         history_fingerprint,
+        allow_close_fallback=allow_close_fallback,
     )
     if (cache_path / "manifest.json").exists():
         market = _load_market_data_matrix_cache(cache_path, cache_status="exact")
@@ -1025,23 +1142,40 @@ def _load_market_data_matrix_from_parquet_once(
             requested_fields,
         )
 
-    _build_market_data_matrix_cache_from_dataset(
-        dataset,
-        root,
-        cache_path,
-        build_start,
-        build_end,
-        build_fields,
-        normalized_symbols,
-        instruments,
-        build_partitions,
-        instrument_fingerprint,
-        profile_generation,
-        source_generation,
-        batch_size=batch_size,
-        axis_cache_root=cache_dir,
-        cancel_event=cancel_event,
-    )
+    def _build_cache_once() -> None:
+        if (cache_path / "manifest.json").exists():
+            return
+        _build_market_data_matrix_cache_from_dataset(
+            dataset,
+            root,
+            cache_path,
+            build_start,
+            build_end,
+            build_fields,
+            normalized_symbols,
+            instruments,
+            build_partitions,
+            instrument_fingerprint,
+            profile_generation,
+            source_generation,
+            batch_size=batch_size,
+            axis_cache_root=cache_dir,
+            cancel_event=cancel_event,
+            raw_close_status=raw_close_status,
+            allow_close_fallback=allow_close_fallback,
+        )
+
+    for attempt in range(2):
+        try:
+            _MATRIX_CACHE_BUILD_WORK.run(str(cache_path), _build_cache_once)
+            break
+        except MatrixPrewarmCancelledError:
+            # 后台预热取消不得误伤共享同一 cache_path 的前台请求；
+            # 仅当自身 cancel_event 未置位时受控重试一次，再失败则直接本地构建防无限递归。
+            if cancel_event is not None and cancel_event.is_set():
+                raise
+            if attempt == 1:
+                _build_cache_once()
     _raise_if_matrix_cancelled(cancel_event)
     _prune_matrix_disk_cache(
         cache_dir,
@@ -1107,12 +1241,15 @@ def _resolve_matrix_storage_fields(
     dataset: pads.Dataset,
     wanted_fields: frozenset[str],
     instruments: pl.DataFrame | None,
+    *,
+    raw_close_status: str = "numeric",
 ) -> tuple[list[str], list[str], list[str]]:
     available = set(dataset.schema.names)
     parquet_fields = sorted(
         name
         for name in wanted_fields
         if name != "price_limit_pct"
+        and not (name == "raw_close" and raw_close_status != "numeric")
         and name in available
         and _arrow_numeric(dataset.schema.field(name).type)
     )
@@ -1158,6 +1295,8 @@ def _build_market_data_matrix_from_dataset(
     batch_size: int,
     cache_status: str,
     cancel_event: threading.Event | None = None,
+    raw_close_status: str = "numeric",
+    allow_close_fallback: bool = True,
 ) -> MarketDataMatrix:
     _raise_if_matrix_cancelled(cancel_event)
     filter_expr = _matrix_filter_expression(start, end, symbols)
@@ -1173,123 +1312,139 @@ def _build_market_data_matrix_from_dataset(
         dataset,
         wanted_fields,
         instruments,
+        raw_close_status=raw_close_status,
     )
     shape = (len(actual_dates), len(actual_symbols))
-    arrays = {
-        "open": np.full(shape, np.nan, dtype=np.float32),
-        "high": np.full(shape, np.nan, dtype=np.float32),
-        "low": np.full(shape, np.nan, dtype=np.float32),
-        "close": np.full(shape, np.nan, dtype=np.float32),
-        "volume": np.zeros(shape, dtype=np.float32),
-    }
-    fields = {
-        name: np.full(shape, np.nan, dtype=np.float32)
-        for name in matrix_fields
-    }
-    seen = np.zeros(shape, dtype=bool)
-    _scan_matrix_values(
-        dataset,
-        filter_expr,
-        actual_dates,
-        actual_symbols,
-        arrays,
-        fields,
-        parquet_fields,
-        seen,
-        batch_size=batch_size,
-        cancel_event=cancel_event,
+    estimated_bytes = estimate_matrix_bytes(
+        shape[0],
+        shape[1],
+        field_count=5 + len(matrix_fields),
+        dtype_bytes=4,
     )
-    _raise_if_matrix_cancelled(cancel_event)
-    share_history = (
-        _load_matrix_share_history(root) if "total_shares" in wanted_fields else None
-    )
-    derived = _populate_matrix_derived_arrays(
-        actual_symbols,
-        arrays,
-        fields,
-        wanted_fields,
-        instruments,
-        seen,
-        parquet_fields=parquet_fields,
-        vector_fields=vector_fields,
-        trading_dates=actual_dates,
-        share_history=share_history,
-        data_dir=root.parent,
-        trading_calendar=_local_trading_calendar(root),
-    )
-    names = derived.names
-    latest_limits = derived.latest_limits
-    if "price_limit_pct" in fields:
-        write_numpy_price_limit_matrix(
-            fields["price_limit_pct"],
+    with reserve_memory(estimated_bytes, operation="matrix_build"):
+        arrays = {
+            "open": np.full(shape, np.nan, dtype=np.float32),
+            "high": np.full(shape, np.nan, dtype=np.float32),
+            "low": np.full(shape, np.nan, dtype=np.float32),
+            "close": np.full(shape, np.nan, dtype=np.float32),
+            "volume": np.zeros(shape, dtype=np.float32),
+        }
+        fields = {
+            name: np.full(shape, np.nan, dtype=np.float32)
+            for name in matrix_fields
+        }
+        seen = np.zeros(shape, dtype=bool)
+        _scan_matrix_values(
+            dataset,
+            filter_expr,
+            actual_dates,
+            actual_symbols,
+            arrays,
+            fields,
+            parquet_fields,
+            seen,
+            batch_size=batch_size,
+            cancel_event=cancel_event,
+        )
+        _raise_if_matrix_cancelled(cancel_event)
+        share_history = (
+            _load_matrix_share_history(root) if "total_shares" in wanted_fields else None
+        )
+        derived = _populate_matrix_derived_arrays(
+            actual_symbols,
+            arrays,
+            fields,
+            wanted_fields,
+            instruments,
+            seen,
+            parquet_fields=parquet_fields,
+            vector_fields=vector_fields,
+            trading_dates=actual_dates,
+            share_history=share_history,
+            data_dir=root.parent,
+            trading_calendar=_local_trading_calendar(root),
+            raw_close_status=raw_close_status,
+            allow_close_fallback=allow_close_fallback,
+        )
+        names = derived.names
+        latest_limits = derived.latest_limits
+        if "price_limit_pct" in fields:
+            write_numpy_price_limit_matrix(
+                fields["price_limit_pct"],
+                actual_dates,
+                actual_symbols,
+                names,
+                valid=seen,
+                is_st=derived.is_st if derived.st_point_in_time else None,
+            )
+        for name in vector_fields:
+            fields[name] = np.where(seen, fields[name], np.nan).astype(np.float32, copy=False)
+        tradable = _tradable_matrix(
+            arrays["open"],
+            arrays["high"],
+            arrays["low"],
+            arrays["close"],
+            arrays["volume"],
+        )
+        raw_close_field = fields.get("raw_close")
+        limit_raw_close = (
+            np.where(np.isfinite(raw_close_field), raw_close_field, arrays["close"])
+            if raw_close_field is not None
+            else arrays["close"]
+        )
+        limit_up_locked, limit_down_locked = _limit_lock_matrices(
+            arrays["close"],
+            limit_raw_close,
+            seen,
             actual_dates,
             actual_symbols,
             names,
-            valid=seen,
+            latest_limits,
+            apply_latest_limits=actual_dates[-1] == _latest_partition_date(root),
             is_st=derived.is_st if derived.st_point_in_time else None,
         )
-    for name in vector_fields:
-        fields[name] = np.where(seen, fields[name], np.nan).astype(np.float32, copy=False)
-    tradable = _tradable_matrix(
-        arrays["open"],
-        arrays["high"],
-        arrays["low"],
-        arrays["close"],
-        arrays["volume"],
-    )
-    raw_close = fields.get("raw_close", arrays["close"])
-    limit_up_locked, limit_down_locked = _limit_lock_matrices(
-        arrays["close"],
-        raw_close,
-        seen,
-        actual_dates,
-        actual_symbols,
-        names,
-        latest_limits,
-        apply_latest_limits=actual_dates[-1] == _latest_partition_date(root),
-        is_st=derived.is_st if derived.st_point_in_time else None,
-    )
-    release_one_price_boards(
-        tradable,
-        arrays["open"],
-        arrays["high"],
-        arrays["low"],
-        arrays["close"],
-        arrays["volume"],
-        limit_up_locked,
-        limit_down_locked,
-    )
-    timestamps, session_ids = _matrix_time_axes(actual_dates)
-    _make_read_only(
-        timestamps,
-        session_ids,
-        *arrays.values(),
-        tradable,
-        limit_up_locked,
-        limit_down_locked,
-        *fields.values(),
-    )
-    return MarketDataMatrix(
-        timestamps=timestamps,
-        timestamp_labels=tuple(value.isoformat() for value in actual_dates),
-        session_ids=session_ids,
-        symbols=tuple(actual_symbols),
-        names=tuple(names),
-        open=arrays["open"],
-        high=arrays["high"],
-        low=arrays["low"],
-        close=arrays["close"],
-        volume=arrays["volume"],
-        tradable=tradable,
-        limit_up_locked=limit_up_locked,
-        limit_down_locked=limit_down_locked,
-        fields=MappingProxyType(fields),
-        cache_status=cache_status,
-        is_st=_readonly_optional(derived.is_st),
-        st_point_in_time=derived.st_point_in_time,
-        listing_dates=derived.listing_dates,
-        trading_calendar=derived.trading_calendar,
-    )
+        release_one_price_boards(
+            tradable,
+            arrays["open"],
+            arrays["high"],
+            arrays["low"],
+            arrays["close"],
+            arrays["volume"],
+            limit_up_locked,
+            limit_down_locked,
+        )
+        timestamps, session_ids = _matrix_time_axes(actual_dates)
+        _make_read_only(
+            timestamps,
+            session_ids,
+            *arrays.values(),
+            tradable,
+            limit_up_locked,
+            limit_down_locked,
+            *fields.values(),
+        )
+        return MarketDataMatrix(
+            timestamps=timestamps,
+            timestamp_labels=tuple(value.isoformat() for value in actual_dates),
+            session_ids=session_ids,
+            symbols=tuple(actual_symbols),
+            names=tuple(names),
+            open=arrays["open"],
+            high=arrays["high"],
+            low=arrays["low"],
+            close=arrays["close"],
+            volume=arrays["volume"],
+            tradable=tradable,
+            limit_up_locked=limit_up_locked,
+            limit_down_locked=limit_down_locked,
+            fields=MappingProxyType(fields),
+            cache_status=cache_status,
+            raw_close_synthesized=derived.raw_close_synthesized,
+            is_st=_readonly_optional(derived.is_st),
+            st_point_in_time=derived.st_point_in_time,
+            listing_dates=derived.listing_dates,
+            trading_calendar=derived.trading_calendar,
+        )
 
 
 def _build_market_data_matrix_cache_from_dataset(
@@ -1309,6 +1464,8 @@ def _build_market_data_matrix_cache_from_dataset(
     batch_size: int,
     axis_cache_root: Path,
     cancel_event: threading.Event | None = None,
+    raw_close_status: str = "numeric",
+    allow_close_fallback: bool = True,
 ) -> None:
     _raise_if_matrix_cancelled(cancel_event)
     build_started = time.perf_counter()
@@ -1341,6 +1498,7 @@ def _build_market_data_matrix_cache_from_dataset(
             dataset,
             wanted_fields,
             instruments,
+            raw_close_status=raw_close_status,
         )
         shape = (len(actual_dates), len(actual_symbols))
         array_specs, field_specs, total_bytes = _matrix_binary_layout(
@@ -1348,115 +1506,124 @@ def _build_market_data_matrix_cache_from_dataset(
             matrix_fields,
             vector_fields,
         )
-        data_path = temporary / "matrix.bin"
-        with data_path.open("wb") as stream:
-            stream.truncate(total_bytes)
+        with reserve_memory(total_bytes, operation="matrix_disk_cache_build"):
+            data_path = temporary / "matrix.bin"
+            with data_path.open("wb") as stream:
+                stream.truncate(total_bytes)
 
-        arrays = {
-            name: _open_matrix_memmap(data_path, spec, mapped)
-            for name, spec in array_specs.items()
-        }
-        fields = {
-            name: _open_matrix_memmap(data_path, spec, mapped)
-            for name, spec in field_specs.items()
-        }
-        timestamps, session_ids = _matrix_time_axes(actual_dates)
-        arrays["timestamps"][:] = timestamps
-        arrays["session_ids"][:] = session_ids
-        timing_ms["layout"] = round((time.perf_counter() - stage_started) * 1000, 1)
-        stage_started = time.perf_counter()
-        seen = np.zeros(shape, dtype=bool)
-        _scan_matrix_values(
-            dataset,
-            filter_expr,
-            actual_dates,
-            actual_symbols,
-            arrays,
-            fields,
-            parquet_fields,
-            seen,
-            batch_size=batch_size,
-            cancel_event=cancel_event,
-        )
-        _raise_if_matrix_cancelled(cancel_event)
-        if not seen.any():
-            raise ValueError("matrix parquet range contains no requested market data")
-        timing_ms["scan"] = round((time.perf_counter() - stage_started) * 1000, 1)
-        stage_started = time.perf_counter()
-        _mask_unseen_staging_core(arrays, fields, parquet_fields, seen)
-        share_history = (
-            _load_matrix_share_history(root) if "total_shares" in wanted_fields else None
-        )
-        derived = _populate_matrix_derived_arrays(
-            actual_symbols,
-            arrays,
-            fields,
-            wanted_fields,
-            instruments,
-            seen,
-            parquet_fields=parquet_fields,
-            vector_fields=vector_fields,
-            trading_dates=actual_dates,
-            share_history=share_history,
-            data_dir=root.parent,
-            trading_calendar=_local_trading_calendar(root),
-        )
-        names = derived.names
-        latest_limits = derived.latest_limits
-        _mask_unseen_staging_fields(fields, seen)
-        _raise_if_matrix_cancelled(cancel_event)
-        if "price_limit_pct" in fields:
-            write_numpy_price_limit_matrix(
-                fields["price_limit_pct"],
+            arrays = {
+                name: _open_matrix_memmap(data_path, spec, mapped)
+                for name, spec in array_specs.items()
+            }
+            fields = {
+                name: _open_matrix_memmap(data_path, spec, mapped)
+                for name, spec in field_specs.items()
+            }
+            timestamps, session_ids = _matrix_time_axes(actual_dates)
+            arrays["timestamps"][:] = timestamps
+            arrays["session_ids"][:] = session_ids
+            timing_ms["layout"] = round((time.perf_counter() - stage_started) * 1000, 1)
+            stage_started = time.perf_counter()
+            seen = np.zeros(shape, dtype=bool)
+            _scan_matrix_values(
+                dataset,
+                filter_expr,
+                actual_dates,
+                actual_symbols,
+                arrays,
+                fields,
+                parquet_fields,
+                seen,
+                batch_size=batch_size,
+                cancel_event=cancel_event,
+            )
+            _raise_if_matrix_cancelled(cancel_event)
+            if not seen.any():
+                raise ValueError("matrix parquet range contains no requested market data")
+            timing_ms["scan"] = round((time.perf_counter() - stage_started) * 1000, 1)
+            stage_started = time.perf_counter()
+            _mask_unseen_staging_core(arrays, fields, parquet_fields, seen)
+            share_history = (
+                _load_matrix_share_history(root) if "total_shares" in wanted_fields else None
+            )
+            derived = _populate_matrix_derived_arrays(
+                actual_symbols,
+                arrays,
+                fields,
+                wanted_fields,
+                instruments,
+                seen,
+                parquet_fields=parquet_fields,
+                vector_fields=vector_fields,
+                trading_dates=actual_dates,
+                share_history=share_history,
+                data_dir=root.parent,
+                trading_calendar=_local_trading_calendar(root),
+                raw_close_status=raw_close_status,
+                allow_close_fallback=allow_close_fallback,
+            )
+            names = derived.names
+            latest_limits = derived.latest_limits
+            _mask_unseen_staging_fields(fields, seen)
+            _raise_if_matrix_cancelled(cancel_event)
+            if "price_limit_pct" in fields:
+                write_numpy_price_limit_matrix(
+                    fields["price_limit_pct"],
+                    actual_dates,
+                    actual_symbols,
+                    names,
+                    valid=seen,
+                    is_st=derived.is_st if derived.st_point_in_time else None,
+                )
+            _write_tradable_matrix(
+                arrays["tradable"],
+                arrays["open"],
+                arrays["high"],
+                arrays["low"],
+                arrays["close"],
+                arrays["volume"],
+            )
+            raw_close_field = fields.get("raw_close")
+            limit_raw_close = (
+                np.where(np.isfinite(raw_close_field), raw_close_field, arrays["close"])
+                if raw_close_field is not None
+                else arrays["close"]
+            )
+            _limit_lock_matrices(
+                arrays["close"],
+                limit_raw_close,
+                seen,
                 actual_dates,
                 actual_symbols,
                 names,
-                valid=seen,
+                latest_limits,
+                out_up=arrays["limit_up_locked"],
+                out_down=arrays["limit_down_locked"],
+                apply_latest_limits=actual_dates[-1] == _latest_partition_date(root),
                 is_st=derived.is_st if derived.st_point_in_time else None,
             )
-        _write_tradable_matrix(
-            arrays["tradable"],
-            arrays["open"],
-            arrays["high"],
-            arrays["low"],
-            arrays["close"],
-            arrays["volume"],
-        )
-        _limit_lock_matrices(
-            arrays["close"],
-            fields.get("raw_close", arrays["close"]),
-            seen,
-            actual_dates,
-            actual_symbols,
-            names,
-            latest_limits,
-            out_up=arrays["limit_up_locked"],
-            out_down=arrays["limit_down_locked"],
-            apply_latest_limits=actual_dates[-1] == _latest_partition_date(root),
-            is_st=derived.is_st if derived.st_point_in_time else None,
-        )
-        release_one_price_boards(
-            arrays["tradable"],
-            arrays["open"],
-            arrays["high"],
-            arrays["low"],
-            arrays["close"],
-            arrays["volume"],
-            arrays["limit_up_locked"],
-            arrays["limit_down_locked"],
-        )
-        timing_ms["derived"] = round((time.perf_counter() - stage_started) * 1000, 1)
-        _raise_if_matrix_cancelled(cancel_event)
-        stage_started = time.perf_counter()
-        for values in mapped:
-            values.flush()
-        _close_matrix_memmaps(mapped)
-        mapped.clear()
-        timing_ms["flush_close"] = round((time.perf_counter() - stage_started) * 1000, 1)
-        timing_ms["total_before_publish"] = round(
-            (time.perf_counter() - build_started) * 1000,
-            1,
-        )
+            release_one_price_boards(
+                arrays["tradable"],
+                arrays["open"],
+                arrays["high"],
+                arrays["low"],
+                arrays["close"],
+                arrays["volume"],
+                arrays["limit_up_locked"],
+                arrays["limit_down_locked"],
+            )
+            timing_ms["derived"] = round((time.perf_counter() - stage_started) * 1000, 1)
+            _raise_if_matrix_cancelled(cancel_event)
+            stage_started = time.perf_counter()
+            for values in mapped:
+                values.flush()
+            _close_matrix_memmaps(mapped)
+            mapped.clear()
+            timing_ms["flush_close"] = round((time.perf_counter() - stage_started) * 1000, 1)
+            timing_ms["total_before_publish"] = round(
+                (time.perf_counter() - build_started) * 1000,
+                1,
+            )
 
         manifest = {
             "version": _DIRECT_MATRIX_LOADER_VERSION,
@@ -1476,6 +1643,8 @@ def _build_market_data_matrix_cache_from_dataset(
             "names": list(names),
             "arrays": array_specs,
             "fields": field_specs,
+            "allow_close_fallback": bool(allow_close_fallback),
+            "raw_close_synthesized": bool(derived.raw_close_synthesized),
             "st_point_in_time": derived.st_point_in_time,
             "st_history_fingerprint": st_history_fingerprint(root.parent),
             "listing_dates": [
@@ -1676,6 +1845,7 @@ class _MatrixDerived(NamedTuple):
     st_point_in_time: bool
     listing_dates: tuple[date | None, ...] | None
     trading_calendar: tuple[date, ...] | None
+    raw_close_synthesized: bool = False
 
 
 def _populate_matrix_derived_arrays(
@@ -1692,6 +1862,8 @@ def _populate_matrix_derived_arrays(
     share_history: pl.DataFrame | None = None,
     data_dir: Path | None = None,
     trading_calendar: tuple[date, ...] | None = None,
+    raw_close_status: str = "missing",
+    allow_close_fallback: bool = True,
 ) -> _MatrixDerived:
     instrument_wanted = set(wanted_fields)
     if "turnover_rate" in wanted_fields and "turnover_rate" not in fields:
@@ -1726,9 +1898,17 @@ def _populate_matrix_derived_arrays(
             fields[name][:] = values[0]
         else:
             np.copyto(fields[name], values, where=seen)
+    raw_close_synthesized = False
     if "raw_close" in wanted_fields and "raw_close" not in parquet_fields:
-        _warn_raw_close_fallback_once("load_direct_matrix")
-        np.copyto(fields["raw_close"], arrays["close"])
+        if raw_close_status == "null_only":
+            # 全部分区 raw_close 均为显式 Null 全空列时保持全 NaN，与 Polars 面板路径一致不回退 close。
+            fields["raw_close"].fill(np.nan)
+        elif allow_close_fallback:
+            _warn_raw_close_fallback_once("load_direct_matrix")
+            np.copyto(fields["raw_close"], arrays["close"])
+            raw_close_synthesized = True
+        else:
+            fields["raw_close"].fill(np.nan)
     if "turnover_rate" in wanted_fields and "turnover_rate" not in parquet_fields:
         float_shares = fields.get("float_shares")
         if float_shares is None:
@@ -1763,6 +1943,7 @@ def _populate_matrix_derived_arrays(
         st_point_in_time,
         listing_dates,
         trading_calendar,
+        raw_close_synthesized,
     )
 
 
@@ -1877,6 +2058,8 @@ def _matrix_disk_cache_path(
     profile_generation: str,
     source_generation: str | None,
     st_history_token: str,
+    *,
+    allow_close_fallback: bool = True,
 ) -> Path:
     payload = {
         "version": _DIRECT_MATRIX_LOADER_VERSION,
@@ -1890,6 +2073,7 @@ def _matrix_disk_cache_path(
         "profile_generation": str(profile_generation),
         "source_generation": source_generation,
         "st_history_fingerprint": st_history_token,
+        "allow_close_fallback": bool(allow_close_fallback),
     }
     digest = hashlib.blake2b(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -1998,6 +2182,8 @@ def _find_covering_matrix_cache(
     instrument_fingerprint: str,
     source_generation: str | None,
     st_history_token: str,
+    *,
+    allow_close_fallback: bool = True,
 ) -> tuple[Path, str] | None:
     matches: list[tuple[int, int, Path, str]] = []
     for path in root.glob(f"v{_DIRECT_MATRIX_LOADER_VERSION}-*"):
@@ -2007,6 +2193,8 @@ def _find_covering_matrix_cache(
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if int(manifest.get("version", -1)) != _DIRECT_MATRIX_LOADER_VERSION:
+                continue
+            if bool(manifest.get("allow_close_fallback", True)) != bool(allow_close_fallback):
                 continue
             if manifest.get("parquet_root") != str(parquet_root.resolve()):
                 continue
@@ -2164,6 +2352,7 @@ def _load_market_data_matrix_cache(
             str(name): float(value)
             for name, value in manifest.get("build_timing_ms", {}).items()
         }),
+        raw_close_synthesized=bool(manifest.get("raw_close_synthesized", False)),
         is_st=is_st,
         st_point_in_time=st_point_in_time,
         listing_dates=listing_dates,
@@ -2254,6 +2443,7 @@ def _slice_and_project_market_data_matrix(
         cache_lease=sliced.cache_lease,
         vector_fields=frozenset(),
         volume_observed=sliced.volume_observed,
+        raw_close_synthesized=bool(sliced.raw_close_synthesized and "raw_close" in projected_values),
         cache_timing_ms=sliced.cache_timing_ms,
         is_st=sliced.is_st,
         st_point_in_time=sliced.st_point_in_time,
@@ -3152,6 +3342,7 @@ def slice_market_data_matrix(market: MarketDataMatrix, start: int, stop: int) ->
         vector_fields=market.vector_fields,
         cache_timing_ms=market.cache_timing_ms,
         volume_observed=market.volume_observed,
+        raw_close_synthesized=market.raw_close_synthesized,
         is_st=None if market.is_st is None else market.is_st[start:stop],
         st_point_in_time=market.st_point_in_time,
         listing_dates=market.listing_dates,
@@ -3282,6 +3473,7 @@ def _writable_market_copy(market: MarketDataMatrix) -> MarketDataMatrix:
         limit_down_locked=np.array(market.limit_down_locked, copy=True),
         fields=MappingProxyType(fields),
         volume_observed=market.volume_observed,
+        raw_close_synthesized=market.raw_close_synthesized,
         is_st=None if market.is_st is None else np.array(market.is_st, copy=True),
         st_point_in_time=market.st_point_in_time,
         listing_dates=market.listing_dates,
@@ -3313,6 +3505,7 @@ def _readonly_market_view(market: MarketDataMatrix) -> MarketDataMatrix:
         limit_down_locked=_readonly_view(market.limit_down_locked),
         fields=MappingProxyType(fields),
         volume_observed=market.volume_observed,
+        raw_close_synthesized=market.raw_close_synthesized,
         is_st=None if market.is_st is None else _readonly_view(market.is_st),
         st_point_in_time=market.st_point_in_time,
         listing_dates=market.listing_dates,
@@ -3380,6 +3573,7 @@ def _append_market_row(
         names=market.names,
         fields=MappingProxyType(fields),
         volume_observed=market.volume_observed and latest.volume_observed,
+        raw_close_synthesized=market.raw_close_synthesized or latest.raw_close_synthesized,
         is_st=_append_is_st_row(market, latest, target_ids),
         st_point_in_time=market.st_point_in_time,
         listing_dates=market.listing_dates,
@@ -4317,34 +4511,84 @@ def build_pipeline_filter_mask(
     )
 
 
-def build_basic_filter_mask(market: MarketDataMatrix, config: dict) -> np.ndarray:
+def build_basic_filter_mask(
+    market: MarketDataMatrix,
+    config: dict,
+    *,
+    allow_close_fallback: bool = True,
+) -> np.ndarray:
     cache = active_matrix_compute_cache()
     if cache is None:
-        return _build_basic_filter_mask_uncached(market, config)
+        return _build_basic_filter_mask_uncached(
+            market,
+            config,
+            allow_close_fallback=allow_close_fallback,
+        )
+    cache_config = (
+        config
+        if allow_close_fallback
+        else {**config, "__allow_close_fallback__": False}
+    )
     return cache.get_or_compute(
         "basic_filter_mask",
         (),
-        config,
-        lambda: _build_basic_filter_mask_uncached(market, config),
+        cache_config,
+        lambda: _build_basic_filter_mask_uncached(
+            market,
+            config,
+            allow_close_fallback=allow_close_fallback,
+        ),
         key_parts=cache.market_token(market),
     )
 
 
-def _build_basic_filter_mask_uncached(market: MarketDataMatrix, config: dict) -> np.ndarray:
+def _build_basic_filter_mask_uncached(
+    market: MarketDataMatrix,
+    config: dict,
+    *,
+    allow_close_fallback: bool = True,
+) -> np.ndarray:
     if not config or not config.get("enabled", True):
         return np.ones(market.shape, dtype=bool)
 
     mask = np.ones(market.shape, dtype=bool)
     close = market.close
     # 价格带和总市值用当日不复权收盘。market.close 是前复权价, 除权后会把
-    # 早期价格和市值一起缩小。raw_close 才是当日实际价; 没有该列时回退 close。
-    price = market.fields.get("raw_close", close)
+    # 早期价格和市值一起缩小。raw_close 才是当日实际价; 没有该列时按 allow_close_fallback 决定是否回退 close。
+    uses_price = (
+        config.get("price_min") is not None
+        or config.get("price_max") is not None
+        or config.get("market_cap_min") is not None
+        or config.get("market_cap_max") is not None
+    )
+    has_real_raw_close = (
+        "raw_close" in market.fields
+        and not bool(getattr(market, "raw_close_synthesized", False))
+    )
+    if has_real_raw_close:
+        price = market.fields["raw_close"]
+    elif allow_close_fallback:
+        if uses_price:
+            _warn_raw_close_fallback_once("build_basic_filter_mask")
+        price = market.fields.get("raw_close", close)
+    else:
+        price = np.full(market.shape, np.nan, dtype=np.float32)
+
     if config.get("price_min") is not None:
         mask &= price >= float(config["price_min"])
     if config.get("price_max") is not None:
         mask &= price <= float(config["price_max"])
 
-    _apply_bound(mask, price * _optional_field(market, "total_shares"), config, "market_cap")
+    total_shares = _optional_field(market, "total_shares")
+    if (
+        not has_real_raw_close
+        and not allow_close_fallback
+        and (config.get("market_cap_min") is not None or config.get("market_cap_max") is not None)
+        and np.isfinite(total_shares).any()
+    ):
+        mask &= False
+    else:
+        _apply_bound(mask, price * total_shares, config, "market_cap")
     _apply_bound(mask, close * _optional_field(market, "float_shares"), config, "float_cap")
     _apply_bound(mask, _required_field_for_bound(market, config, "amount"), config, "amount")
     _apply_bound(mask, _optional_field(market, "turnover_rate"), config, "turnover")
@@ -4562,11 +4806,15 @@ def matrix_feature(
         cache_inputs = (market.close, quote, market.volume, market.field("amount"), *optional_raw)
         if not allow_close_fallback:
             cache_params["allow_close_fallback"] = False
+        if bool(getattr(market, "raw_close_synthesized", False)):
+            cache_params["raw_close_synthesized"] = True
     elif name == "log_float_mv":
         quote = market.fields.get("raw_close", market.close)
         cache_inputs = (market.close, quote, market.volume, market.field("turnover_rate"))
         if not allow_close_fallback:
             cache_params["allow_close_fallback"] = False
+        if bool(getattr(market, "raw_close_synthesized", False)):
+            cache_params["raw_close_synthesized"] = True
     else:
         cache_inputs = (market.close,)
     with _activate_valid_bar_index(market.valid_bars):
@@ -4798,11 +5046,13 @@ def _compute_matrix_feature(
         # (与 strategy/scoring.py 同口径; raw_close == close 时结果不变)。
         # 脏 amount 只对照不复权价格回填。没有 raw_close 时不改 amount，避免复权价误判。
         raw_close = market.fields.get("raw_close")
+        has_real_raw_close = raw_close is not None and not bool(
+            getattr(market, "raw_close_synthesized", False)
+        )
         raw_low = market.fields.get("raw_low")
         raw_high = market.fields.get("raw_high")
-        # 缺任一不复权高低价就不洗。raw_close 在列缺失时会被合成成 close，
-        # 不能拿它单独判断原始成交额。
-        if raw_close is not None and raw_low is not None and raw_high is not None:
+        # 缺任一不复权高低价或 raw_close 为复权合成列就不洗，避免复权价误判原始成交额。
+        if has_real_raw_close and raw_low is not None and raw_high is not None:
             from app.services.amount_guard import sanitize_amount_array
 
             amount = sanitize_amount_array(
@@ -4812,11 +5062,11 @@ def _compute_matrix_feature(
                 high=raw_high,
                 close=raw_close,
             ).astype(np.float32, copy=False)
-        if raw_close is not None:
+        if has_real_raw_close:
             price = raw_close
         elif allow_close_fallback:
             _warn_raw_close_fallback_once("matrix_feature:vwap_bias")
-            price = market.close
+            price = raw_close if raw_close is not None else market.close
         else:
             return np.full(market.shape, np.nan, dtype=np.float32)
         price_valid = np.isfinite(price) & (price > 0)
@@ -4840,11 +5090,14 @@ def _compute_matrix_feature(
         # 优先使用交易所原始收盘价 raw_close，无 raw_close 字段时按 allow_close_fallback 决定是否回退 market.close
         # (与 strategy/scoring.py 同口径)。
         raw_close = market.fields.get("raw_close")
-        if raw_close is not None:
+        has_real_raw_close = raw_close is not None and not bool(
+            getattr(market, "raw_close_synthesized", False)
+        )
+        if has_real_raw_close:
             price = raw_close
         elif allow_close_fallback:
             _warn_raw_close_fallback_once("matrix_feature:log_float_mv")
-            price = market.close
+            price = raw_close if raw_close is not None else market.close
         else:
             return np.full(market.shape, np.nan, dtype=np.float32)
         turnover = market.field("turnover_rate")

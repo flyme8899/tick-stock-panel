@@ -389,3 +389,333 @@ def test_share_capital_warns_on_same_day_material_conflict_but_not_exact_duplica
         and "2024-04-20" in rec.getMessage()
         for rec in caplog.records
     )
+
+    # [P3-3] 乱序冲突行必须按确定性排序键消歧，不再依赖物理行序
+    conflict_reversed = conflict.reverse()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.share_capital"):
+        out_rev = apply_historical_float_shares(rows, conflict_reversed, today=date(2026, 12, 26))
+    assert out_rev["float_shares"][0] == pytest.approx(out_conflict["float_shares"][0])
+    assert out_rev["float_shares"][0] == pytest.approx(120_000_000.0)
+    assert any(rec.levelno == logging.WARNING and "600000.SH" in rec.getMessage() for rec in caplog.records)
+
+
+def test_matrix_builders_allow_close_fallback_false_and_synthesized_flag_block_fake_pb(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[P2-1] build_market_data_matrix & load_market_data_matrix_from_parquet 严防绕过 allow_close_fallback=False。"""
+    import logging
+
+    from app.backtest import fundamentals as fund_mod
+    from app.backtest import matrix as matrix_mod
+    from app.backtest.matrix import (
+        build_basic_filter_mask,
+        load_market_data_matrix_from_parquet,
+    )
+
+    fund_mod._WARNED_RAW_CLOSE_FALLBACK.clear()
+    matrix_mod._WARNED_RAW_CLOSE_FALLBACK.clear()
+
+    panel_no_raw = pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "date": [date(2024, 5, 10)],
+        "open": [10.0],
+        "high": [10.0],
+        "low": [10.0],
+        "close": [10.0],
+        "volume": [100.0],
+        "amount": [10.0 * 100.0 * 100.0],
+        "turnover_rate": [1.0],
+        "total_shares": [1_000_000.0],
+    })
+    snapshot = pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "period_end": ["2024-03-31"],
+        "announce_date": ["2024-04-30"],
+        "_announce": [date(2024, 4, 30)],
+        "bps": [4.0],
+        "basic_eps": [2.0],
+    })
+
+    # 1. build_market_data_matrix(..., allow_close_fallback=False)：不告警、raw_close 全 NaN，下游不产出假估值
+    with caplog.at_level(logging.WARNING):
+        strict_m = build_market_data_matrix(
+            panel_no_raw,
+            field_columns={"raw_close", "amount", "turnover_rate", "total_shares"},
+            allow_close_fallback=False,
+        )
+        assert strict_m.raw_close_synthesized is False
+        assert np.isnan(strict_m.field("raw_close")).all()
+        mats = build_fundamental_matrices(strict_m, snapshot, ["pb_latest", "pe_latest"])
+        assert np.isnan(mats["pb_latest"]).all()
+        assert np.isnan(mats["pe_latest"]).all()
+        assert np.isnan(matrix_feature(strict_m, "log_float_mv")).all()
+        assert np.isnan(matrix_feature(strict_m, "vwap_bias")).all()
+    assert not caplog.records
+
+    # 2. 默认 allow_close_fallback=True 合成 raw_close 后，下游 allow_close_fallback=False 仍严禁绕过
+    synth_m = build_market_data_matrix(
+        panel_no_raw,
+        field_columns={"raw_close", "amount", "turnover_rate", "total_shares"},
+    )
+    assert synth_m.raw_close_synthesized is True
+    assert np.isnan(
+        build_fundamental_matrices(synth_m, snapshot, ["pb_latest"], allow_close_fallback=False)["pb_latest"]
+    ).all()
+    assert np.isnan(matrix_feature(synth_m, "log_float_mv", allow_close_fallback=False)).all()
+    assert np.isnan(matrix_feature(synth_m, "vwap_bias", allow_close_fallback=False)).all()
+
+    # 3. load_market_data_matrix_from_parquet(..., allow_close_fallback=False)（直读 + 磁盘缓存双路径）
+    parquet_root = tmp_path / "kline_no_raw"
+    part_dir = parquet_root / "date=2024-05-10"
+    part_dir.mkdir(parents=True)
+    panel_no_raw.drop("date").write_parquet(part_dir / "part.parquet")
+
+    for cache_root in (None, tmp_path / "disk_cache"):
+        caplog.clear()
+        matrix_mod._WARNED_RAW_CLOSE_FALLBACK.clear()
+        with caplog.at_level(logging.WARNING, logger="app.backtest.matrix"):
+            loaded_strict = load_market_data_matrix_from_parquet(
+                parquet_root,
+                date(2024, 5, 10),
+                date(2024, 5, 10),
+                field_columns={"raw_close", "amount", "turnover_rate"},
+                cache_root=cache_root,
+                allow_close_fallback=False,
+            )
+            assert loaded_strict.raw_close_synthesized is False
+            assert np.isnan(loaded_strict.field("raw_close")).all()
+            assert np.isnan(
+                build_fundamental_matrices(loaded_strict, snapshot, ["pb_latest"])["pb_latest"]
+            ).all()
+        assert not [r for r in caplog.records if "raw_close" in r.getMessage()]
+
+        # 同一磁盘缓存目录先后以 allow_close_fallback=False 与 True 加载不得互相污染
+        loaded_compat = load_market_data_matrix_from_parquet(
+            parquet_root,
+            date(2024, 5, 10),
+            date(2024, 5, 10),
+            field_columns={"raw_close", "amount", "turnover_rate"},
+            cache_root=cache_root,
+            allow_close_fallback=True,
+        )
+        assert loaded_compat.raw_close_synthesized is True
+        assert loaded_compat.field("raw_close")[0, 0] == pytest.approx(10.0)
+        assert np.isnan(
+            build_fundamental_matrices(loaded_compat, snapshot, ["pb_latest"], allow_close_fallback=False)["pb_latest"]
+        ).all()
+
+    # 4. [P3-1] build_basic_filter_mask 缺 raw_close 单次告警 + allow_close_fallback=False 严格过滤
+    caplog.clear()
+    matrix_mod._WARNED_RAW_CLOSE_FALLBACK.clear()
+    no_raw_field_m = build_market_data_matrix(
+        panel_no_raw,
+        field_columns={"total_shares"},
+    )
+    with caplog.at_level(logging.WARNING, logger="app.backtest.matrix"):
+        m1 = build_basic_filter_mask(no_raw_field_m, {"price_min": 5.0, "market_cap_min": 1_000_000.0})
+        m2 = build_basic_filter_mask(no_raw_field_m, {"price_min": 5.0, "market_cap_min": 1_000_000.0})
+    assert bool(m1[0, 0]) is True and bool(m2[0, 0]) is True
+    basic_warns = [r for r in caplog.records if "build_basic_filter_mask" in r.getMessage()]
+    assert len(basic_warns) == 1
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.backtest.matrix"):
+        strict_price_mask = build_basic_filter_mask(
+            synth_m,
+            {"price_min": 5.0},
+            allow_close_fallback=False,
+        )
+        strict_mcap_mask = build_basic_filter_mask(
+            synth_m,
+            {"market_cap_min": 1_000_000.0},
+            allow_close_fallback=False,
+        )
+    assert bool(strict_price_mask[0, 0]) is False
+    assert bool(strict_mcap_mask[0, 0]) is False
+    assert not caplog.records
+
+
+def test_load_direct_matrix_checks_raw_close_per_partition_and_preserves_null_only(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """[P2-2] 早分区缺 raw_close 或为 Null 类型不得覆盖晚分区有效 raw_close；全 Null 分区输出 NaN 不回退。"""
+    import logging
+
+    from app.backtest import matrix as matrix_mod
+    from app.backtest.matrix import load_market_data_matrix_from_parquet
+
+    # 场景 A：早分区缺 raw_close + 中分区 Null 类型 raw_close + 晚分区有效 raw_close=42.0 (close=20.0)
+    mixed_root = tmp_path / "mixed_raw_close"
+    for d in ("2024-05-08", "2024-05-09", "2024-05-10"):
+        (mixed_root / f"date={d}").mkdir(parents=True)
+
+    pl.DataFrame({
+        "symbol": ["600519.SH"],
+        "open": [20.0],
+        "high": [20.0],
+        "low": [20.0],
+        "close": [20.0],
+        "volume": [1000.0],
+    }).write_parquet(mixed_root / "date=2024-05-08" / "part.parquet")
+
+    pl.DataFrame({
+        "symbol": ["600519.SH"],
+        "open": [20.0],
+        "high": [20.0],
+        "low": [20.0],
+        "close": [20.0],
+        "volume": [1000.0],
+        "raw_close": pl.Series([None], dtype=pl.Null),
+    }).write_parquet(mixed_root / "date=2024-05-09" / "part.parquet")
+
+    pl.DataFrame({
+        "symbol": ["600519.SH"],
+        "open": [20.0],
+        "high": [20.0],
+        "low": [20.0],
+        "close": [20.0],
+        "volume": [1000.0],
+        "raw_close": [42.0],
+    }).write_parquet(mixed_root / "date=2024-05-10" / "part.parquet")
+
+    for cache_root in (None, tmp_path / "mixed_cache"):
+        market = load_market_data_matrix_from_parquet(
+            mixed_root,
+            date(2024, 5, 8),
+            date(2024, 5, 10),
+            field_columns={"raw_close"},
+            cache_root=cache_root,
+        )
+        assert market.raw_close_synthesized is False
+        rc = market.field("raw_close")[:, 0]
+        assert np.isnan(rc[0])
+        assert np.isnan(rc[1])
+        assert rc[2] == pytest.approx(42.0)
+
+    # 场景 B：全部分区 raw_close 均为 Null 类型 → 保持全 NaN，不告警、不回退 close（与 Polars 面板一致）
+    null_root = tmp_path / "all_null_raw_close"
+    for d in ("2024-05-08", "2024-05-09"):
+        (null_root / f"date={d}").mkdir(parents=True)
+        pl.DataFrame({
+            "symbol": ["600519.SH"],
+            "open": [20.0],
+            "high": [20.0],
+            "low": [20.0],
+            "close": [20.0],
+            "volume": [1000.0],
+            "raw_close": pl.Series([None], dtype=pl.Null),
+        }).write_parquet(null_root / f"date={d}" / "part.parquet")
+
+    for cache_root in (None, tmp_path / "null_cache"):
+        caplog.clear()
+        matrix_mod._WARNED_RAW_CLOSE_FALLBACK.clear()
+        with caplog.at_level(logging.WARNING, logger="app.backtest.matrix"):
+            null_market = load_market_data_matrix_from_parquet(
+                null_root,
+                date(2024, 5, 8),
+                date(2024, 5, 9),
+                field_columns={"raw_close"},
+                cache_root=cache_root,
+            )
+        assert null_market.raw_close_synthesized is False
+        assert np.isnan(null_market.field("raw_close")).all()
+        assert not caplog.records
+
+
+def test_prewarm_cancellation_does_not_abort_foreground_caller_sharing_cache_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[P2-1] 后台预热取消共享同一 cache_path 的构建时，前台未取消请求自动重建并成功返回。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.backtest import matrix as matrix_mod
+    from app.backtest.matrix import (
+        MatrixPrewarmCancelledError,
+        load_market_data_matrix_from_parquet,
+    )
+
+    parquet_root = tmp_path / "kline_prewarm_race"
+    (parquet_root / "date=2024-05-10").mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "open": [10.0],
+        "high": [10.0],
+        "low": [10.0],
+        "close": [10.0],
+        "raw_close": [20.0],
+        "volume": [100.0],
+    }).write_parquet(parquet_root / "date=2024-05-10" / "part.parquet")
+    cache_root = tmp_path / "disk_cache"
+
+    original_builder = matrix_mod._build_market_data_matrix_cache_from_dataset
+    prewarm_entered = threading.Event()
+    foreground_joined = threading.Event()
+    prewarm_cancel = threading.Event()
+    build_calls = 0
+
+    def intercepted_builder(*args, **kwargs):
+        nonlocal build_calls
+        build_calls += 1
+        ce = kwargs.get("cancel_event")
+        if ce is prewarm_cancel:
+            prewarm_entered.set()
+            assert foreground_joined.wait(timeout=5.0)
+            ce.set()
+            raise MatrixPrewarmCancelledError("simulated prewarm shutdown")
+        return original_builder(*args, **kwargs)
+
+    monkeypatch.setattr(
+        matrix_mod,
+        "_build_market_data_matrix_cache_from_dataset",
+        intercepted_builder,
+    )
+
+    def _run_prewarm():
+        return load_market_data_matrix_from_parquet(
+            parquet_root,
+            date(2024, 5, 10),
+            date(2024, 5, 10),
+            field_columns={"raw_close"},
+            cache_root=cache_root,
+            cancel_event=prewarm_cancel,
+        )
+
+    def _run_foreground():
+        return load_market_data_matrix_from_parquet(
+            parquet_root,
+            date(2024, 5, 10),
+            date(2024, 5, 10),
+            field_columns={"raw_close"},
+            cache_root=cache_root,
+            cancel_event=None,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_prewarm = pool.submit(_run_prewarm)
+        assert prewarm_entered.wait(timeout=5.0)
+        f_foreground = pool.submit(_run_foreground)
+        # 等前台线程附着到 _MATRIX_CACHE_BUILD_WORK 的在途 Future 后再触发预热取消
+        import time
+
+        deadline = time.monotonic() + 5.0
+        while (
+            matrix_mod._MATRIX_CACHE_BUILD_WORK.cache_info()["waiters"] < 1
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert matrix_mod._MATRIX_CACHE_BUILD_WORK.cache_info()["waiters"] >= 1
+        foreground_joined.set()
+
+        with pytest.raises(MatrixPrewarmCancelledError):
+            f_prewarm.result(timeout=5.0)
+        fg_market = f_foreground.result(timeout=5.0)
+
+    assert fg_market.field("raw_close")[0, 0] == pytest.approx(20.0)
+    assert build_calls == 2
+    assert matrix_mod._MATRIX_CACHE_BUILD_WORK.cache_info()["pending"] == 0
+    assert matrix_mod._MATRIX_CACHE_BUILD_WORK.cache_info()["waiters"] == 0

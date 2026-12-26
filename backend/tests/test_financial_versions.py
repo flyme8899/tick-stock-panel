@@ -394,3 +394,54 @@ def test_pipeline_logs_warning_on_report_conflict(
         rec.levelno == logging.WARNING and "公告版本冲突" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+def test_report_day_handles_float64_exact_integer_dates_and_rejects_fractional_or_nonfinite(
+    monkeypatch,
+) -> None:
+    """[P3-3] Float64 精确整数 8 位日期 (如 20240420.0) 安全解析；小数 (20240420.5) 或非有限值返回 None。"""
+    monkeypatch.setattr(fv, "cn_today", lambda: date(2025, 1, 10))
+    frame = pl.DataFrame({
+        "d": pl.Series(
+            [
+                20240420.0,
+                20231231.0,
+                20240420.5,
+                20240420.0001,
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                -20240420.0,
+                20240230.0,
+                202404201.0,
+                None,
+            ],
+            dtype=pl.Float64,
+        )
+    })
+    parsed = frame.select(fv.report_day("d").alias("parsed"))["parsed"].to_list()
+    assert parsed == [
+        date(2024, 4, 20),
+        date(2023, 12, 31),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]
+
+    # 端到端验证 select_reports 在 Float64 公告日下精确切版且拒收带小数/NaN 公告日
+    df = pl.DataFrame({
+        "symbol": ["600000.SH"] * 3,
+        "period_end": pl.Series([20231231.0, 20240331.0, 20240630.0], dtype=pl.Float64),
+        "announce_date": pl.Series([20240420.0, 20240428.5, float("nan")], dtype=pl.Float64),
+        "roe": [15.0, 20.0, 25.0],
+    })
+    selected = select_reports(df, "600000.SH", "metrics", 5, as_of=date(2024, 12, 31))
+    assert selected.height == 1
+    assert selected["selected_announce_date"].item() == "2024-04-20"
+    assert selected["roe"].item() == pytest.approx(15.0)

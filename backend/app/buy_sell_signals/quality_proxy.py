@@ -262,6 +262,8 @@ def financials_asof(
     selected = select_reports(financials, symbol, "metrics", periods=1, as_of=day)
     if selected.is_empty():
         return pl.DataFrame()
+    if "announce_date" not in selected.columns and "ann_date" in selected.columns:
+        selected = selected.with_columns(pl.col("ann_date").alias("announce_date"))
     date_exprs = [
         report_day(col).alias(col)
         for col in ("announce_date", "period_end")

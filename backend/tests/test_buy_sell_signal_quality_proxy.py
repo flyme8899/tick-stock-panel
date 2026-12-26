@@ -714,3 +714,33 @@ def test_financials_asof_multiversion_late_restatement_compact_dates_and_conflic
     ])
     with pytest.raises(ReportConflictError, match="公告版本冲突"):
         financials_asof(conflict, "600000.SH", date(2024, 11, 10))
+
+
+def test_financials_asof_normalizes_ann_date_only_frame_for_metrics_asof_announce(monkeypatch):
+    """[P3-2] 仅含 ann_date（不含 announce_date）时须统一规范化为 announce_date，避免 metrics_asof_announce 为 None。"""
+    from app.services import financial_versions as fv
+
+    monkeypatch.setattr(fv, "cn_today", lambda: date(2025, 1, 10))
+    ann_only = pl.DataFrame({
+        "symbol": ["600000.SH", "600000.SH"],
+        "period_end": ["2024-06-30", "2024-09-30"],
+        "ann_date": ["20240820", "20241028"],
+        "roe": [12.0, 18.0],
+        "gross_margin": [30.0, 42.0],
+        "debt_to_asset_ratio": [50.0, 35.0],
+        "net_income_yoy": [8.0, 22.0],
+        "revenue_yoy": [5.0, 15.0],
+        "eps": [1.2, 1.8],
+        "bps": [8.0, 9.5],
+    })
+
+    selected = financials_asof(ann_only, "600000.SH", date(2024, 10, 1))
+    assert selected.height == 1
+    assert "announce_date" in selected.columns
+    assert selected["announce_date"][0] == date(2024, 8, 20)
+    assert selected["period_end"][0] == date(2024, 6, 30)
+
+    ev = evaluate_quality("600000.SH", date(2024, 11, 1), financials=ann_only, kline=None)
+    assert ev.metrics_asof_announce == date(2024, 10, 28)
+    assert ev.metrics_period_end == date(2024, 9, 30)
+    assert ev.metrics["roe"] == pytest.approx(18.0)

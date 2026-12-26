@@ -91,7 +91,7 @@ def apply_historical_float_shares(
             & pl.col("_share_period_end").is_not_null()
             & (pl.col("_historical_float_shares") > 0)
         )
-        .sort(["symbol", "_share_available_date", "_share_period_end"])
+        .sort(["symbol", "_share_available_date", "_share_period_end", "_historical_float_shares"])
         .filter(
             pl.col("_share_period_end")
             == pl.col("_share_period_end").max().over("symbol", "_share_available_date")
@@ -106,7 +106,7 @@ def apply_historical_float_shares(
     if not conflicts.is_empty():
         grouped = (
             conflicts.group_by(["symbol", "_share_available_date", "_share_period_end"])
-            .agg(pl.col("_historical_float_shares").alias("values"))
+            .agg(pl.col("_historical_float_shares").sort().alias("values"))
             .sort(["symbol", "_share_available_date", "_share_period_end"])
         )
         samples = [
@@ -114,13 +114,14 @@ def apply_historical_float_shares(
             for r in grouped.head(5).iter_rows(named=True)
         ]
         logger.warning(
-            "财务股本表存在 %d 组同日同报告期多条不同流通股本记录（保留最后一条），示例: %s",
+            "财务股本表存在 %d 组同日同报告期多条不同流通股本记录（按确定性排序消歧保留最大值），示例: %s",
             grouped.height,
             "; ".join(samples),
         )
     history = (
         history
-        .unique(subset=["symbol", "_share_available_date"], keep="last")
+        .sort(["symbol", "_share_available_date", "_share_period_end", "_historical_float_shares"])
+        .unique(subset=["symbol", "_share_available_date"], keep="last", maintain_order=True)
         .sort(["symbol", "_share_available_date"])
     )
     if history.is_empty():
