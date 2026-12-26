@@ -61,33 +61,65 @@ def apply_historical_float_shares(
     ):
         return rows
 
-    def as_date_expr(column: str) -> pl.Expr:
-        dtype = shares.schema[column]
-        if dtype == pl.Utf8:
-            return pl.col(column).str.to_date(strict=False)
-        return pl.col(column).cast(pl.Date, strict=False)
-
     # 严格按公告日生效 (CONTRIBUTING §3.4): 缺失 announce_date 不可回退到 period_end，
     # 否则年报 12-31 会在次年 3-4 月公告前提前生效造成未来函数。
+    # 有效日取 max(period_end, announce_date)，避免提前预披露导致的送转前股本跳变。
     if "announce_date" not in shares.columns:
         _warn_missing_announce_date_once()
         return rows
-    available_date = as_date_expr("announce_date")
+    from app.services.financial_versions import report_day
+
+    period_date = report_day("period_end")
+    announce_date = report_day("announce_date")
+    available_date = (
+        pl.when(announce_date.is_not_null())
+        .then(pl.max_horizontal(period_date, announce_date))
+        .otherwise(None)
+    )
 
     history = (
         shares
         .select(
             pl.col("symbol").cast(pl.Utf8),
             available_date.alias("_share_available_date"),
-            pl.col("period_end").cast(pl.Utf8).alias("_share_period_end"),
+            period_date.alias("_share_period_end"),
             pl.col("float_shares").cast(pl.Float64, strict=False).alias("_historical_float_shares"),
         )
         .filter(
             pl.col("symbol").is_not_null()
             & pl.col("_share_available_date").is_not_null()
+            & pl.col("_share_period_end").is_not_null()
             & (pl.col("_historical_float_shares") > 0)
         )
         .sort(["symbol", "_share_available_date", "_share_period_end"])
+        .filter(
+            pl.col("_share_period_end")
+            == pl.col("_share_period_end").max().over("symbol", "_share_available_date")
+        )
+        .filter(
+            pl.col("_share_period_end")
+            == pl.col("_share_period_end").cum_max().over("symbol")
+        )
+        .unique(maintain_order=True)
+    )
+    conflicts = history.filter(pl.struct("symbol", "_share_available_date").is_duplicated())
+    if not conflicts.is_empty():
+        grouped = (
+            conflicts.group_by(["symbol", "_share_available_date", "_share_period_end"])
+            .agg(pl.col("_historical_float_shares").alias("values"))
+            .sort(["symbol", "_share_available_date", "_share_period_end"])
+        )
+        samples = [
+            f"{r['symbol']}@{r['_share_period_end']}(有效日 {r['_share_available_date']}): {r['values']}"
+            for r in grouped.head(5).iter_rows(named=True)
+        ]
+        logger.warning(
+            "财务股本表存在 %d 组同日同报告期多条不同流通股本记录（保留最后一条），示例: %s",
+            grouped.height,
+            "; ".join(samples),
+        )
+    history = (
+        history
         .unique(subset=["symbol", "_share_available_date"], keep="last")
         .sort(["symbol", "_share_available_date"])
     )

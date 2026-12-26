@@ -1,7 +1,10 @@
 """财务数据 API — 独立路由, Cap.FINANCIAL 门控。"""
 from __future__ import annotations
 
+from datetime import date, datetime
 import logging
+import math
+from pathlib import Path
 
 import polars as pl
 from fastapi import APIRouter, HTTPException, Request
@@ -10,6 +13,7 @@ from pydantic import BaseModel
 
 from app.services.financial_sync import FINANCIAL_TABLES, get_financial_df
 from app.services.financial_analyzer import analyze_financials_stream
+from app.services.financial_versions import ReportConflictError, select_reports
 from app.services import ai_reports
 from app.services.ndjson_heartbeat import with_heartbeat
 from app.tickflow.capabilities import Cap
@@ -85,69 +89,150 @@ def financial_status(request: Request):
     }
 
 
+def _query_financial_table(
+    data_dir: Path,
+    table: str,
+    symbol: str,
+    *,
+    as_of: date | None = None,
+    periods: int | None = None,
+) -> list[dict]:
+    df = get_financial_df(data_dir, table)
+    if df.is_empty():
+        return []
+    try:
+        selected = select_reports(df, symbol, table, periods=periods, as_of=as_of)
+    except ReportConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if selected.is_empty():
+        return []
+    rows: list[dict] = []
+    for rec in selected.to_dicts():
+        clean: dict = {}
+        for k, v in rec.items():
+            if isinstance(v, (date, datetime)):
+                clean[k] = v.isoformat()
+            elif isinstance(v, float) and not math.isfinite(v):
+                clean[k] = None
+            else:
+                clean[k] = v
+        rows.append(clean)
+    return rows
+
+
 @router.get("/metrics")
-def get_metrics(request: Request, symbol: str | None = None):
-    """查询核心财务指标。"""
+def get_metrics(
+    request: Request,
+    symbol: str | None = None,
+    as_of: date | None = None,
+    periods: int | None = None,
+):
+    """查询核心财务指标（支持 as_of PIT 公告选版）。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
     code = _require_symbol(symbol)
-    df = get_financial_df(request.app.state.repo.store.data_dir, "metrics")
-    if df.is_empty():
-        return {"data": []}
-    return {"data": df.filter(pl.col("symbol") == code).to_dicts()}
+    return {
+        "data": _query_financial_table(
+            request.app.state.repo.store.data_dir,
+            "metrics",
+            code,
+            as_of=as_of,
+            periods=periods,
+        )
+    }
 
 
 @router.get("/income")
-def get_income(request: Request, symbol: str | None = None):
-    """查询利润表。"""
+def get_income(
+    request: Request,
+    symbol: str | None = None,
+    as_of: date | None = None,
+    periods: int | None = None,
+):
+    """查询利润表（支持 as_of PIT 公告选版）。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
     code = _require_symbol(symbol)
-    df = get_financial_df(request.app.state.repo.store.data_dir, "income")
-    if df.is_empty():
-        return {"data": []}
-    return {"data": df.filter(pl.col("symbol") == code).to_dicts()}
+    return {
+        "data": _query_financial_table(
+            request.app.state.repo.store.data_dir,
+            "income",
+            code,
+            as_of=as_of,
+            periods=periods,
+        )
+    }
 
 
 @router.get("/balance-sheet")
-def get_balance_sheet(request: Request, symbol: str | None = None):
-    """查询资产负债表。"""
+def get_balance_sheet(
+    request: Request,
+    symbol: str | None = None,
+    as_of: date | None = None,
+    periods: int | None = None,
+):
+    """查询资产负债表（支持 as_of PIT 公告选版）。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
     code = _require_symbol(symbol)
-    df = get_financial_df(request.app.state.repo.store.data_dir, "balance_sheet")
-    if df.is_empty():
-        return {"data": []}
-    return {"data": df.filter(pl.col("symbol") == code).to_dicts()}
+    return {
+        "data": _query_financial_table(
+            request.app.state.repo.store.data_dir,
+            "balance_sheet",
+            code,
+            as_of=as_of,
+            periods=periods,
+        )
+    }
 
 
 @router.get("/cash-flow")
-def get_cash_flow(request: Request, symbol: str | None = None):
-    """查询现金流量表。"""
+def get_cash_flow(
+    request: Request,
+    symbol: str | None = None,
+    as_of: date | None = None,
+    periods: int | None = None,
+):
+    """查询现金流量表（支持 as_of PIT 公告选版）。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
     code = _require_symbol(symbol)
-    df = get_financial_df(request.app.state.repo.store.data_dir, "cash_flow")
-    if df.is_empty():
-        return {"data": []}
-    return {"data": df.filter(pl.col("symbol") == code).to_dicts()}
+    return {
+        "data": _query_financial_table(
+            request.app.state.repo.store.data_dir,
+            "cash_flow",
+            code,
+            as_of=as_of,
+            periods=periods,
+        )
+    }
 
 
 @router.get("/shares")
-def get_shares(request: Request, symbol: str | None = None):
-    """查询历史股本表。"""
+def get_shares(
+    request: Request,
+    symbol: str | None = None,
+    as_of: date | None = None,
+    periods: int | None = None,
+):
+    """查询历史股本表（支持 as_of PIT 公告选版）。"""
     capset = request.app.state.capabilities
     _require_financial(capset)
 
     code = _require_symbol(symbol)
-    df = get_financial_df(request.app.state.repo.store.data_dir, "shares")
-    if df.is_empty():
-        return {"data": []}
-    return {"data": df.filter(pl.col("symbol") == code).to_dicts()}
+    return {
+        "data": _query_financial_table(
+            request.app.state.repo.store.data_dir,
+            "shares",
+            code,
+            as_of=as_of,
+            periods=periods,
+        )
+    }
 
 
 @router.post("/sync/{table}")
@@ -179,6 +264,7 @@ class AnalyzeRequest(BaseModel):
     """AI 财务分析请求。"""
     symbol: str
     focus: str = ""  # 可选:用户追加的分析关注点
+    as_of: date | None = None  # 可选:PIT 截止日期
 
 
 @router.post("/analyze")
@@ -198,7 +284,9 @@ async def analyze_financials(request: Request, req: AnalyzeRequest):
     data_dir = request.app.state.repo.store.data_dir
 
     async def stream_gen():
-        async for chunk in with_heartbeat(analyze_financials_stream(data_dir, req.symbol, req.focus)):
+        async for chunk in with_heartbeat(
+            analyze_financials_stream(data_dir, req.symbol, req.focus, as_of=req.as_of)
+        ):
             yield chunk + "\n"
 
     return StreamingResponse(

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -25,6 +25,7 @@ import polars as pl
 from app.indicators.levels import compute_levels, summarize_levels
 from app.market_time import cn_today
 from app.services.financial_sync import get_financial_df
+from app.services.financial_versions import ReportConflictError, select_reports
 
 logger = logging.getLogger(__name__)
 
@@ -76,32 +77,37 @@ def _clean_rows(df: pl.DataFrame, keep_cols: list[str]) -> list[dict]:
     return rows
 
 
-def _load_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]:
+def _load_financials(
+    data_dir: Path,
+    symbol: str,
+    *,
+    as_of: date | None = None,
+) -> dict[str, list[dict]]:
     """读取该标的核心财务指标 + 利润表(只取最有信息量的两张表)。
 
     财务面只需要关键指标(ROE / 增速 / 毛利率 等),不需要把 4 张表全塞进上下文
     (那是 financial_analyzer 的职责)。这里取轻量,留给技术面更多 token。
     """
+    import math
+
     out: dict[str, list[dict]] = {}
     for table in ("metrics", "income"):
-        df = get_financial_df(data_dir, table)
-        if df.is_empty():
-            out[table] = []
-            continue
-        df = df.filter(pl.col("symbol") == symbol)
-        if df.is_empty():
-            out[table] = []
-            continue
-        if "period_end" in df.columns:
-            df = df.sort("period_end", descending=True).head(2)  # 只取最近 2 期
-        import math
+        df = select_reports(
+            get_financial_df(data_dir, table),
+            symbol,
+            table,
+            2,
+            as_of=as_of,
+        ).reverse()
         rows = []
         for rec in df.to_dicts():
             clean = {}
             for k, v in rec.items():
                 if k == "symbol":
                     continue
-                if isinstance(v, float):
+                if isinstance(v, (date, datetime)):
+                    clean[k] = v.isoformat()
+                elif isinstance(v, float):
                     clean[k] = None if not math.isfinite(v) else v
                 else:
                     clean[k] = v
@@ -344,7 +350,11 @@ async def analyze_stock_stream(
 
     # 3. 财务(辅助)。ETF/指数无公司报表, 跳过扫描, 由提示词走对应常态文案。
     asset_type = repo.resolve_asset_type(symbol)
-    fins = {} if asset_type in {"etf", "index"} else _load_financials(data_dir, symbol)
+    try:
+        fins = {} if asset_type in {"etf", "index"} else _load_financials(data_dir, symbol)
+    except ReportConflictError as exc:
+        yield json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False)
+        return
 
     # 4. meta
     yield json.dumps({

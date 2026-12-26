@@ -245,31 +245,31 @@ def financials_asof(
     不知道什么时候公告的财务数字, 无法证明它在 `asof` 那天已经公开。宁可少用一个
     数据点, 也不要在回测里偷看。
 
-    同一 `announce_date` 有多期时(修复公告、追溯调整), 取 `period_end` 更新的那一期。
+    统一经 ``select_reports`` 选版: 同报告期多版本取截至 `asof` 最新公告,
+    旧期补发不覆盖新报告期, 同日同报告期实质内容冲突抛出 ``ReportConflictError``。
     """
     day = asof_date(asof)
     if financials.is_empty() or "symbol" not in financials.columns:
         return pl.DataFrame()
-
-    frame = _to_date_column(financials, "announce_date")
-    if "period_end" in frame.columns:
-        frame = _to_date_column(frame, "period_end")
-
-    subset = frame.filter(pl.col("symbol") == symbol)
-    if subset.is_empty():
-        return pl.DataFrame()
-    if "announce_date" not in subset.columns:
+    if "announce_date" not in financials.columns and "ann_date" not in financials.columns:
         # 整张表没有公告日: 无法做 PIT, 直接返回空。静默按 period_end 处理是
         # 本模块最不该犯的错。
         logger.debug("financials 表缺 announce_date 列, 无法做 PIT: 跳过 %s", symbol)
         return pl.DataFrame()
 
-    known = subset.filter(pl.col("announce_date").is_not_null() & (pl.col("announce_date") <= day))
-    if known.is_empty():
-        return pl.DataFrame()
+    from app.services.financial_versions import report_day, select_reports
 
-    sort_keys = ["announce_date"] + (["period_end"] if "period_end" in known.columns else [])
-    return known.sort(sort_keys).tail(1)
+    selected = select_reports(financials, symbol, "metrics", periods=1, as_of=day)
+    if selected.is_empty():
+        return pl.DataFrame()
+    date_exprs = [
+        report_day(col).alias(col)
+        for col in ("announce_date", "period_end")
+        if col in selected.columns
+    ]
+    if date_exprs:
+        selected = selected.with_columns(date_exprs)
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +429,8 @@ def evaluate_quality_many(
 def load_financials(data_dir: Path, table: str = "metrics") -> pl.DataFrame:
     """读本地财务 parquet, 口径与 `financial_sync.get_financial_df` 一致。
 
-    直接复用那个函数而不是自己拼路径: 路径规则只有一份, 两份迟早会分叉。
+    原始 parquet 保留各次公告版本；PIT 公告选版与冲突拦截由 ``financials_asof``
+    （经 ``financial_versions.select_reports``）统一执行。
     """
     from app.services.financial_sync import get_financial_df
 

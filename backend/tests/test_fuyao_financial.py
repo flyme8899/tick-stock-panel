@@ -322,8 +322,8 @@ def test_shares_returns_empty(monkeypatch):
     assert provider.get_financials("shares", ["600519.SH"]).is_empty()
 
 
-def test_merge_fills_missing_cells_from_old_rows():
-    """逐列填空: 同报告期新行缺的列由旧行补齐, 有值则覆盖 (并集共存语义)。"""
+def test_merge_preserves_whole_restatements():
+    """同报告期不同公告日均完整保留，不跨版本拼接单元格。"""
     old = pl.DataFrame({
         "symbol": ["600519.SH", "600519.SH"],
         "period_end": ["2026-03-31", "2026-06-30"],
@@ -334,26 +334,26 @@ def test_merge_fills_missing_cells_from_old_rows():
     new = pl.DataFrame({
         "symbol": ["600519.SH"],
         "period_end": ["2026-06-30"],
-        "announce_date": ["2026-08-15"],   # 更晚公告 → 该期以新行为基准
-        "net_income": [461.5],             # 修正值覆盖
-        # diluted_eps 缺失 → 由旧行 70.2 补齐
+        "announce_date": ["2026-08-15"],   # 更晚公告 → 独立保留新版本
+        "net_income": [461.5],             # 修正值
+        # diluted_eps 缺失，不允许从旧版本补齐
         "bps": [200.99],                   # fuyao 扩展列, 旧行没有
     })
     merged = _merge_report_history(old, new).to_dicts()
-    assert len(merged) == 2
-    q2 = next(r for r in merged if r["period_end"] == "2026-06-30")
-    assert q2["net_income"] == pytest.approx(461.5)   # 新值覆盖
-    assert q2["diluted_eps"] == pytest.approx(70.2)   # 旧行补齐
-    assert q2["bps"] == pytest.approx(200.99)         # 扩展列并入
+    assert len(merged) == 3
+    assert merged[1]["diluted_eps"] == pytest.approx(70.2)
+    q2 = merged[2]
+    assert q2["net_income"] == pytest.approx(461.5)
+    assert q2["diluted_eps"] is None
+    assert q2["bps"] == pytest.approx(200.99)
     q1 = next(r for r in merged if r["period_end"] == "2026-03-31")
     assert q1["diluted_eps"] == pytest.approx(68.1)   # 未触碰期原样保留
-    # 旧公告覆盖新公告的倒序场景: announce 早的行不覆盖晚的
+    # 公告更晚的 old 行 (08-10) 排在早公告的新行 (08-01) 之后
     reversed_new = pl.DataFrame({
         "symbol": ["600519.SH"],
         "period_end": ["2026-06-30"],
         "announce_date": ["2026-08-01"],
         "net_income": [999.0],
     })
-    q2b = _merge_report_history(old, reversed_new).to_dicts()[1]
-    # 公告更晚的 old 行 (08-10) 胜出, 早公告的新行不覆盖 → 业绩修正以最新公告为准
+    q2b = _merge_report_history(old, reversed_new).to_dicts()[-1]
     assert q2b["net_income"] == pytest.approx(460.0)

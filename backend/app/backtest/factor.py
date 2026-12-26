@@ -423,20 +423,17 @@ class FactorBacktestService:
             for name in factor_names
         ):
             panel_columns.append("consecutive_limit_ups")
-        # 实验因子可能依赖 enriched 里已有、但默认面板没选的基准列（如 raw_close）。
-        from app.factors.registry import get_factor
+        # 估值因子与实验因子可能依赖 enriched 里已有、但默认面板没选的基准列（如 raw_close）。
+        from app.factors.registry import RAW_CLOSE_FACTORS, factor_dependencies
+        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
 
-        base_ready = {
-            "open", "high", "low", "close", "volume", "amount", "turnover_rate",
-            "raw_close", "prev_close",
-        }
-        for name in factor_names:
-            spec = get_factor(name)
-            if spec is None:
-                continue
-            for column in spec.dependencies:
-                if column in base_ready and column not in panel_columns:
-                    panel_columns.append(column)
+        base_ready = set(ENRICHED_STORAGE_COLS) | {"prev_close"}
+        required = set(factor_dependencies(factor_names))
+        if RAW_CLOSE_FACTORS.intersection(factor_names):
+            required.add("raw_close")
+        for column in sorted(required & base_ready):
+            if column not in panel_columns:
+                panel_columns.append(column)
         load_start = config.start
         if any(name != "turnover_rate" for name in factor_names):
             load_start = config.start - timedelta(days=FACTOR_WARMUP_DAYS)

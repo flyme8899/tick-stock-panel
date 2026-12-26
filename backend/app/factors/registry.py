@@ -25,6 +25,7 @@ Stability = Literal["stable", "experimental", "deprecated"]
 
 _ALL_ASSETS = frozenset({"stock", "etf"})
 _STOCK_ONLY = frozenset({"stock"})
+RAW_CLOSE_FACTORS = frozenset({"pb_latest", "pe_latest", "vwap_bias", "log_float_mv"})
 
 
 @dataclass(frozen=True)
@@ -212,7 +213,7 @@ _CATALOG: tuple[FactorSpec, ...] = (
         deps=frozenset({"consecutive_limit_ups"}), warmup_bars=61,
     ),
     # --- 财务 (点时, 仅股票) ---
-    _financial("pb_latest", "市净率(最新公告)", "收盘价 / 最新已公告每股净资产; 无财务数据或公告前为空"),
+    _financial("pb_latest", "市净率(最新公告)", "原始收盘价 / 最新已公告每股净资产(无 raw_close 时回退收盘价); 无财务数据或公告前为空"),
     _financial("roe_latest", "ROE(最新公告)", "最新已公告净资产收益率(%); 无财务数据或公告前为空"),
     _financial("gross_margin_latest", "毛利率(最新公告)", "最新已公告销售毛利率(%)"),
     _financial("net_margin_latest", "净利率(最新公告)", "最新已公告销售净利率(%)"),
@@ -222,7 +223,7 @@ _CATALOG: tuple[FactorSpec, ...] = (
     # --- 扩充批次 (2026-09-05): 规模/收益分解/长窗口/下行风险/量能潮/换手水平 ---
     _virtual(
         "log_float_mv", "流通市值对数", "规模",
-        "ln(收盘价 x 当日成交量 / 换手率), 由换手率反推流通股本, 高值代表大盘",
+        "ln(原始收盘价 x 当日成交量 / 换手率), 由换手率反推流通股本(无 raw_close 时回退收盘价), 高值代表大盘",
         deps=frozenset({"close", "volume", "turnover_rate"}), scale_free=False,
     ),
     _virtual(
@@ -308,7 +309,7 @@ _CATALOG: tuple[FactorSpec, ...] = (
     ),
     _financial(
         "pe_latest", "收盘价/最新报告期每股收益（未年化）",
-        "收盘价 / 最新报告期基本每股收益。报告期未年化，一季报会把比值放大到约四倍；不是市盈率TTM。收益缺失或非正时为空",
+        "原始收盘价 / 最新报告期基本每股收益(无 raw_close 时回退收盘价)。报告期未年化，一季报会把比值放大到约四倍；不是市盈率TTM。收益缺失或非正时为空",
     ),
     _financial("roa_latest", "ROA(最新公告)", "最新已公告总资产收益率。财务表无 roa 列时为空"),
     _financial(
@@ -443,14 +444,27 @@ def factor_dependencies(fids) -> frozenset[str]:
     """递归展开依赖到 enriched base 列; 未知 id 原样保留 (与 scoring_dependencies 历史语义一致)。"""
     _ensure_experimental()
     resolved: set[str] = set()
-    for fid in fids:
-        spec = _REGISTRY.get(str(fid))
+    seen: set[str] = set()
+    queue = [str(fid) for fid in fids]
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        spec = _REGISTRY.get(name)
         if spec is None:
-            resolved.add(str(fid))
+            resolved.add(name)
         elif spec.dependencies:
-            resolved.update(spec.dependencies)
+            for dep in spec.dependencies:
+                if dep in _REGISTRY and _REGISTRY[dep].dependencies:
+                    queue.append(dep)
+                else:
+                    seen.add(dep)
+                    resolved.add(dep)
         else:
             resolved.add(spec.id)
+    if RAW_CLOSE_FACTORS.intersection(seen):
+        resolved.add("raw_close")
     return frozenset(resolved)
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+import logging
 from typing import Any
 
 import polars as pl
@@ -13,6 +14,20 @@ from app.factors.registry import get_factor as _registry_get_factor
 from app.factors.registry import scoring_warmups as _registry_scoring_warmups
 from app.factors.registry import virtual_dependencies as _registry_virtual_dependencies
 from app.services.amount_guard import sanitized_amount_expr
+
+logger = logging.getLogger(__name__)
+_WARNED_RAW_CLOSE_FALLBACK: set[str] = set()
+
+
+def _warn_raw_close_fallback_once(factor: str) -> None:
+    """同一评分因子缺 raw_close 列回退复权 close 时单次告警，避免刷屏且绝不静默。"""
+    if factor in _WARNED_RAW_CLOSE_FALLBACK:
+        return
+    _WARNED_RAW_CLOSE_FALLBACK.add(factor)
+    logger.warning(
+        "scoring_value_expr 缺少 raw_close 列，因子 %s 回退使用前复权 close（除权日前历史估值可能受复权缩放影响）",
+        factor,
+    )
 
 SCORING_DIRECTION_HIGH = "high"
 SCORING_DIRECTION_LOW = "low"
@@ -135,13 +150,17 @@ def _composite_value_expr(available: set[str], name: str) -> pl.Expr | None:
     return _finite_expr(total) if total is not None else None
 
 
-def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
+def scoring_value_expr(
+    columns: Collection[str],
+    name: str,
+    *,
+    allow_close_fallback: bool = True,
+) -> pl.Expr | None:
     """返回评分值表达式；依赖不完整时返回 None。"""
     available = set(columns)
     if name in available:
         return pl.col(name)
-    # raw_close 是可选依赖: 除权日 VWAP(原始均价) 必须对不复权收盘, 缺列时回退 close,
-    # 这样没有 raw_close 的面板仍可计算, 且 raw_close == close 时结果不变。
+    # raw_close 是可选依赖: 除权日 VWAP(原始均价) 必须对不复权收盘, 缺列时按 allow_close_fallback 决定是否回退 close。
     if name == "vwap_bias":
         if not {"close", "volume", "amount"}.issubset(available):
             return None
@@ -157,8 +176,24 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
                 high=pl.col("raw_high"),
                 close=pl.col("raw_close"),
             )
-        vwap = _ratio(amount, pl.col("volume") * 100.0)
-        price = pl.col("raw_close") if "raw_close" in available else pl.col("close")
+        vol = pl.col("volume").cast(pl.Float64)
+        amt = amount.cast(pl.Float64)
+        vwap = _ratio(
+            pl.when(amt.is_finite() & (amt > 0)).then(amt).otherwise(None),
+            pl.when(vol.is_finite() & (vol > 0)).then(vol * 100.0).otherwise(None),
+        )
+        if "raw_close" in available:
+            raw_price = pl.col("raw_close").cast(pl.Float64)
+        elif allow_close_fallback:
+            _warn_raw_close_fallback_once("vwap_bias")
+            raw_price = pl.col("close").cast(pl.Float64)
+        else:
+            raw_price = pl.lit(None, dtype=pl.Float64)
+        price = (
+            pl.when(raw_price.is_finite() & (raw_price > 0))
+            .then(raw_price)
+            .otherwise(None)
+        )
         return _relative(price, vwap)
     # composite 在 VIRTUAL 字典门控之前分派 (依赖经注册表递归展开) —— P3
     spec = _registry_get_factor(name)
@@ -256,12 +291,27 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
         return hit.rolling_sum(window, min_samples=window).over("symbol")
     # ── 扩充批次 (2026-09-05): 全部滚动窗口默认 min_samples=窗口长 (fail-closed) ──
     if name == "log_float_mv":
-        # 换手率 = 成交量/流通股本 → 股本 = volume/turnover_rate, 市值 = close x 股本
-        # 口径备注: close 为前复权价 (非 raw_close), 历史流通市值会受未来复权影响;
-        # 与 matrix.py 的 log_float_mv 同口径, 口径切换须单独立项并出差异报告。
+        # 换手率 = 成交量/流通股本 → 股本 = volume/turnover_rate, 市值 = raw_close x 股本。
+        # 优先使用交易所原始收盘价 raw_close，无 raw_close 列时按 allow_close_fallback 决定是否回退 close。
+        if "raw_close" in available:
+            price = pl.col("raw_close").cast(pl.Float64)
+        elif allow_close_fallback:
+            _warn_raw_close_fallback_once("log_float_mv")
+            price = pl.col("close").cast(pl.Float64)
+        else:
+            price = pl.lit(None, dtype=pl.Float64)
+        volume = pl.col("volume").cast(pl.Float64)
+        turnover = pl.col("turnover_rate").cast(pl.Float64)
         return (
-            pl.when((pl.col("turnover_rate") > 0) & (pl.col("volume") > 0))
-            .then((pl.col("close") * pl.col("volume") / pl.col("turnover_rate")).log())
+            pl.when(
+                price.is_finite()
+                & (price > 0)
+                & volume.is_finite()
+                & (volume > 0)
+                & turnover.is_finite()
+                & (turnover > 0)
+            )
+            .then((price * volume / turnover).log())
             .otherwise(None)
         )
     if name == "momentum_120d":
@@ -346,6 +396,8 @@ def _rolling_corr_expr(
 def materialize_scoring_columns(
     frame: pl.DataFrame,
     names: Collection[str],
+    *,
+    allow_close_fallback: bool = True,
 ) -> pl.DataFrame:
     # custom (DSL) 因子先物化: frame_transform 可能需要多阶段临时列 (嵌套窗口规避),
     # 与单表达式路径不同, 必须整体走帧变换 —— 与检验/试算共用同一条计算路径 (P3)。
@@ -370,7 +422,14 @@ def materialize_scoring_columns(
         _finite_expr(expression).alias(name)
         for name in names
         if name not in frame.columns
-        and (expression := scoring_value_expr(frame.columns, str(name))) is not None
+        and (
+            expression := scoring_value_expr(
+                frame.columns,
+                str(name),
+                allow_close_fallback=allow_close_fallback,
+            )
+        )
+        is not None
     ]
     return frame.with_columns(expressions) if expressions else frame
 

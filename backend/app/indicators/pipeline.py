@@ -2840,11 +2840,15 @@ def _attach_referenced_extras(
         load_fundamental_snapshot,
     )
 
+    from app.services.financial_versions import ReportConflictError
+
     financial = [name for name in roots if name in FUNDAMENTAL_FACTOR_NAMES and name not in df.columns]
     if financial and {"symbol", "date", "close"} <= set(df.columns):
         try:
             snapshot = load_fundamental_snapshot(Path(settings.data_dir))
             df = attach_fundamental_factors(df.sort(["symbol", "date"]), snapshot, financial)
+        except ReportConflictError as exc:
+            logger.warning("财务快照存在公告版本冲突，财务因子未并入信号帧: %s", exc)
         except Exception:  # noqa: BLE001 — 财务快照读失败时该条件为空，不打断选股
             logger.debug("财务因子未并入信号帧", exc_info=True)
     return df

@@ -76,6 +76,18 @@ _MATRIX_DISK_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 logger = logging.getLogger(__name__)
 _warned_missing_announce_date = False
 _warned_dropped_null_announce = False
+_WARNED_RAW_CLOSE_FALLBACK: set[str] = set()
+
+
+def _warn_raw_close_fallback_once(site: str) -> None:
+    """同一矩阵入口缺 raw_close 列回退复权 close 时单次告警，避免刷屏且绝不静默。"""
+    if site in _WARNED_RAW_CLOSE_FALLBACK:
+        return
+    _WARNED_RAW_CLOSE_FALLBACK.add(site)
+    logger.warning(
+        "%s 缺少 raw_close 列，回退使用前复权 close（除权日前历史估值可能受复权缩放影响）",
+        site,
+    )
 _warned_empty_share_events = False
 
 
@@ -685,10 +697,14 @@ def build_market_data_matrix(
             continue
         if column in panel.columns and panel[column].dtype.is_numeric():
             fields[column] = float_matrix(column)
+        elif column == "raw_close" and column in panel.columns and panel[column].dtype == pl.Null:
+            # 面板显式带了全空 raw_close 列时保持全 NaN，不静默回退到复权 close。
+            fields[column] = np.full(shape, np.nan, dtype=np.float32)
         elif column == "raw_close":
             # A live quote is already an unadjusted price when no separate raw
             # field is supplied. Keep this explicit compatibility contract for
             # strategies that estimate market value from historical raw prices.
+            _warn_raw_close_fallback_once("build_market_data_matrix")
             fields[column] = np.array(close, copy=True)
 
     names = [""] * len(symbol_values)
@@ -1711,6 +1727,7 @@ def _populate_matrix_derived_arrays(
         else:
             np.copyto(fields[name], values, where=seen)
     if "raw_close" in wanted_fields and "raw_close" not in parquet_fields:
+        _warn_raw_close_fallback_once("load_direct_matrix")
         np.copyto(fields["raw_close"], arrays["close"])
     if "turnover_rate" in wanted_fields and "turnover_rate" not in parquet_fields:
         float_shares = fields.get("float_shares")
@@ -4514,7 +4531,12 @@ _MATRIX_COMPUTED_FEATURES = frozenset({
 })
 
 
-def matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
+def matrix_feature(
+    market: MarketDataMatrix,
+    name: str,
+    *,
+    allow_close_fallback: bool = True,
+) -> np.ndarray:
     if name in {"open", "high", "low", "close", "volume"} or name in market.fields:
         return market.field(name)
     supported = (
@@ -4528,16 +4550,44 @@ def matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
     )
     if not supported:
         raise ValueError(f"unsupported matrix feature: {name}")
+    cache_inputs: tuple[np.ndarray, ...]
+    cache_params: dict[str, Any] = {"name": name}
+    if name == "vwap_bias":
+        quote = market.fields.get("raw_close", market.close)
+        optional_raw = tuple(
+            arr
+            for key in ("raw_low", "raw_high")
+            if (arr := market.fields.get(key)) is not None
+        )
+        cache_inputs = (market.close, quote, market.volume, market.field("amount"), *optional_raw)
+        if not allow_close_fallback:
+            cache_params["allow_close_fallback"] = False
+    elif name == "log_float_mv":
+        quote = market.fields.get("raw_close", market.close)
+        cache_inputs = (market.close, quote, market.volume, market.field("turnover_rate"))
+        if not allow_close_fallback:
+            cache_params["allow_close_fallback"] = False
+    else:
+        cache_inputs = (market.close,)
     with _activate_valid_bar_index(market.valid_bars):
         return _cached_matrix_operation(
             "matrix_feature",
-            (market.close,),
-            {"name": name},
-            lambda: _compute_matrix_feature(market, name),
+            cache_inputs,
+            cache_params,
+            lambda: _compute_matrix_feature(
+                market,
+                name,
+                allow_close_fallback=allow_close_fallback,
+            ),
         )
 
 
-def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
+def _compute_matrix_feature(
+    market: MarketDataMatrix,
+    name: str,
+    *,
+    allow_close_fallback: bool = True,
+) -> np.ndarray:
     close_valid = np.isfinite(market.close)
     if name == "prev_close":
         return valid_shift(market.close, 1, close_valid)
@@ -4762,7 +4812,13 @@ def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
                 high=raw_high,
                 close=raw_close,
             ).astype(np.float32, copy=False)
-        price = raw_close if raw_close is not None else market.close
+        if raw_close is not None:
+            price = raw_close
+        elif allow_close_fallback:
+            _warn_raw_close_fallback_once("matrix_feature:vwap_bias")
+            price = market.close
+        else:
+            return np.full(market.shape, np.nan, dtype=np.float32)
         price_valid = np.isfinite(price) & (price > 0)
         valid = price_valid & np.isfinite(amount) & (market.volume > 0) & (amount > 0)
         vwap = np.full(market.shape, np.nan, dtype=np.float32)
@@ -4781,14 +4837,30 @@ def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
         return valid_rolling_sum(hits, close_valid, window)
     # --- 扩充批次 (2026-09-05): numpy 内核实现, 口径与 strategy/scoring.py 一致 ---
     if name == "log_float_mv":
-        # 口径备注: market.close 是前复权价, 与 raw_close 不是同一口径; 由此推算的
-        # 历史流通市值会随未来分红送转复权变化。口径切换须单独立项并出新旧差异报告。
+        # 优先使用交易所原始收盘价 raw_close，无 raw_close 字段时按 allow_close_fallback 决定是否回退 market.close
+        # (与 strategy/scoring.py 同口径)。
+        raw_close = market.fields.get("raw_close")
+        if raw_close is not None:
+            price = raw_close
+        elif allow_close_fallback:
+            _warn_raw_close_fallback_once("matrix_feature:log_float_mv")
+            price = market.close
+        else:
+            return np.full(market.shape, np.nan, dtype=np.float32)
         turnover = market.field("turnover_rate")
-        valid = close_valid & np.isfinite(turnover) & (turnover > 0) & (market.volume > 0)
+        valid = (
+            np.isfinite(price)
+            & (price > 0)
+            & np.isfinite(turnover)
+            & (turnover > 0)
+            & np.isfinite(market.volume)
+            & (market.volume > 0)
+        )
         out = np.full(market.shape, np.nan, dtype=np.float32)
-        np.multiply(market.close, market.volume, out=out, where=valid)
+        np.multiply(price, market.volume, out=out, where=valid)
         np.divide(out, turnover, out=out, where=valid)
         np.log(out, out=out, where=valid)
+        out[~np.isfinite(out)] = np.nan
         return out
     if name == "mom_accel_20_60" or name == "kdj_kd_diff":
         left, right = (

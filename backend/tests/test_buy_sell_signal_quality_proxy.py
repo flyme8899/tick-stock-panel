@@ -663,3 +663,54 @@ def test_quality_does_not_depend_on_local_metrics_file():
     assert empty.q_score is None
     assert "no_financials_known_at_asof" in empty.q_missing_reasons
     assert quality_proxy.QUALITY_WEIGHT_STATUS == "design_pending"
+
+
+def test_financials_asof_multiversion_late_restatement_compact_dates_and_conflict(monkeypatch):
+    """接入 select_reports 后：多版本切换、旧期补发不倒退、YYYYMMDD 兼容、同日冲突硬拦截。"""
+    from app.services import financial_versions as fv
+    from app.services.financial_versions import ReportConflictError
+
+    monkeypatch.setattr(fv, "cn_today", lambda: date(2025, 1, 10))
+    rows = pl.DataFrame({
+        "symbol": ["600000.SH"] * 4,
+        "period_end": ["20240630", " 2024-06-30 ", "20240930", "20240630"],
+        "announce_date": ["20240820 18:00:00", "20240905", " 2024-10-28 ", "20241105"],
+        "roe": [12.0, 13.5, 18.0, 14.0],
+        "gross_margin": [30.0, 31.0, 42.0, 32.0],
+        "debt_to_asset_ratio": [50.0, 49.0, 35.0, 48.0],
+        "net_income_yoy": [8.0, 9.0, 22.0, 9.5],
+        "revenue_yoy": [5.0, 6.0, 15.0, 6.5],
+        "eps": [1.2, 1.3, 1.8, 1.35],
+        "bps": [8.0, 8.1, 9.5, 8.2],
+    })
+
+    # 1. 09-04 只能看到 Q2 初版 (12.0)
+    r1 = financials_asof(rows, "600000.SH", date(2024, 9, 4))
+    assert r1["period_end"][0] == date(2024, 6, 30)
+    assert r1["announce_date"][0] == date(2024, 8, 20)
+    assert r1["roe"][0] == pytest.approx(12.0)
+
+    # 2. 09-05 切换到 Q2 更正版 (13.5)
+    r2 = financials_asof(rows, "600000.SH", date(2024, 9, 5))
+    assert r2["period_end"][0] == date(2024, 6, 30)
+    assert r2["announce_date"][0] == date(2024, 9, 5)
+    assert r2["roe"][0] == pytest.approx(13.5)
+
+    # 3. 11-10 即使 Q2 在 11-05 再次补发重述，也不得倒退覆盖已公告的 Q3 (2024-09-30)
+    r3 = financials_asof(rows, "600000.SH", date(2024, 11, 10))
+    assert r3["period_end"][0] == date(2024, 9, 30)
+    assert r3["announce_date"][0] == date(2024, 10, 28)
+    assert r3["roe"][0] == pytest.approx(18.0)
+
+    ev = evaluate_quality("600000.SH", date(2024, 11, 10), financials=rows, kline=None)
+    assert ev.metrics_period_end == date(2024, 9, 30)
+    assert ev.metrics_asof_announce == date(2024, 10, 28)
+    assert ev.metrics["roe"] == pytest.approx(18.0)
+
+    # 4. 同报告期同公告日实质指标冲突必须抛 ReportConflictError
+    conflict = pl.concat([
+        rows,
+        rows.slice(2, 1).with_columns(pl.lit(99.0).alias("roe")),
+    ])
+    with pytest.raises(ReportConflictError, match="公告版本冲突"):
+        financials_asof(conflict, "600000.SH", date(2024, 11, 10))

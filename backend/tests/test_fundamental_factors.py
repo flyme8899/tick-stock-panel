@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+import pytest
 
 from app.backtest.fundamentals import (
     FUNDAMENTAL_FACTOR_NAMES,
@@ -237,9 +238,9 @@ def test_financial_sync_merges_history(tmp_path: Path):
     row = merged2.filter(
         (pl.col("symbol") == "600000.SH") & (pl.col("period_end") == "2025-12-31")
     )
-    assert row.height == 1
-    assert row["roe"].item() == 9.5
-    assert merged2.height == 2  # 修正不增加行数
+    assert row["roe"].to_list() == [9.0, 9.5]
+    assert merged2.height == 3  # 保留各公告版本，供读端 PIT 选版
+    assert fs._merge_report_history(merged2, revised).equals(merged2)
 
 
 def test_financial_sync_merge_unknown_announce_date_does_not_win():
@@ -269,7 +270,7 @@ def test_financial_sync_merge_unknown_announce_date_does_not_win():
     assert row["announce_date"] == "2026-02-01"
     assert row["roe"] == 9.5
 
-    # 旧帧整列缺失 (另一数据源不提供该字段) — 文档承诺"后写优先"
+    # 旧帧整列缺失，带公告日的记录仍排在前面
     old_missing = pl.DataFrame({
         "symbol": ["600000.SH"],
         "period_end": ["2025-12-31"],
