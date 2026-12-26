@@ -6,8 +6,9 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
+from app.api.auth import require_management
 from app.enriched_generation import EnrichedPublication
 from app.indicators.pipeline import ENRICHED_COLUMNS
 from app.services.data_status_cache import (
@@ -21,6 +22,7 @@ from app.services.data_status_cache import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/data", tags=["data"])
+_MANAGE = [Depends(require_management)]
 
 
 def _safe_aggregate(repo, view: str) -> dict | None:
@@ -509,7 +511,7 @@ def status(request: Request) -> dict:
     }
 
 
-@router.post("/clear")
+@router.post("/clear", dependencies=_MANAGE)
 def clear_data(request: Request):
     """清除所有本地 Parquet 数据（保留 capabilities.json 和目录结构）。"""
     import shutil

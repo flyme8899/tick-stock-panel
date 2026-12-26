@@ -49,6 +49,19 @@ def _forbidden(scopes: list[str]) -> list[str]:
     ]
 
 TOKEN_PREFIX = "tsp_"
+# 本机 MCP 专用令牌前缀: 与普通 Open API 令牌不重叠, 旧版网关不认识时自动 fail-closed,
+# 且前缀参与 SHA-256 哈希, 防止前缀伪造。
+MCP_TOKEN_PREFIX = "tspmcp_"
+
+
+def is_mcp_token_plaintext(plaintext: str) -> bool:
+    """判断明文令牌是否带有本机 MCP 专用前缀。"""
+    return plaintext.startswith(MCP_TOKEN_PREFIX)
+
+
+def is_mcp_token_record(record: dict) -> bool:
+    """判断持久化记录是否标记为本机 MCP 专用令牌 (兼容旧记录无该字段)。"""
+    return bool(record.get("mcp_only") or record.get("local_mcp"))
 
 _LOCK = threading.Lock()
 # last_used_at 落盘节流: (token_id, 上次落盘时间); 内存即可, 重启丢失无害
@@ -92,6 +105,7 @@ def list_tokens(data_dir: Path) -> list[dict]:
             "id": t["id"],
             "name": t["name"],
             "scopes": t["scopes"],
+            "mcp_only": is_mcp_token_record(t),
             "created_at": t["created_at"],
             "last_used_at": t.get("last_used_at"),
             "revoked": bool(t.get("revoked")),
@@ -99,11 +113,19 @@ def list_tokens(data_dir: Path) -> list[dict]:
     return out
 
 
-def create_token(data_dir: Path, name: str, scopes: list[str]) -> tuple[dict, str]:
+def create_token(
+    data_dir: Path,
+    name: str,
+    scopes: list[str],
+    *,
+    mcp_only: bool = False,
+    local_mcp: bool = False,
+) -> tuple[dict, str]:
     """创建 Token。返回 (记录视图, 明文) — 明文只此一次, 调用方负责展示。
 
     交易类 scope (paper:* / trade:* / order:*) 一律拒绝: Token 通道只读 + 数据写入,
     模拟盘下单/撤单仅限面板 UI 会话。
+    mcp_only=True (兼容别名 local_mcp=True) 时签发 tspmcp_ 前缀的本机回环专用令牌。
     """
     banned = _forbidden(scopes)
     if banned:
@@ -113,12 +135,15 @@ def create_token(data_dir: Path, name: str, scopes: list[str]) -> tuple[dict, st
     bad = [s for s in scopes if s not in SCOPES]
     if bad:
         raise ValueError(f"未知 scope: {bad} (可用: {list(SCOPES)})")
-    plaintext = TOKEN_PREFIX + secrets.token_hex(32)
+    is_mcp = bool(mcp_only or local_mcp)
+    prefix = MCP_TOKEN_PREFIX if is_mcp else TOKEN_PREFIX
+    plaintext = prefix + secrets.token_hex(32)
     record = {
         "id": f"tok_{secrets.token_hex(4)}",
         "name": name.strip() or "未命名",
         "token_hash": _hash(plaintext),
         "scopes": sorted(set(scopes)),
+        "mcp_only": is_mcp,
         "created_at": cn_now().isoformat(timespec="seconds"),
         "last_used_at": None,
         "revoked": False,
@@ -149,7 +174,7 @@ def verify_token(data_dir: Path, plaintext: str) -> dict | None:
 
     命中时节流更新 last_used_at (内存立即, 落盘 ≥60s 一次)。
     """
-    if not plaintext.startswith(TOKEN_PREFIX):
+    if not (plaintext.startswith(TOKEN_PREFIX) or plaintext.startswith(MCP_TOKEN_PREFIX)):
         return None
     h = _hash(plaintext)
     for t in load_tokens(data_dir):

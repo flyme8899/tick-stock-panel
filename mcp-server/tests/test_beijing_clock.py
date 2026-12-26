@@ -28,8 +28,8 @@ class _FrozenDateTime(_RealDateTime):
 
 
 def test_run_backtest_default_window_uses_beijing_date_across_utc_midnight(monkeypatch) -> None:
-    monkeypatch.setenv("TSP_TOKEN", "tsp_test_token")
-    monkeypatch.setenv("TSP_BASE", "http://panel.test")
+    monkeypatch.setenv("TSP_TOKEN", "tspmcp_test_token")
+    monkeypatch.setenv("TSP_BASE", "http://127.0.0.1:3018")
     monkeypatch.setenv("TSP_SCOPES", "run:backtest,read:market")
     original_env = {
         key: os.environ.get(key)
@@ -47,7 +47,7 @@ def test_run_backtest_default_window_uses_beijing_date_across_utc_midnight(monke
             return httpx.Response(
                 200,
                 text='{"ok": true}',
-                request=httpx.Request(method, "http://panel.test" + path),
+                request=httpx.Request(method, "http://127.0.0.1:3018" + path),
             )
 
     try:

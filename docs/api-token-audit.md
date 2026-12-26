@@ -77,9 +77,7 @@ Bearer 调用会被网关 403 拒绝。
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
-| `TSP_CORS_ORIGINS` | 未设 = `*` | 逗号分隔的来源白名单。设了就只放列出来源，并自动打开 `allow_credentials` |
+| `TSP_CORS_ORIGINS`（兼容 `CORS_ALLOW_ORIGINS`） | 未设 = 仅同源（不挂载 CORS） | 逗号分隔的来源白名单。显式设置具体来源白名单时放行跨源并自动打开 `allow_credentials`；显式设置通配 `*` 时强制关闭 `allow_credentials`（且 `*` 绝不视为可信 CSRF 来源） |
 | `TSP_COOKIE_SECURE` | 未设 = 关 | 会话 cookie 是否带 `Secure`。反代上了 HTTPS 就设 `1` |
 
-**默认值都保持宽松，这是刻意的**：这个面板的典型部署是「自托管 + 局域网 http」，
-默认收紧会让现有部署升级后前端白屏、登录成功却跳回登录页，而这两种故障都不报错。
-收紧安全边界应当是显式动作。
+**安全默认值说明**：CORS 默认收紧为仅同源（内置静态前端 / Docker / Vite 代理天然同源，独立外部前端或局域网跨域部署可通过 `TSP_CORS_ORIGINS` / `CORS_ALLOW_ORIGINS` 显式配置白名单）；`TSP_COOKIE_SECURE` 默认保持关闭，避免纯 `http://` 局域网部署登录后静默回跳登录页，反代启用 HTTPS 后请显式设 `1`。

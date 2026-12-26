@@ -243,6 +243,16 @@ class Settings(BaseSettings):
     auth_password: str = ""
     # 多用户账号。空 = data/users.json。可为 JSON 文件路径，或内联 JSON（只放哈希）。
     auth_users: str = ""
+    # 可信反向代理 IP/CIDR 白名单 (逗号分隔, 默认仅本机回环; 设为空或 "none" 表示不信任任何 XFF)。
+    trusted_proxy_ips: str = Field(
+        default="127.0.0.0/8,::1/128",
+        validation_alias=AliasChoices("TRUSTED_PROXY_IPS", "trusted_proxy_ips"),
+    )
+    # 可选 CORS 允许来源白名单 (逗号分隔, 默认为空 = 仅同源访问; 兼容 TSP_CORS_ORIGINS / CORS_ALLOW_ORIGINS)。
+    cors_allow_origins: str = Field(
+        default="",
+        validation_alias=AliasChoices("TSP_CORS_ORIGINS", "CORS_ALLOW_ORIGINS", "cors_allow_origins"),
+    )
 
     # Data — frozen: exe 同级 data/ 子目录; 非 frozen: 项目根 data/
     # (均可被环境变量 DATA_DIR 覆盖, pydantic-settings 自动注入)

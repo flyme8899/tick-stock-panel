@@ -10,8 +10,8 @@ AI 客户端 ⇄ MCP stdio (本服务器) ⇄ HTTP + Bearer Token ⇄ 面板开�
 
 ## 准备
 
-1. 面板 → **设置 → 开放接口** → 新建 Token, 勾选所需 scope
-2. 记下 `tsp_` 开头的明文 (只显示一次)
+1. 面板 → **设置 → 开放接口** → 新建 Token，勾选所需 scope 并启用**本机 MCP 专用 (`mcp_only`)**
+2. 记下 `tspmcp_` 开头的明文 (只显示一次；该令牌仅限本机回环直连，拒绝代理穿透与普通远端调用)
 
 ## 配置到 MCP 客户端
 
@@ -25,7 +25,7 @@ AI 客户端 ⇄ MCP stdio (本服务器) ⇄ HTTP + Bearer Token ⇄ 面板开�
       "args": ["--directory", "E:/tick-stock-panel/mcp-server", "run", "tsp-mcp-server"],
       "env": {
         "TSP_BASE": "http://127.0.0.1:3018",
-        "TSP_TOKEN": "tsp_xxxx",
+        "TSP_TOKEN": "tspmcp_xxxx",
         "TSP_SCOPES": "read:market,read:ext,read:analysis"
       }
     }
@@ -33,15 +33,15 @@ AI 客户端 ⇄ MCP stdio (本服务器) ⇄ HTTP + Bearer Token ⇄ 面板开�
 }
 ```
 
-- `TSP_BASE`: 面板地址 (默认 `http://127.0.0.1:3018`)
-- `TSP_TOKEN`: API Token
+- `TSP_BASE`: 仅支持本机回环后端地址 (`http(s)://127.0.0.1[:port]` / `localhost` / `[::1]`，默认 `http://127.0.0.1:3018`)
+- `TSP_TOKEN`: 本机 MCP 专用令牌 (`tspmcp_` 开头；普通 `tsp_` 令牌无法用于 MCP 通道)
 - `TSP_SCOPES`: 逗号分隔, 决定暴露哪些工具 (默认只读三档)。**真正的权限裁决在面板网关** — 声明了没授权的 scope, 调用会得到 403, AI 能看到错误并停止
 
 手动验证:
 
 ```bash
 cd mcp-server
-TSP_TOKEN=tsp_xxx uv run tsp-mcp-server   # stdio JSON-RPC, 供客户端拉起
+TSP_TOKEN=tspmcp_xxx uv run tsp-mcp-server   # stdio JSON-RPC, 供客户端拉起
 ```
 
 ## 工具清单 (按 scope)
