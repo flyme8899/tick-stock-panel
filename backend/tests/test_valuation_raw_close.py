@@ -258,3 +258,134 @@ def test_share_capital_effective_date_max_prevents_early_split_jump() -> None:
         200_000_000.0,
         200_000_000.0,
     ])
+
+
+def test_vwap_bias_nonpositive_raw_close_matches_matrix_and_polars() -> None:
+    """raw_close <= 0 且 vwap > 0 时，Polars 与 Matrix 双路径均严格返回 null/NaN。"""
+    panel = pl.DataFrame({
+        "symbol": ["000001.SZ"] * 4,
+        "date": [date(2024, 5, d) for d in range(10, 14)],
+        "open": [10.0] * 4,
+        "high": [10.0] * 4,
+        "low": [10.0] * 4,
+        "close": [10.0] * 4,
+        "raw_close": [0.0, -5.0, float("nan"), 20.0],
+        "volume": [100.0] * 4,
+        "amount": [20.0 * 100.0 * 100.0] * 4,
+    })
+    polars_vals = materialize_scoring_columns(panel, ["vwap_bias"])["vwap_bias"].to_list()
+    assert polars_vals[:3] == [None, None, None]
+    assert polars_vals[3] == pytest.approx(0.0)
+
+    market = build_market_data_matrix(panel, field_columns={"raw_close", "amount"})
+    mat_vals = matrix_feature(market, "vwap_bias")[:, 0]
+    assert np.isnan(mat_vals[:3]).all()
+    assert mat_vals[3] == pytest.approx(0.0)
+
+
+def test_missing_raw_close_warns_once_and_strict_mode_disables_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """缺 raw_close 列回退 close 时各入口单次告警，allow_close_fallback=False 时严格返回 null/NaN。"""
+    import logging
+
+    from app.backtest import fundamentals as fund_mod
+    from app.backtest import matrix as matrix_mod
+    from app.strategy import scoring as scoring_mod
+
+    fund_mod._WARNED_RAW_CLOSE_FALLBACK.clear()
+    scoring_mod._WARNED_RAW_CLOSE_FALLBACK.clear()
+    matrix_mod._WARNED_RAW_CLOSE_FALLBACK.clear()
+
+    panel = pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "date": [date(2024, 5, 10)],
+        "open": [10.0],
+        "high": [10.0],
+        "low": [10.0],
+        "close": [10.0],
+        "volume": [100.0],
+        "amount": [10.0 * 100.0 * 100.0],
+        "turnover_rate": [1.0],
+    })
+    snapshot = pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "period_end": ["2024-03-31"],
+        "announce_date": ["2024-04-30"],
+        "_announce": [date(2024, 4, 30)],
+        "bps": [4.0],
+    })
+    market = build_market_data_matrix(panel, field_columns={"amount", "turnover_rate"})
+
+    # 1. allow_close_fallback=False：不回退、输出 null/NaN、不发回退告警
+    with caplog.at_level(logging.WARNING):
+        strict_fin = attach_fundamental_factors(panel, snapshot, ["pb_latest"], allow_close_fallback=False)
+        assert strict_fin["pb_latest"][0] is None
+        strict_mat = build_fundamental_matrices(market, snapshot, ["pb_latest"], allow_close_fallback=False)
+        assert np.isnan(strict_mat["pb_latest"][0, 0])
+        strict_score = materialize_scoring_columns(panel, ["log_float_mv", "vwap_bias"], allow_close_fallback=False)
+        assert strict_score["log_float_mv"][0] is None
+        assert strict_score["vwap_bias"][0] is None
+        assert np.isnan(matrix_feature(market, "log_float_mv", allow_close_fallback=False)[0, 0])
+        assert np.isnan(matrix_feature(market, "vwap_bias", allow_close_fallback=False)[0, 0])
+    assert not caplog.records
+
+    # 2. 默认兼容回退：重复调用两次仅各记 1 条 WARNING（去重不刷屏）
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            assert attach_fundamental_factors(panel, snapshot, ["pb_latest"])["pb_latest"][0] == pytest.approx(2.5)
+            assert build_fundamental_matrices(market, snapshot, ["pb_latest"])["pb_latest"][0, 0] == pytest.approx(2.5)
+            scored = materialize_scoring_columns(panel, ["log_float_mv", "vwap_bias"])
+            assert scored["log_float_mv"][0] == pytest.approx(math.log(1000.0))
+            assert scored["vwap_bias"][0] == pytest.approx(0.0)
+            assert matrix_feature(market, "log_float_mv")[0, 0] == pytest.approx(math.log(1000.0))
+            assert matrix_feature(market, "vwap_bias")[0, 0] == pytest.approx(0.0)
+
+    warn_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert len(warn_messages) == 6
+    assert any("attach_fundamental_factors" in m for m in warn_messages)
+    assert any("build_fundamental_matrices" in m for m in warn_messages)
+    assert any("scoring_value_expr" in m and "log_float_mv" in m for m in warn_messages)
+    assert any("scoring_value_expr" in m and "vwap_bias" in m for m in warn_messages)
+    assert any("matrix_feature:log_float_mv" in m for m in warn_messages)
+    assert any("matrix_feature:vwap_bias" in m for m in warn_messages)
+
+
+def test_share_capital_warns_on_same_day_material_conflict_but_not_exact_duplicates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    rows = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "date": [date(2024, 5, 10)],
+        "float_shares": [300_000_000.0],
+    })
+    exact_dup = pl.DataFrame({
+        "symbol": ["600000.SH", "600000.SH"],
+        "period_end": ["2024-03-31", "2024-03-31"],
+        "announce_date": ["2024-04-20", "20240420"],
+        "float_shares": [100_000_000.0, 100_000_000.0],
+    })
+    with caplog.at_level(logging.WARNING, logger="app.share_capital"):
+        out_dup = apply_historical_float_shares(rows, exact_dup, today=date(2026, 12, 26))
+    assert out_dup["float_shares"][0] == pytest.approx(100_000_000.0)
+    assert not caplog.records
+
+    conflict = pl.DataFrame({
+        "symbol": ["600000.SH", "600000.SH"],
+        "period_end": ["2024-03-31", "2024-03-31"],
+        "announce_date": ["2024-04-20", "2024-04-20"],
+        "float_shares": [100_000_000.0, 120_000_000.0],
+    })
+    with caplog.at_level(logging.WARNING, logger="app.share_capital"):
+        out_conflict = apply_historical_float_shares(rows, conflict, today=date(2026, 12, 26))
+    assert out_conflict["float_shares"][0] == pytest.approx(120_000_000.0)
+    assert any(
+        rec.levelno == logging.WARNING
+        and "600000.SH" in rec.getMessage()
+        and "2024-03-31" in rec.getMessage()
+        and "2024-04-20" in rec.getMessage()
+        for rec in caplog.records
+    )

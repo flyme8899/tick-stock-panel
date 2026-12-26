@@ -100,6 +100,26 @@ def apply_historical_float_shares(
             pl.col("_share_period_end")
             == pl.col("_share_period_end").cum_max().over("symbol")
         )
+        .unique(maintain_order=True)
+    )
+    conflicts = history.filter(pl.struct("symbol", "_share_available_date").is_duplicated())
+    if not conflicts.is_empty():
+        grouped = (
+            conflicts.group_by(["symbol", "_share_available_date", "_share_period_end"])
+            .agg(pl.col("_historical_float_shares").alias("values"))
+            .sort(["symbol", "_share_available_date", "_share_period_end"])
+        )
+        samples = [
+            f"{r['symbol']}@{r['_share_period_end']}(有效日 {r['_share_available_date']}): {r['values']}"
+            for r in grouped.head(5).iter_rows(named=True)
+        ]
+        logger.warning(
+            "财务股本表存在 %d 组同日同报告期多条不同流通股本记录（保留最后一条），示例: %s",
+            grouped.height,
+            "; ".join(samples),
+        )
+    history = (
+        history
         .unique(subset=["symbol", "_share_available_date"], keep="last")
         .sort(["symbol", "_share_available_date"])
     )

@@ -32,6 +32,20 @@ from app.services.financial_versions import (
 )
 
 logger = logging.getLogger(__name__)
+_WARNED_RAW_CLOSE_FALLBACK: set[str] = set()
+
+
+def _warn_raw_close_fallback_once(site: str, factors: list[str]) -> None:
+    """同一入口缺 raw_close 列回退复权 close 时单次告警，避免刷屏且绝不静默。"""
+    key = f"{site}:{','.join(sorted(factors))}"
+    if key in _WARNED_RAW_CLOSE_FALLBACK:
+        return
+    _WARNED_RAW_CLOSE_FALLBACK.add(key)
+    logger.warning(
+        "%s 缺少 raw_close 列，估值因子 %s 回退使用前复权 close（除权日前历史估值可能受复权缩放影响）",
+        site,
+        ", ".join(sorted(factors)),
+    )
 
 # 财务因子名 -> (metrics 表列名, 是否需要除以原始收盘价)
 # pb_latest / pe_latest (price_ratio=True) 统一使用交易所原始收盘价 raw_close
@@ -158,6 +172,8 @@ def attach_fundamental_factors(
     panel: pl.DataFrame,
     snapshot: pl.DataFrame | None,
     names: Any,
+    *,
+    allow_close_fallback: bool = True,
 ) -> pl.DataFrame:
     """把财务因子列按公告日门控地并入日频面板。
 
@@ -208,7 +224,16 @@ def attach_fundamental_factors(
         check_sortedness=False,  # 双侧均已按 (symbol, key) 排序, 免除逐组检查开销
     )
     announced = pl.col("_announce").is_not_null() & (pl.col("date") > pl.col("_announce"))
-    quote = pl.col("raw_close" if "raw_close" in panel.columns else "close").cast(pl.Float64)
+    has_raw_close = "raw_close" in panel.columns
+    ratio_names = [name for name, _ in resolved if FUNDAMENTAL_FACTORS[name]["price_ratio"]]
+    if has_raw_close:
+        quote = pl.col("raw_close").cast(pl.Float64)
+    elif allow_close_fallback:
+        if ratio_names:
+            _warn_raw_close_fallback_once("attach_fundamental_factors", ratio_names)
+        quote = pl.col("close").cast(pl.Float64)
+    else:
+        quote = pl.lit(None, dtype=pl.Float64)
     expressions = []
     for name, source_name in resolved:
         spec = FUNDAMENTAL_FACTORS[name]
@@ -238,6 +263,8 @@ def build_fundamental_matrices(
     market: Any,
     snapshot: pl.DataFrame | None,
     names: Any,
+    *,
+    allow_close_fallback: bool = True,
 ) -> dict[str, np.ndarray]:
     """为 MarketDataMatrix 构建财务因子 TxN float32 字段。
 
@@ -289,6 +316,21 @@ def build_fundamental_matrices(
             # 最新一期整行的口径不一致。
             target[start:, column_index] = numeric if np.isfinite(numeric) else np.nan
 
+    has_raw_close = "raw_close" in market.fields
+    ratio_names = [
+        name
+        for name in requested
+        if FUNDAMENTAL_FACTORS[name]["price_ratio"] and name in resolved_names
+    ]
+    if has_raw_close:
+        price_quote = market.fields["raw_close"]
+    elif allow_close_fallback:
+        if ratio_names:
+            _warn_raw_close_fallback_once("build_fundamental_matrices", ratio_names)
+        price_quote = market.close
+    else:
+        price_quote = np.full(shape, np.nan, dtype=np.float32)
+
     for name in requested:
         spec = FUNDAMENTAL_FACTORS[name]
         source_name = resolved_names.get(name)
@@ -298,8 +340,8 @@ def build_fundamental_matrices(
         source = raw_columns[source_name]
         if spec["price_ratio"]:
             # 与 attach_fundamental_factors 同口径: 分子优先取交易所原始收盘价
-            # raw_close，无 raw_close 字段时兼容回退 market.close；缺失/非正/非有限置 NaN。
-            quote = market.fields.get("raw_close", market.close)
+            # raw_close，无 raw_close 字段时按 allow_close_fallback 决定是否回退 market.close；缺失/非正/非有限置 NaN。
+            quote = price_quote
             valid = (
                 np.isfinite(source)
                 & (source > 0)

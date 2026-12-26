@@ -18,6 +18,8 @@ from app.market_time import cn_today
 _PERIOD_CANDIDATES = ("period_end", "report_date", "end_date", "date")
 _ANNOUNCE_CANDIDATES = ("announce_date", "ann_date")
 _INTERNAL_COLUMNS = frozenset({"_period", "_published", "versions_available"})
+_ISO_DATE_PREFIX_RE = r"^\d{4}-\d{2}-\d{2}(?:$|\s|T)"
+_COMPACT_DATE_PREFIX_RE = r"^\d{8}(?:$|\s|T)"
 
 
 class ReportConflictError(ValueError):
@@ -25,12 +27,21 @@ class ReportConflictError(ValueError):
 
 
 def report_day(column: str) -> pl.Expr:
-    """将日期列统一解析为 ``pl.Date``（兼容 Date/Datetime/YYYY-MM-DD/YYYYMMDD）。"""
-    text = pl.col(column).cast(pl.String)
-    return pl.coalesce(
-        text.str.slice(0, 10).str.to_date("%Y-%m-%d", strict=False),
-        text.str.to_date("%Y%m%d", strict=False),
+    """将日期列统一解析为 ``pl.Date``（兼容 Date/Datetime/YYYY-MM-DD/YYYYMMDD 及带时间戳字符串）。"""
+    text = pl.col(column).cast(pl.String).str.strip_chars()
+    iso_part = (
+        pl.when(text.str.contains(_ISO_DATE_PREFIX_RE))
+        .then(text.str.slice(0, 10))
+        .otherwise(None)
+        .str.to_date("%Y-%m-%d", strict=False)
     )
+    compact_part = (
+        pl.when(text.str.contains(_COMPACT_DATE_PREFIX_RE))
+        .then(text.str.slice(0, 8))
+        .otherwise(None)
+        .str.to_date("%Y%m%d", strict=False)
+    )
+    return pl.coalesce(iso_part, compact_part)
 
 
 def _normalize_cell(value: Any) -> Any:

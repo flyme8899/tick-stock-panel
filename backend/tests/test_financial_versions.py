@@ -300,3 +300,97 @@ def test_fundamental_snapshot_blocks_period_regression_and_conflicts(tmp_path: P
     assert "2025-03-20" in msg
     assert "roe" in msg
     assert "公告版本冲突" in msg
+
+
+def test_report_day_strips_whitespace_and_handles_compact_timestamps_and_invalid_dates(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(fv, "cn_today", lambda: date(2025, 1, 10))
+    raw = pl.DataFrame({
+        "d": [
+            " 2024-04-20 ",
+            "20240420 18:30:00",
+            " 20240420T09:30:00 ",
+            "2024-04-20T08:00:00Z",
+            "20240420",
+            "202404201",
+            "2024-02-30",
+            "2024-04-20extra",
+            "not-a-date",
+            "",
+            None,
+        ]
+    })
+    parsed = raw.select(fv.report_day("d").alias("parsed"))["parsed"].to_list()
+    assert parsed == [
+        date(2024, 4, 20),
+        date(2024, 4, 20),
+        date(2024, 4, 20),
+        date(2024, 4, 20),
+        date(2024, 4, 20),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]
+
+    # 首尾空格不得截成 2024-04-02 导致 18 天前视
+    padded = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "period_end": [" 2023-12-31 "],
+        "announce_date": [" 2024-04-20 "],
+        "roe": [15.0],
+    })
+    assert select_reports(padded, "600000.SH", "metrics", 1, as_of=date(2024, 4, 19)).is_empty()
+    hit = select_reports(padded, "600000.SH", "metrics", 1, as_of=date(2024, 4, 20))
+    assert hit.height == 1
+    assert hit["selected_announce_date"].item() == "2024-04-20"
+
+
+def test_pipeline_logs_warning_on_report_conflict(
+    tmp_path: Path,
+    monkeypatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from app.config import settings
+    from app.indicators import pipeline
+
+    out = tmp_path / "financials" / "metrics"
+    out.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["600000.SH", "600000.SH"],
+        "period_end": ["2024-12-31", "2024-12-31"],
+        "announce_date": ["2025-03-20", "2025-03-20"],
+        "roe": [10.0, 12.0],
+        "gross_margin": [30.0, 30.0],
+        "net_margin": [10.0, 10.0],
+        "revenue_yoy": [5.0, 5.0],
+        "net_income_yoy": [5.0, 5.0],
+        "debt_to_asset_ratio": [40.0, 40.0],
+        "bps": [5.0, 5.0],
+    }).write_parquet(out / "part.parquet")
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    df = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "date": [date(2025, 3, 25)],
+        "close": [10.0],
+        "raw_close": [10.0],
+    })
+    with caplog.at_level(logging.WARNING, logger="app.indicators.pipeline"):
+        result = pipeline._attach_referenced_extras(
+            df,
+            {"sig_roe": pl.col("roe_latest") > 5},
+            needed={"sig_roe"},
+            include_candles=False,
+        )
+    assert result.height == 1
+    assert "roe_latest" not in result.columns
+    assert any(
+        rec.levelno == logging.WARNING and "公告版本冲突" in rec.getMessage()
+        for rec in caplog.records
+    )
