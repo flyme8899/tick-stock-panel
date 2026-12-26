@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import unicodedata
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -27,14 +28,32 @@ _CONTEXT_TIMEOUT = 3
 
 _PLACEHOLDER_STRINGS = frozenset({"", "-", "—", "--", "无", "n/a", "na", "null", "none"})
 _NON_FINITE_OR_BOOL_TOKENS = frozenset({"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity", "true", "false"})
+_UNICODE_MINUS_TRANSLATION = str.maketrans({
+    "\u2212": "-",  # Unicode minus sign −
+    "\u2013": "-",  # en dash –
+    "\uff0d": "-",  # fullwidth hyphen-minus －
+})
 _EXACT_NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_AMBIGUOUS_NUMBER_RE = re.compile(
+    r"(?:\d_\d|\d+\.\d+\.\d+)"
+)
+_SPACED_MINUS_BEFORE_NUM_RE = re.compile(r"(?<![0-9A-Za-z_.])-\s+(?=\d|\.\d)")
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.+-])([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
-_NON_BUY_ACTION_VALUES = frozenset({"sell", "reduce", "avoid", "wait", "watch", "hold", "alert", "cash", "strong_sell"})
+_SCALE_SUFFIX_RE = re.compile(r"^(?:[万亿千百]|[kmbwKMBW](?![A-Za-z]))")
+_TRUTHY_STRINGS = frozenset({"true", "1", "yes"})
+_NON_BUY_ACTION_VALUES = frozenset(
+    {"sell", "reduce", "avoid", "wait", "watch", "hold", "alert", "cash", "strong_sell", "trim", "exit", "clear"}
+)
 _HARD_NON_BUY_ADVICE_ZH = (
     "卖出",
     "减仓",
+    "减持",
     "清仓",
+    "空仓",
     "回避",
+    "离场",
+    "建议离场",
     "暂不买入",
     "不建议买入",
     "不宜买入",
@@ -45,6 +64,9 @@ _HARD_NON_BUY_ADVICE_ZH = (
     "别买",
     "勿买",
     "先不买",
+)
+_NEGATED_BUY_ADVICE_ZH_RE = re.compile(
+    r"(?:(?:暂不|不建议|不宜|不应|禁止|不要|避免|别|勿|先不|切忌|切勿)[^，,。；;！!？?\r\n]{0,12}(?:买入|加仓|建仓|增持|追高|追涨|买)|(?<!买)不买(?:入)?)"
 )
 _PASSIVE_ADVICE_ZH = ("观望", "等待", "持有")
 _BUY_ADVICE_ZH = ("买入", "加仓", "建仓", "增持")
@@ -284,8 +306,8 @@ def validate_positive_finite(value: Any, *, field_name: str = "value") -> float:
     return number
 
 
-def parse_positive_price(value: Any) -> float | None:
-    """严格解析正有限价格，拒收 bool / NaN / Inf / <=0 / 负数文案 / 纯百分比。"""
+def parse_positive_price(value: Any, *, round_digits: int | None = None) -> float | None:
+    """严格解析正有限价格，拒收 bool / NaN / Inf / <=0 / Unicode或带空格负数 / 歧义串（1_000, 3.2万, 12.5.6）/ 纯百分比。"""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
@@ -294,14 +316,27 @@ def parse_positive_price(value: Any) -> float | None:
         except OverflowError:
             return None
         if math.isfinite(number) and number > 0:
-            return round(number, 4)
+            return round(number, round_digits) if round_digits is not None else number
         return None
     if not isinstance(value, str):
         return None
     raw = value.strip()
     if not raw or raw.lower() in _PLACEHOLDER_STRINGS or raw.lower() in _NON_FINITE_OR_BOOL_TOKENS:
         return None
-    cleaned = raw.replace(",", "").replace("，", "").replace("元", "").replace("¥", "").replace("￥", "").replace("$", "").strip()
+    normalized = unicodedata.normalize("NFKC", raw).translate(_UNICODE_MINUS_TRANSLATION).strip()
+    if not normalized or normalized.lower() in _PLACEHOLDER_STRINGS or normalized.lower() in _NON_FINITE_OR_BOOL_TOKENS:
+        return None
+    if _AMBIGUOUS_NUMBER_RE.search(normalized):
+        return None
+    cleaned = (
+        normalized.replace("元", "")
+        .replace("¥", "")
+        .replace("￥", "")
+        .replace("$", "")
+        .strip()
+    )
+    cleaned = _THOUSANDS_COMMA_RE.sub("", cleaned)
+    cleaned = _SPACED_MINUS_BEFORE_NUM_RE.sub("-", cleaned)
     lowered = cleaned.lower()
     if not cleaned or lowered in _PLACEHOLDER_STRINGS or lowered in _NON_FINITE_OR_BOOL_TOKENS:
         return None
@@ -311,7 +346,7 @@ def parse_positive_price(value: Any) -> float | None:
         except (ValueError, OverflowError):
             return None
         if math.isfinite(number) and number > 0:
-            return round(number, 4)
+            return round(number, round_digits) if round_digits is not None else number
         return None
     if re.search(r"(?<![A-Za-z0-9_])(?:nan|inf|infinity)(?![A-Za-z0-9_])", lowered):
         return None
@@ -319,21 +354,53 @@ def parse_positive_price(value: Any) -> float | None:
         start, end = match.span(1)
         if start >= 2 and cleaned[start - 2 : start].upper() == "MA":
             continue
-        trailing = cleaned[end:].lstrip()
+        trailing_raw = cleaned[end:]
+        if trailing_raw.startswith(("_", ".")):
+            return None
+        trailing = trailing_raw.lstrip()
         if trailing.startswith(("%", "％")):
             continue
+        if _SCALE_SUFFIX_RE.match(trailing):
+            return None
         try:
             number = float(match.group(1))
         except (ValueError, OverflowError):
             return None
         if math.isfinite(number) and number > 0:
-            return round(number, 4)
+            return round(number, round_digits) if round_digits is not None else number
         return None
     return None
 
 
 def _parse_price(value: Any) -> float | None:
     return parse_positive_price(value)
+
+
+def _is_truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUTHY_STRINGS
+    return False
+
+
+def _classify_non_buy_text(text: str) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    if any(marker in cleaned for marker in _HARD_NON_BUY_ADVICE_ZH):
+        return True
+    if _NEGATED_BUY_ADVICE_ZH_RE.search(cleaned):
+        return True
+    if _HARD_NON_BUY_ADVICE_EN_RE.search(cleaned):
+        return True
+    has_buy_zh = any(marker in cleaned for marker in _BUY_ADVICE_ZH)
+    has_buy_en = bool(_BUY_ADVICE_EN_RE.search(cleaned))
+    if not has_buy_zh and any(marker in cleaned for marker in _PASSIVE_ADVICE_ZH):
+        return True
+    if not has_buy_en and not has_buy_zh and _PASSIVE_ADVICE_EN_RE.search(cleaned):
+        return True
+    return False
 
 
 def _extract_attr_or_key(source: Any, key: str) -> Any:
@@ -371,7 +438,9 @@ def detect_non_buy_or_downgraded(source: Any) -> tuple[bool, str | None]:
 
     for layer in layers:
         veto = _extract_attr_or_key(layer, "risk_veto")
-        if isinstance(veto, Mapping) and veto.get("veto") is True:
+        if isinstance(veto, Mapping) and _is_truthy_flag(veto.get("veto")):
+            return True, "risk_veto"
+        if _is_truthy_flag(veto):
             return True, "risk_veto"
         trigger = str(_extract_attr_or_key(layer, "trigger") or "").strip().lower()
         if trigger == "risk_veto":
@@ -379,7 +448,7 @@ def detect_non_buy_or_downgraded(source: Any) -> tuple[bool, str | None]:
         if trigger == "risk_downgrade":
             return True, "risk_downgrade"
         for flag in ("risk_downgraded", "guardrail_downgraded", "buy_softened"):
-            if _extract_attr_or_key(layer, flag) is True:
+            if _is_truthy_flag(_extract_attr_or_key(layer, flag)):
                 return True, "risk_downgrade"
         adjustments = _extract_attr_or_key(layer, "adjustments")
         if isinstance(adjustments, (list, tuple, set)):
@@ -392,26 +461,20 @@ def detect_non_buy_or_downgraded(source: Any) -> tuple[bool, str | None]:
             raw_action = _extract_attr_or_key(layer, field)
             if not isinstance(raw_action, str):
                 continue
-            token = raw_action.strip().lower().replace("-", "_").replace(" ", "_")
-            if not token:
+            cleaned = raw_action.strip()
+            if not cleaned:
                 continue
+            token = cleaned.lower().replace("-", "_").replace(" ", "_")
             if token in _NON_BUY_ACTION_VALUES:
                 return True, f"non_buy_action:{token}"
+            if _classify_non_buy_text(cleaned):
+                return True, f"non_buy_action:{cleaned}"
 
     for layer in layers:
         advice = _extract_attr_or_key(layer, "operation_advice")
         if not isinstance(advice, str) or not advice.strip():
             continue
-        text = advice.strip()
-        if any(marker in text for marker in _HARD_NON_BUY_ADVICE_ZH):
-            return True, "non_buy_advice"
-        if _HARD_NON_BUY_ADVICE_EN_RE.search(text):
-            return True, "non_buy_advice"
-        has_buy_zh = any(marker in text for marker in _BUY_ADVICE_ZH)
-        has_buy_en = bool(_BUY_ADVICE_EN_RE.search(text))
-        if not has_buy_zh and any(marker in text for marker in _PASSIVE_ADVICE_ZH):
-            return True, "non_buy_advice"
-        if not has_buy_en and not has_buy_zh and _PASSIVE_ADVICE_EN_RE.search(text):
+        if _classify_non_buy_text(advice):
             return True, "non_buy_advice"
 
     return False, None
@@ -424,20 +487,14 @@ def validate_sniper_levels(
 ) -> dict[str, Any]:
     """对狙击点位做严格数值校验、多头倒挂拦截与护栏动作一致性校验。
 
-    多头倒挂判定：
-    - ``stop_loss >= ideal_buy``
-    - ``stop_loss >= secondary_buy``
-    - ``secondary_buy > ideal_buy``
-    - ``take_profit <= ideal_buy``
-    - ``take_profit <= secondary_buy``
-    - ``take_profit <= stop_loss``
+    所有大小比较均在原始未截断浮点上执行，避免四舍五入导致的精度反转或误判。
     """
     parsed: dict[str, float | None] = {}
     rejected_reasons: list[str] = []
 
     for key in _ALL_SNIPER_KEYS:
         raw_val = raw_levels.get(key)
-        price = parse_positive_price(raw_val)
+        price = parse_positive_price(raw_val, round_digits=None)
         parsed[key] = price
         if price is None and not is_placeholder_value(raw_val):
             rejected_reasons.append(f"invalid_price:{key}")
@@ -482,6 +539,8 @@ def validate_sniper_levels(
         "valid": (not inverted) and has_any,
         "inverted": inverted,
         "guardrail_blocked": guardrail_blocked,
+        "non_buy_or_downgraded": blocked,
+        "non_buy_reason": block_reason,
         "levels": parsed,
         "rejected_reasons": rejected_reasons,
     }

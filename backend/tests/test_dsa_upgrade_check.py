@@ -45,17 +45,11 @@ def _clone_doctor_tree(tmp_path: Path) -> Path:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(_ROOT / rel, dst)
 
-    baseline = json.loads(_BASELINE.read_text(encoding="utf-8"))
-    vendor_files = (
-        [entry["path"] for entry in baseline["unique_files"]]
-        + [entry["path"] for entry in baseline["modified_files"]]
-        + list(baseline["required_templates"])
+    shutil.copytree(
+        _ROOT / _VENDOR,
+        root / _VENDOR,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache"),
     )
-    for rel in sorted(set(vendor_files)):
-        src = _ROOT / _VENDOR / rel
-        dst = root / _VENDOR / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
     return root
 
 
@@ -80,6 +74,11 @@ def test_real_repo_passes_doctor_offline_without_network(monkeypatch: pytest.Mon
     assert base["expected_unique"] == 7
     assert base["modified_ok"] == 25
     assert base["expected_modified"] == 25
+    assert base["unmodified_ok"] == 459
+    assert base["expected_unmodified"] == 459
+    assert base["expected_total"] == 491
+    assert base["unexpected_files"] == []
+    assert base["invalid_hashes"] == []
 
 
 def test_doctor_never_echoes_secrets_or_webhook_tokens(
@@ -146,6 +145,40 @@ def test_vendor_baseline_detects_modified_drift_and_missing_unique(tmp_path: Pat
     assert "src/services/market_review_push.py" in base["missing_unique"]
     assert rc_base == 1
     assert rc_doc == 1
+
+
+def test_vendor_baseline_detects_extra_file_unmodified_drift_and_empty_hash(tmp_path: Path) -> None:
+    root = _clone_doctor_tree(tmp_path)
+
+    # 1) 清单外意外新增文件
+    extra = root / _VENDOR / "src/unregistered_extra.py"
+    extra.write_text("# rogue file\n", encoding="utf-8")
+
+    # 2) 篡改未修改上游文件（459 个之一）
+    unmodified = root / _VENDOR / "LICENSE"
+    unmodified.write_text(unmodified.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+
+    with _load_script() as mod:
+        base = mod.check_vendor_baseline(root)
+        rc = mod.main(["--baseline", "--root", str(root)])
+
+    assert base["ok"] is False
+    assert "src/unregistered_extra.py" in base["unexpected_files"]
+    assert "LICENSE" in base["drifted_unmodified"]
+    assert rc == 1
+
+    # 3) 基线条目 sha256_lf 为空或非法格式直接判 FAIL，禁止静默跳过
+    bad_baseline = root / "docs/dsa-vendor-patch-baseline.json"
+    data = json.loads(bad_baseline.read_text(encoding="utf-8"))
+    data["unique_files"][0]["sha256_lf"] = ""
+    data["modified_files"][0]["sha256_lf"] = "not-a-valid-sha256"
+    bad_baseline.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    with _load_script() as mod:
+        bad = mod.check_vendor_baseline(root)
+    assert bad["ok"] is False
+    assert data["unique_files"][0]["path"] in bad["invalid_hashes"]
+    assert data["modified_files"][0]["path"] in bad["invalid_hashes"]
 
 
 def test_templates_contract_detects_missing_template_and_dockerfile_copy(tmp_path: Path) -> None:

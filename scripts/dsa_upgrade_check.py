@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 FLOATING = {"latest", "main", "master", "head", "develop", "dev", "trunk"}
 
 _COMMIT_LINE = re.compile(r"Upstream commit:\s*`([^`]+)`")
@@ -84,6 +85,8 @@ _VENDOR_DIR = "vendor/daily_stock_analysis"
 _BASELINE_RELATIVE = "docs/dsa-vendor-patch-baseline.json"
 _EXPECTED_UNIQUE_COUNT = 7
 _EXPECTED_MODIFIED_COUNT = 25
+_IGNORED_VENDOR_DIRS = frozenset({"__pycache__", ".pytest_cache"})
+_IGNORED_VENDOR_SUFFIXES = (".pyc", ".pyo")
 _REQUIRED_TEMPLATES = (
     "templates/_macros.j2",
     "templates/report_brief.j2",
@@ -555,47 +558,67 @@ def check_templates(root: Path) -> dict[str, Any]:
     }
 
 
+def _list_vendor_disk_files(vendor_root: Path) -> list[str]:
+    """枚举 vendor 目录在盘上的全部文件（仅跳过 Python 运行期缓存）。"""
+    if not vendor_root.is_dir():
+        return []
+    found: list[str] = []
+    for path in sorted(vendor_root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(vendor_root).parts
+        if any(part in _IGNORED_VENDOR_DIRS for part in rel_parts):
+            continue
+        rel = path.relative_to(vendor_root).as_posix()
+        if rel.endswith(_IGNORED_VENDOR_SUFFIXES):
+            continue
+        found.append(rel)
+    return found
+
+
 def check_vendor_baseline(
     root: Path,
     *,
     baseline_path: Path | None = None,
 ) -> dict[str, Any]:
-    """离线校验钉死提交下 7 个本仓独有文件 + 25 处本地 vendor 补丁基线，检测缺失与漂移。"""
+    """离线校验钉死提交下 vendor 全树基线（7 独有 + 25 补丁 + 459 未改上游文件）。
+
+    强制规则：
+    - 任一条目 ``sha256_lf`` 为空或非 64 位小写十六进制即直接判 FAIL（绝不静默跳过）；
+    - 校验全树文件集合：清单外新增文件、任意文件缺失或哈希漂移（含非补丁上游文件）均判 FAIL。
+    """
     target_baseline = baseline_path or (root / _BASELINE_RELATIVE)
     errors: list[str] = []
+    empty_result: dict[str, Any] = {
+        "ok": False,
+        "baseline_file": str(target_baseline.name),
+        "upstream_commit": None,
+        "expected_total": 0,
+        "expected_unique": _EXPECTED_UNIQUE_COUNT,
+        "expected_modified": _EXPECTED_MODIFIED_COUNT,
+        "expected_unmodified": 0,
+        "unique_ok": 0,
+        "modified_ok": 0,
+        "unmodified_ok": 0,
+        "missing_unique": [],
+        "drifted_unique": [],
+        "missing_modified": [],
+        "drifted_modified": [],
+        "missing_unmodified": [],
+        "drifted_unmodified": [],
+        "unexpected_files": [],
+        "invalid_hashes": [],
+        "errors": [],
+    }
     if not target_baseline.is_file():
-        return {
-            "ok": False,
-            "baseline_file": str(target_baseline.name),
-            "upstream_commit": None,
-            "expected_unique": _EXPECTED_UNIQUE_COUNT,
-            "expected_modified": _EXPECTED_MODIFIED_COUNT,
-            "unique_ok": 0,
-            "modified_ok": 0,
-            "missing_unique": [],
-            "drifted_unique": [],
-            "missing_modified": [],
-            "drifted_modified": [],
-            "errors": [f"缺少 vendor 补丁基线清单 {_BASELINE_RELATIVE}"],
-        }
+        empty_result["errors"] = [f"缺少 vendor 补丁基线清单 {_BASELINE_RELATIVE}"]
+        return empty_result
 
     try:
         baseline = json.loads(target_baseline.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        return {
-            "ok": False,
-            "baseline_file": str(target_baseline.name),
-            "upstream_commit": None,
-            "expected_unique": _EXPECTED_UNIQUE_COUNT,
-            "expected_modified": _EXPECTED_MODIFIED_COUNT,
-            "unique_ok": 0,
-            "modified_ok": 0,
-            "missing_unique": [],
-            "drifted_unique": [],
-            "missing_modified": [],
-            "drifted_modified": [],
-            "errors": [f"vendor 补丁基线 JSON 解析失败：{exc}"],
-        }
+        empty_result["errors"] = [f"vendor 补丁基线 JSON 解析失败：{exc}"]
+        return empty_result
 
     upstream_commit = str(baseline.get("upstream_commit") or "").strip()
     if not SHA_RE.fullmatch(upstream_commit):
@@ -603,6 +626,12 @@ def check_vendor_baseline(
 
     unique_entries = baseline.get("unique_files") if isinstance(baseline.get("unique_files"), list) else []
     modified_entries = baseline.get("modified_files") if isinstance(baseline.get("modified_files"), list) else []
+    unmodified_raw = baseline.get("unmodified_files")
+    if not isinstance(unmodified_raw, dict):
+        errors.append("基线缺少 unmodified_files 全树哈希映射，无法执行非补丁上游文件防漂移校验")
+        unmodified_map: dict[str, Any] = {}
+    else:
+        unmodified_map = unmodified_raw
 
     if len(unique_entries) != _EXPECTED_UNIQUE_COUNT:
         errors.append(f"基线独有文件数应为 {_EXPECTED_UNIQUE_COUNT}，实际 {len(unique_entries)}")
@@ -612,52 +641,99 @@ def check_vendor_baseline(
     vendor_root = root / _VENDOR_DIR
     missing_unique: list[str] = []
     drifted_unique: list[str] = []
-    unique_ok = 0
-    for entry in unique_entries:
-        rel = str(entry.get("path") or "").strip()
-        expected_sha = str(entry.get("sha256_lf") or "").strip().lower()
-        fpath = vendor_root / rel
-        if not rel or not fpath.is_file():
-            missing_unique.append(rel)
-            errors.append(f"缺失本仓独有 vendor 文件：{_VENDOR_DIR}/{rel}")
-            continue
-        actual_sha = _file_sha256_lf(fpath)
-        if expected_sha and actual_sha != expected_sha:
-            drifted_unique.append(rel)
-            errors.append(f"本仓独有 vendor 文件发生漂移：{_VENDOR_DIR}/{rel}")
-            continue
-        unique_ok += 1
-
     missing_modified: list[str] = []
     drifted_modified: list[str] = []
+    missing_unmodified: list[str] = []
+    drifted_unmodified: list[str] = []
+    invalid_hashes: list[str] = []
+    seen_paths: set[str] = set()
+
+    def _check_entry(
+        rel: str,
+        raw_sha: Any,
+        *,
+        label: str,
+        missing_bucket: list[str],
+        drifted_bucket: list[str],
+    ) -> bool:
+        if not rel:
+            invalid_hashes.append(f"{label}:<empty_path>")
+            errors.append(f"基线存在空路径条目（{label}）")
+            return False
+        if rel in seen_paths:
+            errors.append(f"基线存在重复路径条目：{_VENDOR_DIR}/{rel}")
+            return False
+        seen_paths.add(rel)
+        expected_sha = str(raw_sha or "").strip().lower() if isinstance(raw_sha, str) else ""
+        if not expected_sha or not SHA256_RE.fullmatch(expected_sha):
+            invalid_hashes.append(rel)
+            errors.append(f"基线条目 sha256_lf 缺失或格式非法：{_VENDOR_DIR}/{rel}")
+            return False
+        fpath = vendor_root / rel
+        if not fpath.is_file():
+            missing_bucket.append(rel)
+            errors.append(f"缺失{label} vendor 文件：{_VENDOR_DIR}/{rel}")
+            return False
+        actual_sha = _file_sha256_lf(fpath)
+        if actual_sha != expected_sha:
+            drifted_bucket.append(rel)
+            errors.append(f"{label} vendor 文件发生漂移：{_VENDOR_DIR}/{rel}")
+            return False
+        return True
+
+    unique_ok = 0
+    for entry in unique_entries:
+        rel = str(entry.get("path") or "").strip() if isinstance(entry, dict) else ""
+        raw_sha = entry.get("sha256_lf") if isinstance(entry, dict) else None
+        if _check_entry(rel, raw_sha, label="本仓独有", missing_bucket=missing_unique, drifted_bucket=drifted_unique):
+            unique_ok += 1
+
     modified_ok = 0
     for entry in modified_entries:
-        rel = str(entry.get("path") or "").strip()
-        expected_sha = str(entry.get("sha256_lf") or "").strip().lower()
-        fpath = vendor_root / rel
-        if not rel or not fpath.is_file():
-            missing_modified.append(rel)
-            errors.append(f"缺失本地补丁 vendor 文件：{_VENDOR_DIR}/{rel}")
-            continue
-        actual_sha = _file_sha256_lf(fpath)
-        if expected_sha and actual_sha != expected_sha:
-            drifted_modified.append(rel)
-            errors.append(f"本地补丁 vendor 文件发生漂移：{_VENDOR_DIR}/{rel}")
-            continue
-        modified_ok += 1
+        rel = str(entry.get("path") or "").strip() if isinstance(entry, dict) else ""
+        raw_sha = entry.get("sha256_lf") if isinstance(entry, dict) else None
+        if _check_entry(rel, raw_sha, label="本地补丁", missing_bucket=missing_modified, drifted_bucket=drifted_modified):
+            modified_ok += 1
+
+    unmodified_ok = 0
+    for rel_key, raw_sha in sorted(unmodified_map.items()):
+        rel = str(rel_key or "").strip()
+        if _check_entry(rel, raw_sha, label="未改上游", missing_bucket=missing_unmodified, drifted_bucket=drifted_unmodified):
+            unmodified_ok += 1
+
+    expected_total_decl = baseline.get("expected_total_files")
+    expected_total = len(unique_entries) + len(modified_entries) + len(unmodified_map)
+    if expected_total_decl is not None and (
+        isinstance(expected_total_decl, bool) or expected_total_decl != expected_total
+    ):
+        errors.append(
+            f"基线 expected_total_files ({expected_total_decl}) 与条目总数 ({expected_total}) 不一致"
+        )
+
+    disk_files = _list_vendor_disk_files(vendor_root)
+    unexpected_files = [rel for rel in disk_files if rel not in seen_paths]
+    for rel in unexpected_files:
+        errors.append(f"检测到基线外未登记 vendor 文件：{_VENDOR_DIR}/{rel}")
 
     return {
         "ok": not errors,
         "baseline_file": _BASELINE_RELATIVE,
         "upstream_commit": upstream_commit,
+        "expected_total": expected_total,
         "expected_unique": len(unique_entries),
         "expected_modified": len(modified_entries),
+        "expected_unmodified": len(unmodified_map),
         "unique_ok": unique_ok,
         "modified_ok": modified_ok,
+        "unmodified_ok": unmodified_ok,
         "missing_unique": missing_unique,
         "drifted_unique": drifted_unique,
         "missing_modified": missing_modified,
         "drifted_modified": drifted_modified,
+        "missing_unmodified": missing_unmodified,
+        "drifted_unmodified": drifted_unmodified,
+        "unexpected_files": unexpected_files,
+        "invalid_hashes": invalid_hashes,
         "errors": errors,
     }
 
@@ -794,7 +870,9 @@ def _print_doctor_human(result: dict[str, Any]) -> None:
     print(
         f"  - Vendor Baseline: ok={base_info['ok']} "
         f"(unique={base_info['unique_ok']}/{base_info['expected_unique']}, "
-        f"modified={base_info['modified_ok']}/{base_info['expected_modified']})"
+        f"modified={base_info['modified_ok']}/{base_info['expected_modified']}, "
+        f"unmodified={base_info['unmodified_ok']}/{base_info['expected_unmodified']}, "
+        f"unexpected={len(base_info['unexpected_files'])})"
     )
     print(
         f"  - Bridge Boundary: ok={checks['bridge_boundary']['ok']} "
@@ -846,8 +924,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         elif ok:
             print(
-                f"OK vendor 基线一致（unique={baseline_result['unique_ok']}/{baseline_result['expected_unique']}, "
+                f"OK vendor 全树基线一致（unique={baseline_result['unique_ok']}/{baseline_result['expected_unique']}, "
                 f"modified={baseline_result['modified_ok']}/{baseline_result['expected_modified']}, "
+                f"unmodified={baseline_result['unmodified_ok']}/{baseline_result['expected_unmodified']}, "
+                f"unexpected={len(baseline_result['unexpected_files'])}, "
                 f"templates={len(templates_result['present'])}/{templates_result['required_count']}）"
             )
         else:

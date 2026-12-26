@@ -138,11 +138,11 @@ python3 scripts/dsa_upgrade_check.py --doctor --json
 1. Python 版本与核心/可选依赖本地存在性检查；
 2. 目录结构与 `.env` / 环境变量的脱敏存在性检查（敏感键一律显示为 `configured(redacted,len=...)` 或 `unset`）；
 3. `vendor/daily_stock_analysis/templates/` 完整性检查（`_macros.j2`、`report_brief.j2`、`report_markdown.j2`、`report_wechat.j2`）及 `Dockerfile.tsp` 模板打包覆盖检查；
-4. 当前钉 `ce364e457aab288863a5707e7b3df79786ad07f2` 下的 **7 个本仓独有文件 + 25 处本地补丁基线**（[`docs/dsa-vendor-patch-baseline.json`](./dsa-vendor-patch-baseline.json)）离线 SHA-256 防漂移校验（也可单独运行 `python3 scripts/dsa_upgrade_check.py --baseline`）。
+4. 当前钉 `ce364e457aab288863a5707e7b3df79786ad07f2` 下的 **全树 491 文件基线（7 个本仓独有文件 + 25 处本地补丁 + 459 个未改上游文件）**（[`docs/dsa-vendor-patch-baseline.json`](./dsa-vendor-patch-baseline.json)）离线 SHA-256 防漂移与越界新增文件校验（任一条目 `sha256_lf` 为空/格式非法、文件缺失、非补丁上游文件被篡改或目录内出现清单外新增文件均直接判 FAIL；也可单独运行 `python3 scripts/dsa_upgrade_check.py --baseline`）。
 
-### 当前冻结基线：7 个本仓独有文件 + 25 处本地补丁清点
+### 当前冻结基线：全树 491 文件（7 个本仓独有 + 25 处本地补丁 + 459 个未改上游）
 
-以下清单由 `docs/dsa-vendor-patch-baseline.json` 机器锁定，作为未来升至 `v3.38.0+` 前阶段一剥离补丁的权威依据：
+以下清单由 `docs/dsa-vendor-patch-baseline.json` 机器锁定（含全部 491 个文件的 LF-normalized SHA-256），作为未来升至 `v3.38.0+` 前阶段一剥离补丁与日常防越界修改的权威依据：
 
 - **7 个本仓独有文件**：`Dockerfile.tsp`、`VENDOR.md`、`src/core/market_review_daily_cap.py`、`src/services/dashboard_history.py`、`src/services/market_review_push.py`、`tests/test_dashboard_history.py`、`tests/test_watchlist_remove.py`。
 - **25 处本地修改的上游文件**：`api/v1/endpoints/history.py`、`api/v1/endpoints/stocks.py`、`api/v1/schemas/history.py`、`data_provider/akshare_fetcher.py`、`docs/etf-rotation.md`、`main.py`、`requirements.txt`、`src/config.py`、`src/core/config_manager.py`、`src/core/config_registry.py`、`src/core/etf_rotation.py`、`src/core/market_review.py`、`src/notification.py`、`src/notification_sender/dingtalk_sender.py`、`src/services/backtest_service.py`、`src/services/daily_market_context.py`、`src/services/etf_rotation_service.py`、`src/services/history_service.py`、`src/services/run_diagnostics.py`、`src/services/run_flow.py`、`src/services/screening/config.py`、`src/services/screening/industry.py`、`src/services/screening/pipeline.py`、`src/services/screening/risk.py`、`src/storage.py`。

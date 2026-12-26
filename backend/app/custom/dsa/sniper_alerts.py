@@ -19,7 +19,6 @@ from typing import Any
 from app.custom.dsa.analysis_bridge import (
     is_positive_finite,
     parse_positive_price,
-    validate_positive_finite,
     validate_sniper_levels,
 )
 from app.market_time import CN_TZ
@@ -84,13 +83,21 @@ def alerts_enabled() -> bool:
         return False
 
 
+_BUY_KINDS = frozenset({"buy", "secondary_buy"})
+
+
 def register(
     payload: dict,
     *,
     now: datetime | None = None,
     path: Path | None = None,
 ) -> dict:
-    """用一份分析替换这只股票的线。没有有效价位或存在倒挂时保留原来的线。"""
+    """用一份分析替换这只股票的线。
+
+    - 存在倒挂时拒收并保留原来的线；
+    - 因风控/非买入动作抑制导致无新有效线时，清除该标的原有残留的买入线（``buy`` / ``secondary_buy``）；
+    - 普通空价位（无风控降档）时保留原来的线。
+    """
     moment = _local(now)
     symbol = canonical_symbol(str(payload.get("symbol") or ""))
     if not symbol:
@@ -111,10 +118,41 @@ def register(
                 "rejected_reasons": rejected_reasons,
             }
         if not fresh:
-            kept = _active(state.get("lines") or [], moment)
+            active_all = _active(state.get("lines") or [], moment)
+            if validation.get("guardrail_blocked") or validation.get("non_buy_or_downgraded"):
+                had_stale_buy = any(
+                    row.get("symbol") == symbol and row.get("kind") in _BUY_KINDS
+                    for row in active_all
+                )
+                if not rejected_reasons and validation.get("non_buy_reason"):
+                    rejected_reasons.append(f"guardrail_cleared_buy:{validation['non_buy_reason']}")
+                if had_stale_buy:
+                    cleaned = [
+                        row
+                        for row in active_all
+                        if not (row.get("symbol") == symbol and row.get("kind") in _BUY_KINDS)
+                    ]
+                    fired = {
+                        key: value
+                        for key, value in (state.get("fired") or {}).items()
+                        if str(key) not in {f"{symbol}:buy", f"{symbol}:secondary_buy"}
+                    }
+                    _write(target, {"version": 1, "lines": _trim(cleaned, moment), "fired": fired})
+                    remaining_for_symbol = [row for row in cleaned if row.get("symbol") == symbol]
+                    if not remaining_for_symbol:
+                        _previous.pop(symbol, None)
+                        _previous_day.pop(symbol, None)
+                    return {
+                        "symbol": symbol,
+                        "lines": remaining_for_symbol,
+                        "replaced": True,
+                        "cleared_buy_lines": True,
+                        "rejected": True,
+                        "rejected_reasons": rejected_reasons,
+                    }
             return {
                 "symbol": symbol,
-                "lines": [row for row in kept if row["symbol"] == symbol],
+                "lines": [row for row in active_all if row["symbol"] == symbol],
                 "replaced": False,
                 "rejected": bool(rejected_reasons),
                 "rejected_reasons": rejected_reasons,

@@ -5,10 +5,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import pytest
 
 from app.custom.dsa import analysis_bridge as bridge
 from app.custom.dsa import sniper_alerts as sniper
+from app.custom.dsa.routes import SniperLineRequest, build_router
 
 CN = timezone(timedelta(hours=8))
 NOW = datetime(2026, 12, 26, 10, 30, tzinfo=CN)
@@ -36,7 +39,16 @@ NOW = datetime(2026, 12, 26, 10, 30, tzinfo=CN)
         "False",
         "0",
         "-10.5",
+        " - 5",
+        "−5",
+        "－ 10.5",
+        "– 8",
         "止损：-10元",
+        "止损：- 10元",
+        "1_000",
+        "3.2万",
+        "1.5亿",
+        "12.5.6",
         "5%",
         "-3.5%",
         "1e309",
@@ -57,7 +69,7 @@ def test_parse_positive_price_rejects_invalid_values(bad_value) -> None:
     "raw,expected",
     [
         (100, 100.0),
-        (12.34567, 12.3457),
+        (12.34567, 12.34567),
         ("1800", 1800.0),
         ("1,800.50元", 1800.5),
         ("理想买入点：1800元", 1800.0),
@@ -67,6 +79,24 @@ def test_parse_positive_price_rejects_invalid_values(bad_value) -> None:
 )
 def test_parse_positive_price_accepts_valid_inputs(raw, expected: float) -> None:
     assert bridge.parse_positive_price(raw) == expected
+
+
+def test_validate_sniper_levels_compares_unrounded_floats() -> None:
+    # 10.00002 > 10.00001 在原始浮点上合法，不得因先 round(4) 被误判为 10.0 >= 10.0
+    ok = bridge.validate_sniper_levels({"ideal_buy": 10.00002, "stop_loss": 10.00001})
+    assert ok["inverted"] is False
+    assert ok["valid"] is True
+    assert ok["levels"]["ideal_buy"] == 10.00002
+    assert ok["levels"]["stop_loss"] == 10.00001
+
+    # 10.00002 > 10.00001 作为 secondary_buy > ideal_buy 必须判倒挂，不得因 round(4) 放行
+    inv = bridge.validate_sniper_levels({"ideal_buy": 10.00001, "secondary_buy": 10.00002})
+    assert inv["inverted"] is True
+    assert "inverted:secondary_buy>ideal_buy" in inv["rejected_reasons"]
+
+
+def test_sniper_alerts_has_no_unused_validate_positive_finite_import() -> None:
+    assert not hasattr(sniper, "validate_positive_finite")
 
 
 @pytest.mark.parametrize(
@@ -215,12 +245,31 @@ def test_bool_and_nonfinite_payload_fields_are_rejected_with_traceable_reasons(t
         {"decision_type": "wait"},
         {"action": "avoid"},
         {"action": "sell"},
+        {"action": "卖出"},
+        {"action": "观望"},
+        {"action": "空仓"},
+        {"decision_type": "减仓"},
+        {"decision_type": "减持"},
+        {"decision_type": "离场"},
         {"operation_advice": "大盘退潮，观望为主"},
+        {"operation_advice": "空仓等待右侧信号"},
+        {"operation_advice": "逢高减持"},
+        {"operation_advice": "建议离场"},
         {"operation_advice": "暂不买入，等待企稳"},
+        {"operation_advice": "不建议此时盲目买入"},
+        {"operation_advice": "不宜高位追涨买入"},
+        {"operation_advice": "勿轻率买入"},
         {"operation_advice": "Do not buy on rebound"},
         {"risk_veto": {"veto": True, "reason": "高位乖离过大"}},
+        {"risk_veto": {"veto": "true", "reason": "字符串 true"}},
+        {"risk_veto": {"veto": " 1 ", "reason": "字符串 1"}},
+        {"risk_veto": {"veto": "YES", "reason": "字符串 yes"}},
+        {"risk_veto": "true"},
         {"trigger": "risk_downgrade"},
         {"guardrail_downgraded": True},
+        {"guardrail_downgraded": "true"},
+        {"risk_downgraded": "1"},
+        {"buy_softened": "yes"},
         {"dashboard": {"daily_market_context_guardrail": {"adjustments": ["daily_market_context_buy_softened"]}}},
     ],
 )
@@ -319,3 +368,197 @@ def test_evaluate_ignores_bool_and_nonfinite_prices_and_levels() -> None:
     assert triggers == []
     assert prev["600519.SH"] == 99.0
     assert fired == {}
+
+
+def test_false_string_veto_and_flags_do_not_suppress_legit_buy() -> None:
+    legit = SimpleNamespace(
+        success=True,
+        code="600519",
+        name="贵州茅台",
+        risk_veto={"veto": "false", "reason": None},
+        guardrail_downgraded="0",
+        buy_softened="no",
+        get_sniper_points=lambda: {"ideal_buy": 100.0, "stop_loss": 90.0, "take_profit": 120.0},
+    )
+    payload = bridge.sniper_payload(legit, query_id="q-false-flag", history_id=14)
+    assert payload is not None
+    assert payload["ideal_buy"] == 100.0
+
+
+# ── P2-1：风控/非买入抑制导致新线为空时清理残留旧买入告警线 ──
+
+
+@pytest.mark.parametrize(
+    "followup_payload",
+    [
+        {"operation_advice": "卖出", "ideal_buy": 10.0, "stop_loss": None, "take_profit": None},
+        {"operation_advice": "建议离场", "ideal_buy": None, "stop_loss": None, "take_profit": None},
+        {"action": "空仓", "ideal_buy": 10.0, "secondary_buy": 9.5},
+        {"risk_veto": {"veto": "true", "reason": "跌破支撑"}},
+    ],
+)
+def test_guardrail_non_buy_clears_stale_buy_lines_when_no_new_lines_survive(
+    tmp_path: Path, followup_payload: dict
+) -> None:
+    path = tmp_path / "lines.json"
+    seed = {
+        "symbol": "000001",
+        "name": "平安银行",
+        "analysis_id": "seed-buy",
+        "analyzed_at": NOW.isoformat(timespec="seconds"),
+        "ideal_buy": 10.0,
+        "secondary_buy": 9.5,
+        "stop_loss": 9.0,
+        "take_profit": 12.0,
+    }
+    first = sniper.register(seed, now=NOW, path=path)
+    assert first["replaced"] is True
+    assert {r["kind"] for r in sniper.chart_levels("000001.SZ", now=NOW, path=path)} == {
+        "buy",
+        "secondary_buy",
+        "stop",
+        "target",
+    }
+
+    after = sniper.register(
+        {
+            "symbol": "000001",
+            "name": "平安银行",
+            "analysis_id": "sell-update",
+            "analyzed_at": NOW.isoformat(timespec="seconds"),
+            **followup_payload,
+        },
+        now=NOW,
+        path=path,
+    )
+    assert after["replaced"] is True
+    assert after.get("cleared_buy_lines") is True
+    assert after["rejected"] is True
+    remaining_kinds = {r["kind"] for r in sniper.chart_levels("000001.SZ", now=NOW, path=path)}
+    assert "buy" not in remaining_kinds
+    assert "secondary_buy" not in remaining_kinds
+    assert remaining_kinds == {"stop", "target"}
+
+
+# ── P1-1 & P1-2：FastAPI 路由级 POST /api/dsa/sniper-lines 集成与对抗测试 ──
+
+
+def _route_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, Path]:
+    path = tmp_path / "route_lines.json"
+    monkeypatch.setattr(sniper, "lines_path", lambda: path)
+    app = FastAPI()
+    app.include_router(build_router())
+    return TestClient(app), path
+
+
+def test_route_sniper_lines_persists_secondary_buy_and_rejects_inversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, path = _route_client(tmp_path, monkeypatch)
+    fresh_ts = datetime.now(CN).isoformat(timespec="seconds")
+
+    # 1) 正常登记含 secondary_buy
+    ok_resp = client.post(
+        "/api/dsa/sniper-lines",
+        json={
+            "symbol": "600519",
+            "name": "贵州茅台",
+            "analysis_id": "r1",
+            "analyzed_at": fresh_ts,
+            "ideal_buy": 100.0,
+            "secondary_buy": 95.0,
+            "stop_loss": 90.0,
+            "take_profit": 120.0,
+        },
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["replaced"] is True
+    assert {row["kind"]: row["price"] for row in body["lines"]} == {
+        "buy": 100.0,
+        "secondary_buy": 95.0,
+        "stop": 90.0,
+        "target": 120.0,
+    }
+
+    # 2) secondary_buy=13 与 take_profit=12 倒挂拦截（不得被 Pydantic 静默丢弃 secondary_buy！）
+    inv_resp = client.post(
+        "/api/dsa/sniper-lines",
+        json={
+            "symbol": "600519",
+            "name": "贵州茅台",
+            "analysis_id": "r2",
+            "analyzed_at": fresh_ts,
+            "secondary_buy": 13.0,
+            "take_profit": 12.0,
+        },
+    )
+    assert inv_resp.status_code == 200
+    inv_body = inv_resp.json()
+    assert inv_body["replaced"] is False
+    assert inv_body["rejected"] is True
+    assert "inverted:take_profit<=secondary_buy" in inv_body["rejected_reasons"]
+
+    # 3) 风控元数据透传：卖出建议清除旧 buy / secondary_buy
+    guard_resp = client.post(
+        "/api/dsa/sniper-lines",
+        json={
+            "symbol": "600519",
+            "name": "贵州茅台",
+            "analysis_id": "r3",
+            "analyzed_at": fresh_ts,
+            "ideal_buy": 100.0,
+            "operation_advice": "卖出",
+            "risk_veto": {"veto": "true", "reason": "跌破关键位"},
+        },
+    )
+    assert guard_resp.status_code == 200
+    guard_body = guard_resp.json()
+    assert guard_body["replaced"] is True
+    assert guard_body.get("cleared_buy_lines") is True
+    kept = {row["kind"] for row in sniper.chart_levels("600519.SH", path=path)}
+    assert "buy" not in kept and "secondary_buy" not in kept
+
+
+@pytest.mark.parametrize(
+    "raw_json",
+    [
+        '{"symbol": "000005", "ideal_buy": true}',
+        '{"symbol": "000005", "ideal_buy": false}',
+        '{"symbol": "000005", "stop_loss": true}',
+        '{"symbol": "000005", "ideal_buy": true, "stop_loss": 9}',
+        '{"symbol": "000005", "secondary_buy": true}',
+        '{"symbol": "000005", "take_profit": false}',
+        '{"symbol": "000005", "ideal_buy": NaN}',
+        '{"symbol": "000005", "stop_loss": Infinity}',
+        '{"symbol": "000005", "take_profit": -Infinity}',
+        '{"symbol": "000005", "ideal_buy": "NaN"}',
+        '{"symbol": "000005", "ideal_buy": "Inf"}',
+        '{"symbol": "000005", "ideal_buy": -5}',
+        '{"symbol": "000005", "ideal_buy": 0}',
+        '{"symbol": "000005", "ideal_buy": " - 5"}',
+        '{"symbol": "000005", "ideal_buy": "\\u22125"}',
+        '{"symbol": "000005", "levels": {"ideal_buy": true}}',
+    ],
+)
+def test_route_sniper_lines_rejects_bool_nonfinite_and_nonpositive_at_http_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_json: str
+) -> None:
+    client, path = _route_client(tmp_path, monkeypatch)
+    resp = client.post(
+        "/api/dsa/sniper-lines",
+        content=raw_json.encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 422, f"expected 422 for {raw_json}, got {resp.status_code}: {resp.text}"
+    assert sniper.chart_levels("000005.SZ", path=path) == []
+
+
+@pytest.mark.parametrize("bad_val", [True, False, float("nan"), float("inf"), float("-inf"), 0, -1.5, "NaN", "Inf"])
+def test_sniper_line_request_model_rejects_bool_and_nonfinite_before_coercion(bad_val) -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        SniperLineRequest.model_validate({"symbol": "000005", "ideal_buy": bad_val})
+    with pytest.raises(ValidationError):
+        SniperLineRequest.model_validate({"symbol": "000005", "stop_loss": bad_val})

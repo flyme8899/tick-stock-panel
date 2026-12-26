@@ -1,10 +1,15 @@
 """TSP-facing routes. The browser never talks to the DSA process directly."""
 from __future__ import annotations
 
+import json
+import math
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.custom.dsa.analysis_bridge import is_placeholder_value, parse_positive_price
 from app.custom.dsa.catalog import catalog_payload
 from app.custom.dsa.commands import CommandError, execute
 from app.custom.dsa.jobs import run_etf_rotation
@@ -27,14 +32,73 @@ class BotCommandRequest(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
 
 
+def _validate_optional_sniper_price(value: Any, field_name: str) -> float | None:
+    """在 Pydantic 隐式类型转换前显式拒收 bool、NaN、±Inf、非正数及非法文本。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must not be bool")
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"{field_name} must be finite") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"{field_name} must be finite")
+        if number <= 0:
+            raise ValueError(f"{field_name} must be > 0")
+        return number
+    if isinstance(value, str):
+        if is_placeholder_value(value):
+            return None
+        parsed = parse_positive_price(value, round_digits=None)
+        if parsed is None:
+            raise ValueError(f"{field_name} must be a positive finite price")
+        return parsed
+    raise ValueError(f"{field_name} must be a positive finite price")
+
+
 class SniperLineRequest(BaseModel):
     symbol: str = Field(min_length=1, max_length=32)
     name: str = ""
     analysis_id: str = ""
     analyzed_at: str = ""
     ideal_buy: float | None = None
+    secondary_buy: float | None = None
     stop_loss: float | None = None
     take_profit: float | None = None
+    levels: dict[str, Any] | None = None
+    operation_advice: str | None = None
+    action: str | None = None
+    decision_type: str | None = None
+    risk_veto: dict[str, Any] | bool | str | None = None
+    trigger: str | None = None
+    risk_downgraded: bool | str | None = None
+    guardrail_downgraded: bool | str | None = None
+    buy_softened: bool | str | None = None
+    adjustments: list[str] | None = None
+    risk_control: dict[str, Any] | None = None
+    guardrail: dict[str, Any] | None = None
+    daily_market_context_guardrail: dict[str, Any] | None = None
+    dashboard: dict[str, Any] | None = None
+
+    @field_validator("ideal_buy", "secondary_buy", "stop_loss", "take_profit", mode="before")
+    @classmethod
+    def _reject_bool_and_nonfinite_prices(cls, value: Any, info: Any) -> float | None:
+        return _validate_optional_sniper_price(value, str(info.field_name or "price"))
+
+    @field_validator("levels", mode="before")
+    @classmethod
+    def _validate_nested_levels(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("levels must be a mapping")
+        cleaned = dict(value)
+        for key in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit"):
+            if key in cleaned:
+                cleaned[key] = _validate_optional_sniper_price(cleaned[key], f"levels.{key}")
+        return cleaned
 
 
 class ScheduleRequest(BaseModel):
@@ -136,6 +200,10 @@ def _reject_unlisted_upstream_write(path: str, method: str) -> None:
     )
 
 
+def _reject_json_nonfinite_constant(token: str) -> None:
+    raise ValueError(f"非有限 JSON 常量不被允许：{token}")
+
+
 def build_router() -> APIRouter:
     router = APIRouter(prefix="/api/dsa", tags=["dsa"])
     @router.get("/status")
@@ -177,9 +245,31 @@ def build_router() -> APIRouter:
         return load_context_cached(symbol, repo=repo)
 
     @router.post("/sniper-lines")
-    def sniper_lines(body: SniperLineRequest) -> dict:
+    async def sniper_lines(request: Request) -> dict:
         from app.custom.dsa.sniper_alerts import register
 
+        raw_bytes = await request.body()
+        try:
+            raw_data = json.loads(
+                raw_bytes.decode("utf-8"),
+                parse_constant=_reject_json_nonfinite_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"无效请求体：{exc}") from exc
+        if not isinstance(raw_data, dict):
+            raise HTTPException(status_code=422, detail="请求体必须是 JSON 对象")
+        try:
+            body = SniperLineRequest.model_validate(raw_data)
+        except ValidationError as exc:
+            errors = [
+                {
+                    "loc": list(err.get("loc", ())),
+                    "msg": str(err.get("msg", "")),
+                    "type": str(err.get("type", "")),
+                }
+                for err in exc.errors(include_url=False, include_context=False, include_input=False)
+            ]
+            raise HTTPException(status_code=422, detail=errors) from exc
         try:
             return register(body.model_dump())
         except ValueError as exc:

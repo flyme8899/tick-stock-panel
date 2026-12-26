@@ -178,6 +178,8 @@ EVAL_START_KEYS: tuple[str, ...] = (
     "first_forward_date",
     "eval_start",
 )
+_EVAL_SLASH_DATE_RE = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$")
+_EVAL_COMPACT_DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 
 # ===== 样本门槛（A4）=====
 MIN_SAMPLE_FOR_PERCENT: int = 30
@@ -533,6 +535,19 @@ def resolve_same_bar_exit(
     sl = _positive_finite_or_none(stop_loss)
     tp = _positive_finite_or_none(take_profit)
 
+    if lo is not None and h is not None and lo > h:
+        return {
+            "triggered": False,
+            "first_hit": SAME_BAR_EXIT_INVALID,
+            "same_bar_both_hit": False,
+            "ambiguous": False,
+            "assumed_exit": None,
+            "exit_price": None,
+            "exit_reason": "malformed_bar_low_gt_high",
+            "resolved_by": "invalid_bar",
+            "invalid_bar": True,
+        }
+
     if sl is not None and tp is not None and sl >= tp:
         return {
             "triggered": False,
@@ -543,6 +558,7 @@ def resolve_same_bar_exit(
             "exit_price": None,
             "exit_reason": "inverted_targets",
             "resolved_by": "invalid_targets",
+            "invalid_bar": False,
         }
 
     stop_hit = lo is not None and sl is not None and lo <= sl
@@ -560,6 +576,7 @@ def resolve_same_bar_exit(
                 "exit_price": round(o, 4),
                 "exit_reason": SAME_BAR_EXIT_STOP_LOSS,
                 "resolved_by": "open_gap_stop_loss",
+                "invalid_bar": False,
             }
         if o is not None and o >= tp:
             return {
@@ -571,6 +588,7 @@ def resolve_same_bar_exit(
                 "exit_price": round(tp, 4),
                 "exit_reason": SAME_BAR_EXIT_TAKE_PROFIT,
                 "resolved_by": "open_gap_take_profit",
+                "invalid_bar": False,
             }
         if ambiguous_policy == AMBIGUOUS_POLICY_TAKE_PROFIT_FIRST:
             assumed = SAME_BAR_EXIT_TAKE_PROFIT
@@ -589,6 +607,7 @@ def resolve_same_bar_exit(
             "exit_price": round(exit_price, 4),
             "exit_reason": exit_reason,
             "resolved_by": "open_missing_default" if o is None else "conservative_default",
+            "invalid_bar": False,
         }
 
     if stop_hit:
@@ -603,6 +622,7 @@ def resolve_same_bar_exit(
             "exit_price": round(fill, 4),
             "exit_reason": SAME_BAR_EXIT_STOP_LOSS,
             "resolved_by": "single_hit_stop_loss",
+            "invalid_bar": False,
         }
 
     if tp_hit:
@@ -616,6 +636,7 @@ def resolve_same_bar_exit(
             "exit_price": round(tp, 4),
             "exit_reason": SAME_BAR_EXIT_TAKE_PROFIT,
             "resolved_by": "single_hit_take_profit",
+            "invalid_bar": False,
         }
 
     return {
@@ -627,7 +648,48 @@ def resolve_same_bar_exit(
         "exit_price": None,
         "exit_reason": "none",
         "resolved_by": "no_hit",
+        "invalid_bar": False,
     }
+
+
+def _classify_eval_date(value: object) -> tuple[str, date | None]:
+    """区分缺失（missing）、有效日期（ok）与不可解析非空值（unparseable）。
+
+    安全兼容 ``YYYY-MM-DD``、ISO-8601、``YYYY/MM/DD`` 与 8 位 ``YYYYMMDD``；
+    其余非空异常值显式返回 ``unparseable``，绝不静默归入 ``missing``。
+    """
+    if value is None:
+        return "missing", None
+    if isinstance(value, str) and not value.strip():
+        return "missing", None
+    if isinstance(value, bool):
+        return "unparseable", None
+    parsed_ts = normalize_ts(value)
+    if parsed_ts is not None:
+        return "ok", parsed_ts.date()
+    if isinstance(value, str):
+        text = value.strip()
+        slash = _EVAL_SLASH_DATE_RE.fullmatch(text)
+        if slash:
+            y, m, d = int(slash.group(1)), int(slash.group(2)), int(slash.group(3))
+            try:
+                if slash.group(4) is not None:
+                    hh, mm = int(slash.group(4)), int(slash.group(5))
+                    ss = int(slash.group(6) or 0)
+                    dt = datetime(y, m, d, hh, mm, ss, tzinfo=ASIA_SHANGHAI)
+                    return "ok", dt.date()
+                return "ok", date(y, m, d)
+            except ValueError:
+                return "unparseable", None
+        compact = _EVAL_COMPACT_DATE_RE.fullmatch(text)
+        if compact:
+            y, m, d = int(compact.group(1)), int(compact.group(2)), int(compact.group(3))
+            if 1990 <= y <= 2100:
+                try:
+                    return "ok", date(y, m, d)
+                except ValueError:
+                    return "unparseable", None
+    return "unparseable", None
 
 
 def validate_eval_start(
@@ -635,40 +697,59 @@ def validate_eval_start(
     signal_generated_at: object,
     eval_start_date: object,
 ) -> dict[str, Any]:
-    """校验评估窗口起点必须严格晚于信号生成日（Asia/Shanghai 日历日）。"""
-    signal_ts = normalize_ts(signal_generated_at)
-    eval_ts = normalize_ts(eval_start_date)
-    signal_day = signal_ts.date().isoformat() if signal_ts is not None else None
-    eval_day = eval_ts.date().isoformat() if eval_ts is not None else None
-    if signal_ts is None or eval_ts is None:
+    """校验评估窗口起点必须严格晚于信号生成日（Asia/Shanghai 日历日）。
+
+    仅在真实缺值（``None`` / 空串）时返回 ``missing_date``；
+    对非空不可解析日期（乱码、非法月日、``bool``、``NaN`` 等）显式标记 ``unparseable_date``。
+    """
+    sig_state, sig_day = _classify_eval_date(signal_generated_at)
+    eval_state, eval_day = _classify_eval_date(eval_start_date)
+    signal_iso = sig_day.isoformat() if sig_day is not None else None
+    eval_iso = eval_day.isoformat() if eval_day is not None else None
+
+    if sig_state == "unparseable" or eval_state == "unparseable":
+        return {
+            "valid": False,
+            "lookahead_leak": False,
+            "unparseable": True,
+            "signal_date": signal_iso,
+            "eval_start_date": eval_iso,
+            "reason": "unparseable_date",
+        }
+    if sig_state == "missing" or eval_state == "missing":
         return {
             "valid": None,
             "lookahead_leak": False,
-            "signal_date": signal_day,
-            "eval_start_date": eval_day,
+            "unparseable": False,
+            "signal_date": signal_iso,
+            "eval_start_date": eval_iso,
             "reason": "missing_date",
         }
-    if eval_ts.date() > signal_ts.date():
+    assert sig_day is not None and eval_day is not None
+    if eval_day > sig_day:
         return {
             "valid": True,
             "lookahead_leak": False,
-            "signal_date": signal_day,
-            "eval_start_date": eval_day,
+            "unparseable": False,
+            "signal_date": signal_iso,
+            "eval_start_date": eval_iso,
             "reason": "ok",
         }
-    if eval_ts.date() == signal_ts.date():
+    if eval_day == sig_day:
         return {
             "valid": False,
             "lookahead_leak": True,
-            "signal_date": signal_day,
-            "eval_start_date": eval_day,
+            "unparseable": False,
+            "signal_date": signal_iso,
+            "eval_start_date": eval_iso,
             "reason": "eval_start_on_signal_date",
         }
     return {
         "valid": False,
         "lookahead_leak": True,
-        "signal_date": signal_day,
-        "eval_start_date": eval_day,
+        "unparseable": False,
+        "signal_date": signal_iso,
+        "eval_start_date": eval_iso,
         "reason": "eval_start_before_signal_date",
     }
 
@@ -842,6 +923,9 @@ class LedgerAudit:
             # ── P4 同日双触与评估起点只读审计计数 ──
             "same_bar_both_hit_count": sum(1 for r in self.rows if r.same_bar_both_hit),
             "eval_start_lookahead_count": sum(1 for r in self.rows if r.eval_start_lookahead),
+            "eval_start_unparseable_count": sum(
+                1 for r in self.rows if r.eval_start_reason == "unparseable_date"
+            ),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -885,18 +969,141 @@ def _parse_eval_start_date(raw: Mapping[str, Any]) -> object:
     return None
 
 
-def _extract_bar_mapping(
-    raw: Mapping[str, Any],
-    ohlc_map: Mapping[int, Mapping[str, Any]],
+def _audit_eval_start_row(raw: Mapping[str, Any], signal_ref: object) -> dict[str, Any] | None:
+    """优先使用显式 eval_start* 字段；缺失时从真实账本字段（first_hit_date / 评估窗口）推导前视核验。"""
+    explicit = _parse_eval_start_date(raw)
+    if explicit is not None:
+        return validate_eval_start(signal_generated_at=signal_ref, eval_start_date=explicit)
+
+    first_hit_raw = raw.get("first_hit_date")
+    if first_hit_raw is not None and (not isinstance(first_hit_raw, str) or first_hit_raw.strip()):
+        sig_state, sig_day = _classify_eval_date(signal_ref)
+        hit_state, hit_day = _classify_eval_date(first_hit_raw)
+        sig_iso = sig_day.isoformat() if sig_day is not None else None
+        hit_iso = hit_day.isoformat() if hit_day is not None else None
+        if sig_state == "unparseable" or hit_state == "unparseable":
+            return {
+                "valid": False,
+                "lookahead_leak": False,
+                "unparseable": True,
+                "signal_date": sig_iso,
+                "eval_start_date": hit_iso,
+                "reason": "unparseable_date",
+            }
+        if sig_state == "missing" or hit_state == "missing":
+            return {
+                "valid": None,
+                "lookahead_leak": False,
+                "unparseable": False,
+                "signal_date": sig_iso,
+                "eval_start_date": hit_iso,
+                "reason": "missing_date",
+            }
+        assert sig_day is not None and hit_day is not None
+        if hit_day <= sig_day:
+            return {
+                "valid": False,
+                "lookahead_leak": True,
+                "unparseable": False,
+                "signal_date": sig_iso,
+                "eval_start_date": hit_iso,
+                "reason": "first_hit_on_or_before_signal_date",
+            }
+        raw_days = raw.get("first_hit_trading_days")
+        if isinstance(raw_days, int) and not isinstance(raw_days, bool) and raw_days >= 1:
+            if (hit_day - sig_day).days < raw_days:
+                return {
+                    "valid": False,
+                    "lookahead_leak": True,
+                    "unparseable": False,
+                    "signal_date": sig_iso,
+                    "eval_start_date": hit_iso,
+                    "reason": "derived_eval_start_on_or_before_signal_date",
+                }
+        return {
+            "valid": True,
+            "lookahead_leak": False,
+            "unparseable": False,
+            "signal_date": sig_iso,
+            "eval_start_date": hit_iso,
+            "reason": "ok_derived_from_first_hit",
+        }
+
+    for end_key in ("end_date", "window_end_date"):
+        end_raw = raw.get(end_key)
+        if end_raw is not None and (not isinstance(end_raw, str) or end_raw.strip()):
+            sig_state, sig_day = _classify_eval_date(signal_ref)
+            end_state, end_day = _classify_eval_date(end_raw)
+            sig_iso = sig_day.isoformat() if sig_day is not None else None
+            end_iso = end_day.isoformat() if end_day is not None else None
+            if sig_state == "unparseable" or end_state == "unparseable":
+                return {
+                    "valid": False,
+                    "lookahead_leak": False,
+                    "unparseable": True,
+                    "signal_date": sig_iso,
+                    "eval_start_date": end_iso,
+                    "reason": "unparseable_date",
+                }
+            if sig_state == "missing" or end_state == "missing":
+                return None
+            assert sig_day is not None and end_day is not None
+            window_days = raw.get("eval_window_days")
+            min_span = (
+                window_days
+                if isinstance(window_days, int) and not isinstance(window_days, bool) and window_days >= 1
+                else 1
+            )
+            if (end_day - sig_day).days < min_span:
+                return {
+                    "valid": False,
+                    "lookahead_leak": True,
+                    "unparseable": False,
+                    "signal_date": sig_iso,
+                    "eval_start_date": end_iso,
+                    "reason": "eval_window_end_on_or_before_signal_date",
+                }
+            return {
+                "valid": True,
+                "lookahead_leak": False,
+                "unparseable": False,
+                "signal_date": sig_iso,
+                "eval_start_date": end_iso,
+                "reason": "ok_derived_from_window_end",
+            }
+    return None
+
+
+def _extract_entry_bar(
+    entry_ohlc_map: Mapping[int, Mapping[str, Any]],
+    legacy_ohlc_map: Mapping[int, Mapping[str, Any]],
     history_id: int,
 ) -> Mapping[str, Any] | None:
-    injected = ohlc_map.get(history_id)
+    injected = entry_ohlc_map.get(history_id)
+    if isinstance(injected, Mapping):
+        return injected
+    legacy = legacy_ohlc_map.get(history_id)
+    if isinstance(legacy, Mapping):
+        return legacy
+    return None
+
+
+def _extract_trigger_bar(
+    raw: Mapping[str, Any],
+    trigger_ohlc_map: Mapping[int, Mapping[str, Any]],
+    legacy_ohlc_map: Mapping[int, Mapping[str, Any]],
+    history_id: int,
+) -> Mapping[str, Any] | None:
+    injected = trigger_ohlc_map.get(history_id)
     if isinstance(injected, Mapping):
         return injected
     for key in ("trigger_bar", "first_hit_bar", "exit_bar"):
         candidate = raw.get(key)
         if isinstance(candidate, Mapping):
             return candidate
+    legacy = legacy_ohlc_map.get(history_id)
+    if isinstance(legacy, Mapping):
+        return legacy
     return None
 
 
@@ -906,6 +1113,12 @@ def _audit_same_bar_row(
     *,
     ambiguous_policy: str,
 ) -> tuple[bool, str | None]:
+    upstream_ambiguous = str(raw.get("first_hit") or "").strip().lower() == SAME_BAR_EXIT_AMBIGUOUS
+    upstream_fallback = (
+        "ambiguous_take_profit"
+        if ambiguous_policy == AMBIGUOUS_POLICY_TAKE_PROFIT_FIRST
+        else "ambiguous_stop_loss"
+    )
     if bar is not None:
         res = resolve_same_bar_exit(
             open_price=bar.get("open"),
@@ -917,15 +1130,14 @@ def _audit_same_bar_row(
         )
         if res["same_bar_both_hit"]:
             return True, str(res["exit_reason"])
+        if res.get("invalid_bar"):
+            return upstream_ambiguous, str(res["exit_reason"])
+        if upstream_ambiguous:
+            # 上游已明确标注 ambiguous，注入触发 K 线未复现双触时保留上游 ambiguous 标记，绝不静默洗白。
+            return True, f"upstream_{upstream_fallback}"
         return False, None
-    first_hit = str(raw.get("first_hit") or "").strip().lower()
-    if first_hit == SAME_BAR_EXIT_AMBIGUOUS:
-        fallback = (
-            "ambiguous_take_profit"
-            if ambiguous_policy == AMBIGUOUS_POLICY_TAKE_PROFIT_FIRST
-            else "ambiguous_stop_loss"
-        )
-        return True, fallback
+    if upstream_ambiguous:
+        return True, upstream_fallback
     return False, None
 
 
@@ -944,19 +1156,24 @@ def audit_rows(
     *,
     next_open_by_history_id: Mapping[int, float] | None = None,
     prev_close_by_history_id: Mapping[int, float] | None = None,
+    entry_ohlc_by_history_id: Mapping[int, Mapping[str, Any]] | None = None,
+    trigger_ohlc_by_history_id: Mapping[int, Mapping[str, Any]] | None = None,
     ohlc_by_history_id: Mapping[int, Mapping[str, Any]] | None = None,
     ambiguous_policy: str = AMBIGUOUS_POLICY_STOP_FIRST,
 ) -> LedgerAudit:
     """把 ``/backtest/results`` 的 items 审计成行。
 
-    ``next_open_by_history_id`` / ``prev_close_by_history_id`` / ``ohlc_by_history_id``
-    由调用方按需注入；缺的时候对应列就是 ``None``，绝不猜。
+    ``entry_ohlc_by_history_id``（入场 K 线，用于 A2 不可成交判定）与
+    ``trigger_ohlc_by_history_id``（触发/出场 K 线，用于 P4 同日双触开盘判定）独立注入；
+    旧参数 ``ohlc_by_history_id`` 保留作兼容回退且优先级低于拆分参数。
     """
     if ambiguous_policy not in AMBIGUOUS_POLICIES:
         raise ValueError(f"unsupported ambiguous_policy: {ambiguous_policy!r}")
     next_open_map = next_open_by_history_id or {}
     prev_close_map = prev_close_by_history_id or {}
-    ohlc_map = ohlc_by_history_id or {}
+    entry_ohlc_map = entry_ohlc_by_history_id or {}
+    trigger_ohlc_map = trigger_ohlc_by_history_id or {}
+    legacy_ohlc_map = ohlc_by_history_id or {}
     rows: list[AuditedRow] = []
     for raw in items:
         if not isinstance(raw, Mapping):
@@ -964,7 +1181,7 @@ def audit_rows(
         history_id = raw.get("analysis_history_id")
         if isinstance(history_id, bool) or not isinstance(history_id, int):
             continue
-        entry_bar = ohlc_map.get(history_id) if isinstance(ohlc_map.get(history_id), Mapping) else None
+        entry_bar = _extract_entry_bar(entry_ohlc_map, legacy_ohlc_map, history_id)
         reason = unfillable_reason(
             open_price=entry_bar.get("open") if entry_bar else None,
             high_price=entry_bar.get("high") if entry_bar else None,
@@ -974,17 +1191,12 @@ def audit_rows(
         )
         advice_generated_at = parse_advice_generated_at(raw)
         snapshot_asof = parse_snapshot_asof(raw)
-        bar = _extract_bar_mapping(raw, ohlc_map, history_id)
+        trigger_bar = _extract_trigger_bar(raw, trigger_ohlc_map, legacy_ohlc_map, history_id)
         same_bar_both_hit, same_bar_resolution = _audit_same_bar_row(
-            raw, bar, ambiguous_policy=ambiguous_policy
+            raw, trigger_bar, ambiguous_policy=ambiguous_policy
         )
-        eval_start_raw = _parse_eval_start_date(raw)
         signal_ref = advice_generated_at or raw.get("analysis_date")
-        eval_check = (
-            validate_eval_start(signal_generated_at=signal_ref, eval_start_date=eval_start_raw)
-            if eval_start_raw is not None
-            else None
-        )
+        eval_check = _audit_eval_start_row(raw, signal_ref)
         rows.append(
             AuditedRow(
                 analysis_history_id=history_id,
