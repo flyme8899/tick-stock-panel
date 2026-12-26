@@ -39,6 +39,7 @@ from app.services.ext_pull import _request_json, fetch_and_ingest, pull_schedule
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/ext-data", tags=["ext-data"])
+_MANAGE = [Depends(require_management)]
 
 # 程序化 JSON 写入边界：单批行数 + 单请求体字节数双上限（超大 JSON 不落内存/parquet）。
 MAX_INGEST_ROWS = 5000
@@ -572,7 +573,7 @@ def update_config(request: Request, config_id: str, body: UpdateExtReq):
     return config.to_dict()
 
 
-@router.delete("/{config_id}")
+@router.delete("/{config_id}", dependencies=_MANAGE)
 def delete_config(request: Request, config_id: str):
     """删除扩展数据配置。"""
     store = _store(request)
@@ -1120,7 +1121,7 @@ def ingest_data(request: Request, config_id: str, body: IngestReq):
 # 定时拉取
 # ---------------------------------------------------------------------------
 
-@router.put("/{config_id}/pull")
+@router.put("/{config_id}/pull", dependencies=_MANAGE)
 def configure_pull(request: Request, config_id: str, body: PullConfigReq):
     """配置（或更新）定时拉取。"""
     store = _store(request)
@@ -1166,9 +1167,6 @@ def configure_pull(request: Request, config_id: str, body: PullConfigReq):
     return {"status": "ok", "pull": config.pull.to_dict()}
 
 
-_MANAGE = [Depends(require_management)]
-
-
 @router.get("/{config_id}/api-key", dependencies=_MANAGE)
 def get_pull_api_key(request: Request, config_id: str):
     """查询拉取接口 API Key 状态。只返回脱敏值, 不返回明文。"""
@@ -1201,7 +1199,7 @@ def set_pull_api_key(request: Request, config_id: str, body: ApiKeyReq):
     return {"status": "ok", "key_set": bool(value), "masked_key": secrets_store.mask(value) if value else ""}
 
 
-@router.post("/{config_id}/pull/test")
+@router.post("/{config_id}/pull/test", dependencies=_MANAGE)
 async def test_pull(request: Request, config_id: str):
     """测试拉取：请求外部 API 并返回预览数据，不写入。"""
     store = _store(request)
@@ -1386,7 +1384,7 @@ def _find_row_arrays(data, prefix: str = "", limit: int = 8) -> list[str]:
     return found
 
 
-@router.post("/detect-url")
+@router.post("/detect-url", dependencies=_MANAGE)
 async def detect_url(body: DetectUrlReq):
     """请求外部 URL，自动检测 JSON 行数据的字段和标的代码列。"""
     from app.services.ext_pull import _extract_rows, _apply_field_map

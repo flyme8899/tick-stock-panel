@@ -106,7 +106,7 @@ class SwitchEndpointIn(BaseModel):
     url: str
 
 
-@router.post("/switch_endpoint")
+@router.post("/switch_endpoint", dependencies=_MANAGE)
 def switch_endpoint(req: SwitchEndpointIn, request: Request) -> dict:
     """切换 TickFlow 端点并立即生效。
 
@@ -803,7 +803,7 @@ def delete_data_source(name: str, request: Request) -> dict:
     return list_data_sources()
 
 
-@router.post("/data-sources/test")
+@router.post("/data-sources/test", dependencies=_MANAGE)
 def test_data_source(req: CustomSourceTestIn) -> dict:
     """试拉自定义数据源，不写盘。"""
     from app.data_providers import custom as custom_sources
@@ -1271,7 +1271,7 @@ class FeishuWebhookPrefsIn(BaseModel):
     secret: str = ""
 
 
-@router.put("/preferences/feishu-webhook")
+@router.put("/preferences/feishu-webhook", dependencies=_MANAGE)
 def update_feishu_webhook(req: FeishuWebhookPrefsIn) -> dict:
     """飞书 Webhook 地址 + 签名密钥 — 全局一处配置, 所有启用推送的监控规则共用。
 
@@ -1297,7 +1297,7 @@ class WecomWebhookPrefsIn(BaseModel):
     url: str
 
 
-@router.put("/preferences/wecom-webhook")
+@router.put("/preferences/wecom-webhook", dependencies=_MANAGE)
 def update_wecom_webhook(req: WecomWebhookPrefsIn) -> dict:
     """企业微信群推送 Webhook 地址 — 与飞书并列的第二推送通道。
 
@@ -1324,7 +1324,7 @@ class CustomWebhookPrefsIn(BaseModel):
     secret: str | None = None
 
 
-@router.put("/preferences/custom-webhook")
+@router.put("/preferences/custom-webhook", dependencies=_MANAGE)
 def update_custom_webhook(req: CustomWebhookPrefsIn) -> dict:
     """Configure the generic third-party JSON webhook and optional HMAC secret."""
     from app.services import preferences, webhook_adapter
@@ -1354,7 +1354,7 @@ class EmailSmtpPrefsIn(BaseModel):
     to_addresses: list[str] = Field(default_factory=list)
 
 
-@router.put("/preferences/email-smtp")
+@router.put("/preferences/email-smtp", dependencies=_MANAGE)
 def update_email_smtp(req: EmailSmtpPrefsIn) -> dict:
     """Configure the SMTP transport shared by monitor alerts and review reports."""
     from app.services import email_adapter, preferences
@@ -1402,7 +1402,7 @@ class WebhookTestIn(BaseModel):
     channel: Literal["feishu", "wecom", "custom", "email"]
 
 
-@router.post("/preferences/webhook-test")
+@router.post("/preferences/webhook-test", dependencies=_MANAGE)
 def test_webhook(req: WebhookTestIn) -> dict:
     """向已保存的 Webhook 地址发送一条测试消息，验证配置是否正确。
 
@@ -1471,7 +1471,7 @@ class WecomBotPrefsIn(BaseModel):
     enabled: bool = True
 
 
-@router.put("/preferences/wecom-bot")
+@router.put("/preferences/wecom-bot", dependencies=_MANAGE)
 def update_wecom_bot(req: WecomBotPrefsIn, request: Request) -> dict:
     """企业微信智能机器人(BotID + Secret)配置 — 长连接通道。
 
@@ -1733,7 +1733,7 @@ async def _http_ping(url: str, timeout: float = 10.0) -> float | None:
         return None
 
 
-@router.post("/test_endpoint")
+@router.post("/test_endpoint", dependencies=_MANAGE)
 async def test_endpoint(req: TestEndpointIn) -> dict:
     """测试端点网络延迟:对 /health 多轮探测取中位数。
 

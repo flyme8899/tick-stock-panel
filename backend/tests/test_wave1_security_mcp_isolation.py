@@ -14,6 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app.api import auth as auth_api
+from app.api import data as data_api
 from app.api import events as events_api
 from app.api import ext_data as ext_data_api
 from app.api import settings as settings_api
@@ -27,10 +28,12 @@ def _make_request(
     method: str = "GET",
     path: str = "/api/kline/daily",
     client_host: str | None = "127.0.0.1",
-    host_header: str = "127.0.0.1:3018",
+    host_header: str | None = "127.0.0.1:3018",
     headers: list[tuple[str, str]] | None = None,
 ) -> Request:
-    raw_headers: list[tuple[bytes, bytes]] = [(b"host", host_header.encode("ascii"))]
+    raw_headers: list[tuple[bytes, bytes]] = []
+    if host_header is not None:
+        raw_headers.append((b"host", host_header.encode("ascii")))
     for key, val in headers or []:
         raw_headers.append((key.lower().encode("ascii"), val.encode("utf-8")))
     scope = {
@@ -157,6 +160,19 @@ def test_xff_malformed_hops_and_disabled_trusted_proxies_fail_closed(
         headers=[("X-Forwarded-For", "203.0.113.8")],
     )
     assert auth_api._client_ip(req) == "203.0.113.8"
+
+    # P3-1: 可信代理传入空或纯逗号 XFF 必须 fail-closed 返回 "unknown", 不退回直连 127.0.0.1
+    monkeypatch.delenv("TRUSTED_PROXY_IPS", raising=False)
+    for empty_xff in ("", "   ", ",", " , , "):
+        req_empty = _make_request(
+            client_host="127.0.0.1",
+            headers=[("X-Forwarded-For", empty_xff)],
+        )
+        assert auth_api._client_ip(req_empty) == "unknown"
+        assert api_gateway.is_local_network(auth_api._client_ip(req_empty)) is False
+    # 对照: 未携带 XFF 头的真实本机直连仍返回 127.0.0.1
+    req_direct = _make_request(client_host="127.0.0.1")
+    assert auth_api._client_ip(req_direct) == "127.0.0.1"
 
 
 def test_setup_and_login_rate_limit_cannot_be_bypassed_by_left_xff(
@@ -487,3 +503,265 @@ def test_tampered_mcp_only_flag_on_regular_prefix_still_requires_loopback(tmp_pa
     assert denied["status"] == 403
     allowed = api_gateway.evaluate(tmp_path, "GET", "/api/kline/daily", plaintext, direct_loopback=True)
     assert allowed["status"] is None
+
+
+# --------------------------------------------------------------------------- #
+# 5. R2 补齐: P1-1 (10 密钥/外泄路由) + P2-1 (4 清空/探测路由) 门禁回归
+# --------------------------------------------------------------------------- #
+
+_R2_P1_SECRET_ROUTES: tuple[tuple[str, str, bool], ...] = (
+    ("POST", "/api/settings/switch_endpoint", True),
+    ("PUT", "/api/settings/preferences/feishu-webhook", True),
+    ("PUT", "/api/settings/preferences/wecom-webhook", True),
+    ("PUT", "/api/settings/preferences/custom-webhook", True),
+    ("PUT", "/api/settings/preferences/email-smtp", True),
+    ("POST", "/api/settings/preferences/webhook-test", True),
+    ("PUT", "/api/settings/preferences/wecom-bot", True),
+    ("PUT", "/api/ext-data/demo/pull", True),
+    ("POST", "/api/ext-data/demo/pull/test", False),
+    ("DELETE", "/api/ext-data/demo", False),
+)
+
+_R2_P2_DESTRUCTIVE_AND_PROBE_ROUTES: tuple[tuple[str, str, bool], ...] = (
+    ("POST", "/api/data/clear", False),
+    ("POST", "/api/ext-data/detect-url", True),
+    ("POST", "/api/settings/data-sources/test", True),
+    ("POST", "/api/settings/test_endpoint", True),
+)
+
+
+@pytest.mark.parametrize(
+    "method,path,has_body",
+    _R2_P1_SECRET_ROUTES + _R2_P2_DESTRUCTIVE_AND_PROBE_ROUTES,
+)
+def test_r2_management_gates_block_unconfigured_lan_and_allow_authenticated_admin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    has_body: bool,
+) -> None:
+    """P1-1 (10 条) + P2-1 (4 条): 未设密码局域网 403, 已设密码未登录 401/Token 403, 管理员会话放行。"""
+    monkeypatch.delenv("TSP_CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+
+    app = FastAPI()
+    app.include_router(settings_api.router)
+    app.include_router(ext_data_api.router)
+    app.include_router(data_api.router)
+    app.state.repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        clear_cache=lambda: None,
+        refresh_cache=lambda: None,
+        rebuild_views=lambda: None,
+    )
+    if path == "/api/data/clear":
+        from app.api import overview
+        from app.services import alert_store
+        from app.services.pipeline_jobs import job_store
+        from app.services.screener import ScreenerService
+
+        monkeypatch.setattr(job_store, "clear", lambda: None)
+        monkeypatch.setattr(alert_store, "clear", lambda _d: None)
+        monkeypatch.setattr(ScreenerService, "clear_history_cache", lambda: None)
+        monkeypatch.setattr(overview, "invalidate_overview_cache", lambda: None)
+        monkeypatch.setattr(data_api, "invalidate_data_cache", lambda _t=None: None)
+
+    req_kwargs = {"json": []} if has_body else {}
+
+    # 1) 未设密码 + 局域网非 Loopback 来源 → 403 (在参数校验之前被 require_management 拦截)
+    monkeypatch.setattr(auth_service, "is_configured", lambda: False)
+    with TestClient(app, base_url="http://192.168.1.50:3018", client=("192.168.1.50", 50000)) as lan:
+        r_lan = lan.request(method, path, **req_kwargs)
+        assert r_lan.status_code == 403, (method, path, r_lan.status_code, r_lan.text)
+
+    # 2) 已设密码: 未登录 → 401; 带 Bearer Token → 403; 已认证管理员会话 → 放行 (非 401/403)
+    monkeypatch.setattr(auth_service, "is_configured", lambda: True)
+    monkeypatch.setattr(auth_service, "is_valid_session", lambda t: t == "admin-session")
+    with TestClient(app, base_url="http://127.0.0.1:3018", client=("127.0.0.1", 50000)) as client:
+        r_unauth = client.request(method, path, **req_kwargs)
+        assert r_unauth.status_code == 401, (method, path, r_unauth.status_code)
+
+        r_bearer = client.request(
+            method, path, headers={"Authorization": "Bearer tsp_any"}, **req_kwargs,
+        )
+        assert r_bearer.status_code == 403, (method, path, r_bearer.status_code)
+
+        client.cookies.set(auth_api.COOKIE_NAME, "admin-session")
+        r_admin = client.request(method, path, **req_kwargs)
+        assert r_admin.status_code not in (401, 403), (method, path, r_admin.status_code, r_admin.text)
+        if path == "/api/data/clear":
+            assert r_admin.status_code == 200
+            assert r_admin.json() == {"deleted_files": 0}
+
+
+# --------------------------------------------------------------------------- #
+# 6. P2-2: TSP_CORS_ORIGINS 显式局域网白名单在管理面与 /setup 的一致性
+# --------------------------------------------------------------------------- #
+
+
+def test_explicit_cors_allowlist_works_for_management_and_setup_while_wildcard_rejects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式配置局域网前端源放行 require_management 与 /setup; 通配 '*' 与 Origin: null 仍严格拒绝。"""
+    app = FastAPI()
+    app.include_router(auth_api.router)
+    app.include_router(settings_api.router)
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+
+    # A. 显式白名单 (TSP_CORS_ORIGINS) → 已登录管理员跨源放行, 未列来源与 null 拒绝
+    monkeypatch.setenv("TSP_CORS_ORIGINS", "http://192.168.1.20:5173/")
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+    monkeypatch.setattr(auth_service, "is_configured", lambda: True)
+    monkeypatch.setattr(auth_service, "is_valid_session", lambda t: t == "valid-session")
+
+    with TestClient(app, base_url="http://192.168.1.10:3018", client=("192.168.1.20", 50000)) as client:
+        client.cookies.set(auth_api.COOKIE_NAME, "valid-session")
+        ok = client.get(
+            "/api/settings/api-tokens",
+            headers={
+                "Origin": "http://192.168.1.20:5173",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert ok.status_code == 200, ok.text
+        assert client.get(
+            "/api/settings/api-tokens",
+            headers={"Origin": "https://evil.example"},
+        ).status_code == 403
+        assert client.get(
+            "/api/settings/api-tokens",
+            headers={"Origin": "null"},
+        ).status_code == 403
+
+    # A2. 兼容上游 CORS_ALLOW_ORIGINS 别名
+    monkeypatch.delenv("TSP_CORS_ORIGINS", raising=False)
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "http://192.168.1.30:5173")
+    with TestClient(app, base_url="http://192.168.1.10:3018", client=("192.168.1.30", 50000)) as client:
+        client.cookies.set(auth_api.COOKIE_NAME, "valid-session")
+        assert client.get(
+            "/api/settings/api-tokens",
+            headers={"Origin": "http://192.168.1.30:5173"},
+        ).status_code == 200
+
+    # B. /api/auth/setup 在显式白名单下允许局域网前端源初始化, '*' 下仍拒绝
+    monkeypatch.setenv("TSP_CORS_ORIGINS", "http://192.168.1.20:5173")
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+    monkeypatch.setattr(auth_service, "is_configured", lambda: False)
+    saved_pw: list[str] = []
+    monkeypatch.setattr(auth_service, "set_password", lambda pw: saved_pw.append(pw))
+
+    with TestClient(app, base_url="http://192.168.1.10:3018", client=("192.168.1.20", 50000)) as client:
+        ok_setup = client.post(
+            "/api/auth/setup",
+            json={"password": "lan-setup-password-1"},
+            headers={"Origin": "http://192.168.1.20:5173"},
+        )
+        assert ok_setup.status_code == 200, ok_setup.text
+        assert saved_pw == ["lan-setup-password-1"]
+
+    # C. 通配 '*' 绝不放行管理面或 /setup 的跨站 Origin 与 Origin: null
+    monkeypatch.setenv("TSP_CORS_ORIGINS", "*")
+    with TestClient(app, base_url="http://192.168.1.10:3018", client=("192.168.1.20", 50000)) as client:
+        assert client.post(
+            "/api/auth/setup",
+            json={"password": "lan-setup-password-2"},
+            headers={"Origin": "http://192.168.1.20:5173"},
+        ).status_code == 403
+        assert client.post(
+            "/api/auth/setup",
+            json={"password": "lan-setup-password-2"},
+            headers={"Origin": "null"},
+        ).status_code == 403
+
+    monkeypatch.setattr(auth_service, "is_configured", lambda: True)
+    with TestClient(app, base_url="http://192.168.1.10:3018", client=("192.168.1.20", 50000)) as client:
+        client.cookies.set(auth_api.COOKIE_NAME, "valid-session")
+        assert client.get(
+            "/api/settings/api-tokens",
+            headers={"Origin": "http://192.168.1.20:5173"},
+        ).status_code == 403
+        assert client.get(
+            "/api/settings/api-tokens",
+            headers={"Origin": "null"},
+        ).status_code == 403
+
+
+# --------------------------------------------------------------------------- #
+# 7. P3-2 & P3-3: 原始 Host 头严格回环校验 + Referer 跨站兜底
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "host_headers,expected",
+    [
+        (["127.0.0.1"], True),
+        (["127.0.0.1:3018"], True),
+        (["localhost"], True),
+        (["LOCALHOST:3018"], True),
+        (["[::1]"], True),
+        (["[::1]:3018"], True),
+        (["[::ffff:127.0.0.1]:3018"], True),
+        ([], False),
+        ([""], False),
+        (["127.0.0.1:3018", "evil.example"], False),
+        (["127.0.0.1:3018", "127.0.0.1:3018"], False),
+        (["127.0.0.1:3018 "], False),
+        ([" 127.0.0.1:3018"], False),
+        (["user@127.0.0.1:3018"], False),
+        (["127.0.0.1@evil.example"], False),
+        (["localhost:0"], False),
+        (["localhost:65536"], False),
+        (["::1"], False),
+        (["192.168.1.10:3018"], False),
+        (["panel.example.com"], False),
+    ],
+)
+def test_is_direct_loopback_strictly_validates_raw_host_headers(
+    host_headers: list[str], expected: bool,
+) -> None:
+    """P3-2: 原始 Host 头必须唯一且为纯回环 host[:port], 拒绝缺失/多头/空白/@/非回环。"""
+    req = _make_request(
+        client_host="127.0.0.1",
+        host_header=None,
+        headers=[("Host", h) for h in host_headers],
+    )
+    assert auth_api.is_direct_loopback(req) is expected
+
+
+def test_is_cross_origin_request_falls_back_to_referer_when_origin_and_sfs_missing() -> None:
+    """P3-3: Origin 与 Sec-Fetch-Site 均缺失时, 使用 Referer 拦截跨站并放行同源/白名单。"""
+    # 跨站 Referer → 拒绝
+    evil_ref = _make_request(
+        host_header="127.0.0.1:3018",
+        headers=[("Referer", "https://evil.example/phish?x=1")],
+    )
+    assert auth_api.is_cross_origin_request(evil_ref) is True
+
+    # 非 http/https 伪造 Referer → 拒绝
+    bad_ref = _make_request(
+        host_header="127.0.0.1:3018",
+        headers=[("Referer", "javascript:alert(1)")],
+    )
+    assert auth_api.is_cross_origin_request(bad_ref) is True
+
+    # 同源 Referer → 放行
+    same_ref = _make_request(
+        host_header="127.0.0.1:3018",
+        headers=[("Referer", "http://127.0.0.1:3018/settings")],
+    )
+    assert auth_api.is_cross_origin_request(same_ref) is False
+
+    # 显式非 '*' 白名单 Referer → 放行; '*' 仍拒绝
+    lan_ref = _make_request(
+        host_header="192.168.1.10:3018",
+        headers=[("Referer", "http://192.168.1.20:5173/settings")],
+    )
+    assert auth_api.is_cross_origin_request(lan_ref, ("http://192.168.1.20:5173",)) is False
+    assert auth_api.is_cross_origin_request(lan_ref, ("*",)) is True
+    assert auth_api.is_cross_origin_request(lan_ref, ()) is True
+
+    # 三头皆缺 (非浏览器/同源脚本) → 放行
+    bare = _make_request(host_header="127.0.0.1:3018")
+    assert auth_api.is_cross_origin_request(bare) is False
+

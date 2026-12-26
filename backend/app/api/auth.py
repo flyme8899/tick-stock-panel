@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 from app.services import auth, user_accounts
 from app.services.api_gateway import (
+    explicit_cors_origins as _explicit_cors_origins,
     is_local_network as _is_local_network,
     is_loopback as _is_loopback,
     parse_ip as _parse_ip,
@@ -84,13 +85,36 @@ def _client_ip(request: Request) -> str:
     return _resolve_client_ip(direct, xff_values)
 
 
+def _is_strict_loopback_host_header(request: Request) -> bool:
+    """直接核验原始 Host 头为单一纯回环 host[:port]。
+
+    拒绝缺失、空值、多 Host 头、空白字符、userinfo(@)、路径分隔符及非回环主机名。
+    """
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1:
+        return False
+    raw = hosts[0]
+    if not raw or any(ch.isspace() for ch in raw) or any(ch in raw for ch in "@/?#\\"):
+        return False
+    lowered = raw.lower()
+    if lowered == "localhost":
+        return True
+    if lowered.startswith("localhost:"):
+        port = raw.split(":", 1)[1]
+        return port.isdigit() and 1 <= int(port) <= 65535
+    if raw.count(":") > 1 and not raw.startswith("["):
+        return False
+    addr = _parse_ip(raw)
+    return addr is not None and addr.is_loopback
+
+
 def is_direct_loopback(request: Request) -> bool:
     """是否本机回环直连请求 (用于本机 MCP 专用令牌隔离)。
 
     严格拒绝任何代理转发痕迹:
       1. 直连 peer 必须本身是回环 IP (127.0.0.0/8, ::1, ::ffff:127.x), 不看 XFF;
       2. 请求不得携带任何代理转发头 (X-Forwarded-*, Forwarded, Via, X-Real-IP 等);
-      3. 请求 Host 对应的 hostname 也必须是本机回环 (防反代去头直转或 DNS 重绑定)。
+      3. 原始 Host 头必须唯一且为纯本机回环 host[:port] (防反代去头直转或 DNS 重绑定)。
     """
     direct = request.client.host if request.client else ""
     peer_addr = _parse_ip(direct)
@@ -100,7 +124,22 @@ def is_direct_loopback(request: Request) -> bool:
         lowered = name.lower()
         if lowered in _PROXY_FORWARD_HEADERS or lowered.startswith("x-forwarded-"):
             return False
-    return _is_loopback(request.url.hostname)
+    return _is_strict_loopback_host_header(request)
+
+
+def _url_matches_same_origin_or_allowed(
+    raw_url: str,
+    host: str,
+    concrete_allowed: set[str],
+) -> bool:
+    """校验 Origin / Referer URL 是否同源或命中显式非 '*' 白名单。"""
+    parsed = urlsplit(raw_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False
+    origin_norm = f"{parsed.scheme}://{parsed.netloc}".lower()
+    if origin_norm in concrete_allowed:
+        return True
+    return bool(host) and parsed.netloc.lower() == host
 
 
 def is_cross_origin_request(
@@ -110,46 +149,51 @@ def is_cross_origin_request(
     """判断浏览器请求是否来自非同源/跨站上下文。
 
     通配符 '*' 绝不视为可信 CSRF 来源, 不能放行非 Bearer 跨站写操作。
+    Origin 与 Sec-Fetch-Site 均缺失时, 使用 Referer 做来源兜底校验。
     """
     concrete_allowed = {
         o.strip().rstrip("/").lower()
         for o in allowed_origins
-        if o and o.strip() and o.strip() != "*"
+        if o and o.strip() and o.strip() != "*" and o.strip().lower() != "null"
     }
+    hosts = request.headers.getlist("host")
+    host = hosts[0].strip().lower() if len(hosts) == 1 else ""
     origin = (request.headers.get("origin") or "").strip()
     origin_norm = origin.rstrip("/").lower()
-    host = (request.headers.get("host") or "").strip().lower()
     if origin:
         if origin_norm in concrete_allowed:
             return False
-        parsed = urlsplit(origin)
-        if not parsed.netloc or not host or parsed.netloc.lower() != host:
+        if not _url_matches_same_origin_or_allowed(origin, host, concrete_allowed):
             return True
     sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
     if sec_fetch_site == "cross-site":
         return not (origin_norm and origin_norm in concrete_allowed)
+    if not origin and not sec_fetch_site:
+        referer = (request.headers.get("referer") or "").strip()
+        if referer and not _url_matches_same_origin_or_allowed(referer, host, concrete_allowed):
+            return True
     return False
 
 
 def require_management(request: Request) -> None:
-    """高危管理操作统一显式门禁 (Token 管理、密钥配置、插件装卸、策略代码写入/删除等)。
+    """高危管理操作统一显式门禁 (Token 管理、密钥配置、插件装卸、策略代码写入/删除、清空数据等)。
 
     纵深防御:
       - 永远拒绝携带 Authorization 头的请求 (API Token / MCP Token 一律 403);
-      - 强制同源访问, 拒绝跨站 Origin 与 Sec-Fetch-Site=cross-site (403);
+      - 强制同源或显式非 '*' CORS 白名单来源, 拒绝跨站 Origin / Sec-Fetch-Site / Referer (403);
       - 已设密码 → 必须具备有效面板 UI 会话 cookie (401);
-      - 未设密码 → 仅允许本机回环同源访问 (局域网须先设密码并登录, 403)。
+      - 未设密码 → 仅允许本机回环直连访问 (局域网须先设密码并登录, 403)。
     """
     if request.headers.get("authorization"):
         raise HTTPException(status_code=403, detail="管理操作仅供面板管理会话使用")
-    if is_cross_origin_request(request):
+    if is_cross_origin_request(request, _explicit_cors_origins()):
         raise HTTPException(status_code=403, detail="管理操作需要同源访问")
     if auth.is_configured():
         token = request.cookies.get(COOKIE_NAME, "")
         if not token or not auth.is_valid_session(token):
             raise HTTPException(status_code=401, detail="请先登录")
         return
-    if not _is_loopback(_client_ip(request)) or not _is_loopback(request.url.hostname):
+    if not _is_loopback(_client_ip(request)) or not _is_strict_loopback_host_header(request):
         raise HTTPException(
             status_code=403,
             detail="请先设置访问密码并登录，或通过本机访问此管理功能",
@@ -251,11 +295,11 @@ def auth_status(request: Request) -> dict:
 
 @router.post("/setup")
 def setup_password(req: PasswordIn, request: Request) -> dict:
-    """首次设置访问密码。仅限本机/内网同源请求(防公网抢占与跨站劫持)。
+    """首次设置访问密码。仅限本机/内网同源(或显式非 '*' CORS 白名单)请求。
 
     若已设置过密码, 返回 409(改密码走 /change-password)。
     """
-    if is_cross_origin_request(request):
+    if is_cross_origin_request(request, _explicit_cors_origins()):
         raise HTTPException(status_code=403, detail="首次设置密码需要同源访问")
     # 关键: 限制只有服务器主人(本机/内网)能设密码
     client_ip = _client_ip(request)

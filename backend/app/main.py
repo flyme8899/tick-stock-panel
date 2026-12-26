@@ -663,7 +663,8 @@ def _split_origins(raw: str) -> list[str]:
     允许 ``https://a.example.com, https://b.example.com`` 这种带空格的写法 —— 环境变量
     里手写空格是常态, 多一个空格就让整条 CORS 静默失效太难查。
     """
-    return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+    from app.services import api_gateway
+    return api_gateway.split_cors_origins(raw)
 
 
 def _cors_origins() -> list[str]:
@@ -676,15 +677,8 @@ def _cors_origins() -> list[str]:
         跨源访问时, 请显式配置具体来源白名单 (或显式设为 ``*`` 启用无凭据通配)。
       - 仅分隔符/空白的配置 fail-closed 返回空列表, 不再静默回退 ``*``。
     """
-    if "TSP_CORS_ORIGINS" in os.environ:
-        raw = os.environ["TSP_CORS_ORIGINS"].strip()
-    elif "CORS_ALLOW_ORIGINS" in os.environ:
-        raw = os.environ["CORS_ALLOW_ORIGINS"].strip()
-    else:
-        raw = settings.cors_allow_origins.strip()
-    if not raw:
-        return []
-    return _split_origins(raw)
+    from app.services import api_gateway
+    return api_gateway.configured_cors_origins()
 
 
 _CORS_ORIGINS = _cors_origins()

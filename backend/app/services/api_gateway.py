@@ -179,9 +179,9 @@ def resolve_client_ip(
          才解析 XFF; 否则忽略 XFF, 直接返回规范化后的直连 peer。
       2. 存在多条 X-Forwarded-For 头时按接收顺序拼接后以逗号拆分, 从右向左逐跳剥离
          可信代理, 取首个不在可信代理集合内的 IP 作为真实客户端 IP。
-      3. 右向扫描遇到格式异常的跳点时立即 fail-closed 返回 "unknown", 绝不继续向
-         左采信客户端可能伪造的 127.0.0.1。
-      4. 所有跳点均为合法可信代理时返回最左端规范化跳点; 仅含空白/逗号时退回直连 peer。
+      3. 右向扫描遇到格式异常的跳点、或可信代理传入空/纯逗号 X-Forwarded-For 时,
+         立即 fail-closed 返回 "unknown", 绝不退回直连 peer 或采信左端伪造值。
+      4. 所有跳点均为合法可信代理时返回最左端规范化跳点。
     """
     direct = (direct_host or "").strip()
     direct_addr = parse_ip(direct)
@@ -201,7 +201,7 @@ def resolve_client_ip(
             if hop:
                 hops.append(hop)
     if not hops:
-        return direct_norm
+        return "unknown"
 
     for hop in reversed(hops):
         addr = parse_ip(hop)
@@ -211,6 +211,36 @@ def resolve_client_ip(
             return str(addr)
     first_addr = parse_ip(hops[0])
     return str(first_addr) if first_addr is not None else "unknown"
+
+
+def split_cors_origins(raw: str) -> list[str]:
+    """逗号分隔的来源列表 → 去空白、去尾部斜杠、去空项。"""
+    return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+
+
+def configured_cors_origins() -> list[str]:
+    """读取当前配置的 CORS 允许来源列表 (默认空 = 仅同源)。
+
+    优先级: TSP_CORS_ORIGINS > CORS_ALLOW_ORIGINS > settings.cors_allow_origins。
+    """
+    if "TSP_CORS_ORIGINS" in os.environ:
+        raw = os.environ["TSP_CORS_ORIGINS"].strip()
+    elif "CORS_ALLOW_ORIGINS" in os.environ:
+        raw = os.environ["CORS_ALLOW_ORIGINS"].strip()
+    else:
+        from app.config import settings
+        raw = settings.cors_allow_origins.strip()
+    if not raw:
+        return []
+    return split_cors_origins(raw)
+
+
+def explicit_cors_origins() -> tuple[str, ...]:
+    """返回排除通配 '*' 后的显式 CORS 白名单 (用于管理面与 CSRF 跨站校验)。"""
+    return tuple(
+        origin for origin in configured_cors_origins()
+        if origin != "*" and origin.lower() != "null"
+    )
 
 # (method, 路径前缀, scope) — method 用 "*" 表示任意; 顺序敏感, 具体规则在前
 _RULES: list[tuple[str, str, str]] = [
