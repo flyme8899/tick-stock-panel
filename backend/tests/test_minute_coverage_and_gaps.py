@@ -336,3 +336,126 @@ def test_minute_gap_management_endpoints_require_manage_auth(
         r_ok = client.post("/api/data/minute/gaps/scan", json={"asset_type": "all"})
         assert r_ok.status_code == 200
         assert r_ok.json()["status"] == "ok"
+
+
+def test_partial_symbol_repair_and_scan_preserve_other_symbols_on_same_day(tmp_path: Path) -> None:
+    """R2 P2-1: 局部标的补拉或局部扫描仅更新 scoped_symbols，绝不误删同日其他标的缺口。"""
+    day = date(2026, 12, 18)
+    _write_daily(
+        tmp_path,
+        "stock",
+        day,
+        [("000001.SZ", 1000.0, 10000.0), ("600519.SH", 2000.0, 300000.0)],
+    )
+    _write_minute(
+        tmp_path,
+        "stock",
+        day,
+        pl.concat(
+            [
+                _make_minute_df("000001.SZ", day, timestamps=_full_day_timestamps(day)[:100]),
+                _make_minute_df("600519.SH", day, timestamps=_full_day_timestamps(day)[:80]),
+            ]
+        ),
+    )
+
+    stock_dir = tmp_path / "kline_minute"
+    full_scan = minute_gaps.scan_minute_gaps(
+        stock_dir,
+        today=date(2026, 12, 21),
+        now_hm=(16, 0),
+    )
+    assert sorted(g["symbol"] for g in full_scan["gaps"]) == ["000001.SZ", "600519.SH"]
+    minute_gaps.record_gap_scan(tmp_path, "stock", full_scan)
+
+    # 仅对 000001.SZ 执行局部补拉：把 000001.SZ 补满 240 根，同时保留 600519.SH 的残缺数据
+    repo = KlineRepository(DataStore(tmp_path))
+
+    def _fake_sync(syms: list[str], target_day: date, asset: str) -> int:
+        assert syms == ["000001.SZ"]
+        part = stock_dir / f"date={target_day.isoformat()}" / "part.parquet"
+        existing = pl.read_parquet(part).filter(~pl.col("symbol").is_in(syms))
+        fixed = _make_minute_df("000001.SZ", target_day)
+        pl.concat([existing, fixed]).sort(["symbol", "datetime"]).write_parquet(part)
+        return fixed.height
+
+    res = minute_gaps.repair_minute_gaps(
+        repo,
+        None,
+        asset_type="stock",
+        dates=[day.isoformat()],
+        symbols=["000001.SZ"],
+        now=datetime(2026, 12, 21, 16, 0),
+        sync_fn=_fake_sync,
+    )
+    assert res["status"] == "ok"
+    assert res["remaining_gaps"] == 0
+
+    state = minute_gaps.load_gap_state(tmp_path, asset_type="stock")
+    assert state["total_gaps"] == 1
+    remaining_gaps = state["by_asset"]["stock"]["gaps"]
+    assert len(remaining_gaps) == 1
+    assert remaining_gaps[0]["symbol"] == "600519.SH"
+    assert remaining_gaps[0]["date"] == day.isoformat()
+
+
+def test_half_corrupt_manifest_does_not_pollute_summary_symbols(tmp_path: Path) -> None:
+    """R2 P3-2: 半损坏 manifest（合法 stamp/date/symbols 但非法 rows）不得污染 symbols_covered 或 rows。"""
+    import json
+
+    d1 = date(2026, 12, 18)
+    d2 = date(2026, 12, 21)
+    _write_daily(tmp_path, "stock", d1, [("600001.SH", 1000.0, 10000.0)])
+    p1 = _write_minute(tmp_path, "stock", d1, _make_minute_df("600001.SH", d1))
+    assert minute_coverage.refresh_partition_manifest(p1) is not None
+
+    _write_daily(tmp_path, "stock", d2, [("600002.SH", 1000.0, 10000.0)])
+    p2 = _write_minute(tmp_path, "stock", d2, _make_minute_df("600002.SH", d2))
+    stamp2 = minute_coverage.signature(p2)
+
+    for bad_rows in ("not-an-int", True, -10):
+        (p2.parent / "minute-coverage.json").write_text(
+            json.dumps(
+                {
+                    "stamp": stamp2,
+                    "symbols": ["POISON_SYM.SH"],
+                    "result": {"date": d2.isoformat(), "rows": bad_rows, "level": "full"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        agg = minute_coverage.summary(tmp_path / "kline_minute")
+        assert agg["full_days"] == 1
+        assert agg["unknown_days"] == 1
+        assert agg["symbols_covered"] == 1
+        assert agg["rows"] == 240
+
+
+def test_minute_post_endpoints_reject_non_object_json_with_400(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P3-1: POST 传入非 JSON 对象（如 [] / 标量 / 坏 JSON）统一返回 HTTP 400 而非 500。"""
+    monkeypatch.setattr(auth_service, "is_configured", lambda: True)
+    monkeypatch.setattr(auth_service, "is_valid_session", lambda t: t == "admin-session")
+    monkeypatch.delenv("TSP_CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+
+    app = FastAPI()
+    app.include_router(data_api.router)
+    app.state.repo = KlineRepository(DataStore(tmp_path))
+    app.state.capabilities = SimpleNamespace(has=lambda cap: False)
+
+    with TestClient(app, base_url="http://127.0.0.1:3018", client=("127.0.0.1", 50000)) as client:
+        client.cookies.set(auth_api.COOKIE_NAME, "admin-session")
+        for path in (
+            "/api/data/minute/gaps/scan",
+            "/api/data/minute/gaps/repair",
+            "/api/data/minute/gaps/clear",
+        ):
+            assert client.post(path, json=[]).status_code == 400
+            assert client.post(path, json="bad").status_code == 400
+            assert (
+                client.post(path, content=b"{not-json", headers={"Content-Type": "application/json"}).status_code
+                == 400
+            )

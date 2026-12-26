@@ -1,6 +1,8 @@
 """数据画像 API —— 让前端知道"我们本地有什么数据"。"""
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 from datetime import date, datetime, timezone
@@ -800,6 +802,20 @@ def refresh_cache(request: Request) -> dict:
 # --------------------------------------------------------------------------- #
 
 
+async def _parse_json_object(request: Request) -> dict:
+    """解析可选 JSON 请求体并强制校验为 dict（非对象如 []/标量/坏 JSON 统一返回 HTTP 400）。"""
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"请求体 JSON 格式非法: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="请求体必须为 JSON 对象")
+    return parsed
+
+
 @router.get("/minute/coverage")
 def minute_coverage_status(request: Request) -> dict:
     """只读返回股票与 ETF 分钟覆盖摘要与持久化缺口计数（热路径零 Parquet 扫描）。"""
@@ -832,59 +848,66 @@ def get_minute_gaps(
 
 @router.post("/minute/gaps/scan", dependencies=_MANAGE)
 async def scan_minute_gaps_endpoint(request: Request) -> dict:
-    """扫描股票/ETF 分钟分区缺口、刷新覆盖清单并持久化缺口状态。"""
+    """扫描股票/ETF 分钟分区缺口、刷新覆盖清单并持久化缺口状态（重 IO 在工作线程执行）。"""
     from app.market_time import cn_now
     from app.services import minute_gaps
 
-    body = {}
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
+    body = await _parse_json_object(request)
     asset_type = str(body.get("asset_type") or "all").strip().lower()
     if asset_type not in ("all", "stock", "etf"):
         raise HTTPException(status_code=400, detail="asset_type 仅支持 stock/etf/all")
     symbols = body.get("symbols")
+    if symbols is not None and (not isinstance(symbols, list) or not all(isinstance(s, str) for s in symbols)):
+        raise HTTPException(status_code=400, detail="symbols 必须为字符串数组或省略")
     dates = body.get("dates")
-    limit = int(body.get("limit") or minute_gaps.MAX_GAP_ROWS)
-    if limit < 1 or limit > 20000:
+    if dates is not None and (not isinstance(dates, list) or not all(isinstance(d, str) for d in dates)):
+        raise HTTPException(status_code=400, detail="dates 必须为字符串数组或省略")
+    raw_limit = body.get("limit", minute_gaps.MAX_GAP_ROWS)
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1 or raw_limit > 20000:
         raise HTTPException(status_code=400, detail="limit 必须在 1..20000 之间")
 
     data_dir = request.app.state.repo.store.data_dir
     now = cn_now()
     assets = ("stock", "etf") if asset_type == "all" else (asset_type,)
-    results: dict[str, dict] = {}
-    for asset in assets:
-        folder = minute_gaps.minute_dir_for_asset(data_dir, asset)
-        res = minute_gaps.scan_minute_gaps(
-            folder,
-            today=now.date(),
-            now_hm=(now.hour, now.minute),
-            symbols=symbols,
-            dates=dates,
-            limit=limit,
-        )
-        minute_gaps.record_gap_scan(data_dir, asset, res)
-        results[asset] = res
+    scoped_symbols = set(symbols) if symbols else None
+
+    def _run_scan() -> dict:
+        results: dict[str, dict] = {}
+        for asset in assets:
+            folder = minute_gaps.minute_dir_for_asset(data_dir, asset)
+            res = minute_gaps.scan_minute_gaps(
+                folder,
+                today=now.date(),
+                now_hm=(now.hour, now.minute),
+                symbols=symbols,
+                dates=dates,
+                limit=raw_limit,
+            )
+            minute_gaps.record_gap_scan(
+                data_dir,
+                asset,
+                res,
+                scoped_symbols=scoped_symbols,
+            )
+            results[asset] = res
+        return {
+            "status": "ok",
+            "results": results,
+            "persisted_gaps": minute_gaps.load_gap_state(data_dir, asset_type=asset_type),
+        }
+
+    payload = await asyncio.to_thread(_run_scan)
     invalidate_data_cache("minute")
     invalidate_data_cache("etf_minute")
-    return {
-        "status": "ok",
-        "results": results,
-        "persisted_gaps": minute_gaps.load_gap_state(data_dir, asset_type=asset_type),
-    }
+    return payload
 
 
 @router.post("/minute/gaps/repair", dependencies=_MANAGE)
 async def repair_minute_gaps_endpoint(request: Request) -> dict:
-    """按日期/范围与资产类型补拉分钟缺口并幂等清理已补齐登记。"""
+    """按日期/范围与资产类型补拉分钟缺口并幂等清理已补齐登记（重 IO 在工作线程执行）。"""
     from app.services import minute_gaps
 
-    body = {}
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
+    body = await _parse_json_object(request)
     asset_type = str(body.get("asset_type") or "stock").strip().lower()
     if asset_type not in ("stock", "etf"):
         raise HTTPException(status_code=400, detail="asset_type 仅支持 stock/etf")
@@ -899,7 +922,8 @@ async def repair_minute_gaps_endpoint(request: Request) -> dict:
     repo = request.app.state.repo
     capset = getattr(request.app.state, "capabilities", None)
     try:
-        res = minute_gaps.repair_minute_gaps(
+        res = await asyncio.to_thread(
+            minute_gaps.repair_minute_gaps,
             repo,
             capset,
             asset_type=asset_type,
@@ -920,16 +944,13 @@ async def clear_minute_gaps_endpoint(request: Request) -> dict:
     """清理持久化的分钟缺口登记（可按资产与日期过滤）。"""
     from app.services import minute_gaps
 
-    body = {}
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
+    body = await _parse_json_object(request)
     asset_type = str(body.get("asset_type") or "all").strip().lower()
     if asset_type not in ("all", "stock", "etf"):
         raise HTTPException(status_code=400, detail="asset_type 仅支持 stock/etf/all")
     data_dir = request.app.state.repo.store.data_dir
-    state = minute_gaps.clear_gap_state(
+    state = await asyncio.to_thread(
+        minute_gaps.clear_gap_state,
         data_dir,
         asset_type=asset_type,
         dates=body.get("dates"),
@@ -942,17 +963,17 @@ async def reconcile_etf_adjustments_endpoint(request: Request) -> dict:
     """基于原始 ETF 日线与最新除权因子精准重算历史前复权 enriched 并失效分钟复权缓存。"""
     from app.services import etf_adjustment
 
-    body = {}
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
+    body = await _parse_json_object(request)
     symbols = body.get("symbols")
     if symbols is not None and not isinstance(symbols, list):
         raise HTTPException(status_code=400, detail="symbols 必须为字符串数组或省略")
     repo = request.app.state.repo
     try:
-        res = etf_adjustment.reconcile_etf_adjustments(repo, symbols=symbols)
+        res = await asyncio.to_thread(
+            etf_adjustment.reconcile_etf_adjustments,
+            repo,
+            symbols=symbols,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "ok", **res}
@@ -985,14 +1006,10 @@ def get_daily_health(
 
 @router.post("/daily/health/scan", dependencies=_MANAGE)
 async def scan_daily_health_endpoint(request: Request) -> dict:
-    """扫描历史日 K 异常（坏 OHLC / 零成交 / 上市前脏行 / 快照残留 / 行数骤降）并持久化待修清单。"""
+    """扫描历史日 K 异常并持久化待修清单（重 IO 在工作线程执行）。"""
     from app.services import data_integrity
 
-    body = {}
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
+    body = await _parse_json_object(request)
     raw_start = body.get("start_date")
     raw_end = body.get("end_date")
     try:
@@ -1000,18 +1017,19 @@ async def scan_daily_health_endpoint(request: Request) -> dict:
         e_date = date.fromisoformat(str(raw_end)) if raw_end else None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"日期格式错误: {exc}") from exc
-    lookback = int(body.get("lookback_days") or data_integrity.SCAN_WINDOW_DAYS)
-    if lookback < 1 or lookback > 3650:
+    raw_lookback = body.get("lookback_days", data_integrity.SCAN_WINDOW_DAYS)
+    if isinstance(raw_lookback, bool) or not isinstance(raw_lookback, int) or raw_lookback < 1 or raw_lookback > 3650:
         raise HTTPException(status_code=400, detail="lookback_days 必须在 1..3650 之间")
 
     data_dir = request.app.state.repo.store.data_dir
     try:
-        return data_integrity.scan_daily_health(
+        return await asyncio.to_thread(
+            data_integrity.scan_daily_health,
             data_dir,
             assets=body.get("assets"),
             start_date=s_date,
             end_date=e_date,
-            lookback_days=lookback,
+            lookback_days=raw_lookback,
             check_zero_volume=bool(body.get("check_zero_volume", True)),
             persist=bool(body.get("persist", True)),
         )
@@ -1021,14 +1039,10 @@ async def scan_daily_health_endpoint(request: Request) -> dict:
 
 @router.post("/daily/repair-issues", dependencies=_MANAGE)
 async def repair_daily_issues_endpoint(request: Request) -> dict:
-    """按持久化待修清单（或显式异常列表）执行先备份后修补与衍生重算。"""
+    """按持久化待修清单（或显式异常列表）执行先备份后修补与衍生重算（重 IO 在工作线程执行）。"""
     from app.services import daily_health, data_integrity, repair_daily
 
-    body = {}
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
+    body = await _parse_json_object(request)
 
     repo = request.app.state.repo
     capset = getattr(request.app.state, "capabilities", None)
@@ -1040,6 +1054,8 @@ async def repair_daily_issues_endpoint(request: Request) -> dict:
         if not isinstance(raw_issues, list):
             raise HTTPException(status_code=400, detail="issues 必须为列表")
         for item in raw_issues:
+            if not isinstance(item, dict):
+                raise HTTPException(status_code=400, detail="issues 条目必须为 JSON 对象")
             try:
                 asset = str(item.get("asset_type") or data_integrity.TABLE_FAMILY.get(item.get("table", ""), ""))
                 table = item.get("table") or data_integrity.FAMILY_TABLE[asset]
@@ -1073,12 +1089,18 @@ async def repair_daily_issues_endpoint(request: Request) -> dict:
     if not issues:
         return {"status": "noop", "repaired_partitions": 0, "pending_remaining": 0}
 
+    check_zero_vol = body.get("check_zero_volume")
+    if check_zero_vol is not None and not isinstance(check_zero_vol, bool):
+        raise HTTPException(status_code=400, detail="check_zero_volume 必须为布尔值或省略")
+
     try:
-        return repair_daily.repair_integrity_issues(
+        return await asyncio.to_thread(
+            repair_daily.repair_integrity_issues,
             repo,
             capset,
             issues,
             recompute=bool(body.get("recompute", True)),
+            check_zero_volume=check_zero_vol,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1089,15 +1111,11 @@ async def clear_daily_health_endpoint(request: Request) -> dict:
     """显式清理持久化的日 K 待修状态（需 confirm=true）。"""
     from app.services import daily_health
 
-    body = {}
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        pass
+    body = await _parse_json_object(request)
     if not body.get("confirm"):
         raise HTTPException(status_code=400, detail="需传 confirm: true 以确认清理")
     assets = body.get("assets")
     asset_set = set(assets) if isinstance(assets, list) and assets else None
     data_dir = request.app.state.repo.store.data_dir
-    snap = daily_health.clear_assets(data_dir, asset_set)
+    snap = await asyncio.to_thread(daily_health.clear_assets, data_dir, asset_set)
     return {"status": "ok", "pending_count": len(snap["entries"]), "revisions": snap["revisions"]}

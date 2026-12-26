@@ -494,14 +494,38 @@ def invalid_daily_rows(
 
     is_zero_vol: pl.Expr = pl.lit(False)
     if check_zero_volume and ("volume" in df.columns or "amount" in df.columns):
-        zero_checks = []
-        if "volume" in df.columns:
+        # 正常平盘停牌 (O == H == L == C 且 volume == 0 且 amount == 0) 不判为异常零成交；
+        # 真异常零成交仅含:
+        #   1. volume 或 amount 为空；
+        #   2. 量额矛盾 (volume == 0 且 amount > 0，或 volume > 0 且 amount == 0)；
+        #   3. 价格有波动 (high != low 或 open != close) 却 volume == 0 且 amount == 0。
+        if all(col in df.columns for col in _OHLC_COLS):
+            o, h, l, cl = (pl.col(f"__f_{c}") for c in _OHLC_COLS)
+            is_flat_price = (
+                ((h - l).abs() <= _OHLC_TOL)
+                & ((o - cl).abs() <= _OHLC_TOL)
+                & ((o - l).abs() <= _OHLC_TOL)
+            ).fill_null(False)
+        else:
+            is_flat_price = pl.lit(False)
+
+        if "volume" in df.columns and "amount" in df.columns:
             vc = pl.col("__f_volume")
-            zero_checks.append(vc.is_null() | (vc <= 0))
-        if "amount" in df.columns:
             ac = pl.col("__f_amount")
-            zero_checks.append(ac.is_null() | (ac <= 0))
-        is_zero_vol = pl.any_horizontal(zero_checks).fill_null(True)
+            is_flat_halt = is_flat_price & (vc == 0) & (ac == 0)
+            is_zero_vol = (
+                vc.is_null()
+                | ac.is_null()
+                | ((vc == 0) & (ac > 0))
+                | ((vc > 0) & (ac == 0))
+                | ((vc == 0) & (ac == 0) & ~is_flat_halt)
+            ).fill_null(True)
+        elif "volume" in df.columns:
+            vc = pl.col("__f_volume")
+            is_zero_vol = (vc.is_null() | ((vc == 0) & ~is_flat_price)).fill_null(True)
+        else:
+            ac = pl.col("__f_amount")
+            is_zero_vol = (ac.is_null() | ((ac == 0) & ~is_flat_price)).fill_null(True)
 
     is_pre_listing: pl.Expr = pl.lit(False)
     if listing_dates and "symbol" in df.columns:

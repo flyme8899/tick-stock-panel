@@ -152,17 +152,31 @@ def summary(folder: Path, days: list[str] | None = None) -> dict[str, Any]:
         manifest = _manifest(part)
         try:
             saved = json.loads(manifest.read_bytes())
-            if saved.get("stamp") != signature(part):
+            if not isinstance(saved, dict) or saved.get("stamp") != signature(part):
                 unknown_dates.append(day)
                 continue
             row = saved.get("result")
             if not isinstance(row, dict) or row.get("date") != day:
                 unknown_dates.append(day)
                 continue
-            symbols.update(saved.get("symbols") or ())
-            rows += int(row.get("rows", 0))
-            checked += 1
+            raw_rows = row.get("rows", 0)
+            if isinstance(raw_rows, bool) or not isinstance(raw_rows, int) or raw_rows < 0:
+                unknown_dates.append(day)
+                continue
+            raw_symbols = saved.get("symbols")
+            if not isinstance(raw_symbols, list) or not all(
+                isinstance(s, str) and s for s in raw_symbols
+            ):
+                unknown_dates.append(day)
+                continue
             level = row.get("level")
+            if level not in ("full", "partial", "unknown"):
+                unknown_dates.append(day)
+                continue
+            # 全部字段校验通过后再合并汇总，避免半损坏 manifest 污染 symbols/rows
+            symbols.update(raw_symbols)
+            rows += raw_rows
+            checked += 1
             if level == "full":
                 full.append(day)
             elif level == "partial":

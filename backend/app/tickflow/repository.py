@@ -2577,29 +2577,12 @@ class KlineRepository:
         elif asset_type == "etf":
             self.append_etf_enriched(df)
 
-    def replace_daily_rows(
-        self,
-        asset_type: str,
-        trade_date: date,
-        frame: pl.DataFrame,
-        *,
-        symbols: list[str] | None = None,
-        remove_symbols: list[str] | None = None,
-    ) -> int:
-        """在写锁 + 跨进程分区锁内原子替换指定交易日的原始日 K 行（供安全备份修补使用）。
+    @staticmethod
+    def _partition_lock_key(table: str, ds: str) -> str:
+        """统一日线/enriched 分区跨进程锁键（append / replace / remove 共享同一锁键）。"""
+        return f"daily_partition:{table}:{ds}"
 
-        - `symbols=None` 表示整日替换；
-        - `symbols` 非空表示仅替换指定标的并清理 `remove_symbols`，其余标的保持原样；
-        - 拒绝符号链接与越出 `data_dir` 的路径，落盘统一走 `_atomic_write_parquet`。
-        """
-        table = {
-            "stock": "kline_daily",
-            "etf": "kline_etf_daily",
-            "index": "kline_index_daily",
-        }.get(asset_type)
-        if not table:
-            raise ValueError(f"不支持的资产类型: {asset_type}")
-
+    def _validate_partition_path(self, table: str, trade_date: date) -> tuple[str, Path]:
         root = Path(self.store.data_dir).resolve()
         ds = trade_date.isoformat()
         out = Path(self.store.data_dir) / table / f"date={ds}" / "part.parquet"
@@ -2615,7 +2598,32 @@ class KlineRepository:
             resolved_out.relative_to(root)
         except ValueError as exc:
             raise ValueError(f"日K修复目标路径越界: {out}") from exc
+        return ds, out
 
+    def replace_daily_rows(
+        self,
+        asset_type: str,
+        trade_date: date,
+        frame: pl.DataFrame,
+        *,
+        symbols: list[str] | None = None,
+        remove_symbols: list[str] | None = None,
+    ) -> int:
+        """在写锁 + 跨进程分区锁内原子替换指定交易日的原始日 K 行（供安全备份修补使用）。
+
+        - `symbols=None` 表示整日替换；
+        - `symbols` 非空表示仅替换指定标的并清理 `remove_symbols`，其余标的保持原样；
+        - 拒绝符号链接与越出 `data_dir` 的路径，锁键与 `_write_daily_partition` 完全共享。
+        """
+        table = {
+            "stock": "kline_daily",
+            "etf": "kline_etf_daily",
+            "index": "kline_index_daily",
+        }.get(asset_type)
+        if not table:
+            raise ValueError(f"不支持的资产类型: {asset_type}")
+
+        ds, out = self._validate_partition_path(table, trade_date)
         out.parent.mkdir(parents=True, exist_ok=True)
         drop_set = set(remove_symbols or ())
         if symbols is not None:
@@ -2623,7 +2631,7 @@ class KlineRepository:
 
         with partition_writer(
             self.store.data_dir,
-            f"daily_replace:{table}:{ds}",
+            self._partition_lock_key(table, ds),
             retry_s=0.2,
             attempts=10,
             on_busy="info",
@@ -2655,6 +2663,70 @@ class KlineRepository:
                     merged = merged.unique(subset=["symbol", "date"], keep="last").sort(["symbol", "date"])
                 self._atomic_write_parquet(merged, out)
                 return merged.height
+
+    def remove_enriched_rows(
+        self,
+        asset_type: str,
+        trade_date: date,
+        remove_symbols: list[str],
+    ) -> int:
+        """在写锁 + 共享跨进程分区锁内原子剔除 enriched 分区中已删除标的的残留行。
+
+        返回实际移除的行数。与 `append_enriched*` 共享同一跨进程分区锁键与 `EnrichedPublication`。
+        """
+        if not remove_symbols:
+            return 0
+        table = {
+            "stock": "kline_daily_enriched",
+            "etf": "kline_etf_enriched",
+            "index": "kline_index_enriched",
+        }.get(asset_type)
+        if not table:
+            raise ValueError(f"不支持的资产类型: {asset_type}")
+
+        ds, out = self._validate_partition_path(table, trade_date)
+        drop_list = sorted({str(s) for s in remove_symbols if s})
+        if not drop_list:
+            return 0
+        publication = (
+            EnrichedPublication(self.store.data_dir, asset_type, recover=True)
+            if asset_type in {"stock", "etf"}
+            else None
+        )
+
+        with partition_writer(
+            self.store.data_dir,
+            self._partition_lock_key(table, ds),
+            retry_s=0.2,
+            attempts=10,
+            on_busy="info",
+        ):
+            with self._write_lock:
+                existing_snap, _ = self._read_partition_snapshot(out)
+                if existing_snap is None or existing_snap.is_empty() or "symbol" not in existing_snap.columns:
+                    return 0
+                kept = existing_snap.filter(~pl.col("symbol").is_in(drop_list))
+                removed = existing_snap.height - kept.height
+                if removed <= 0:
+                    return 0
+                if kept.is_empty():
+                    if publication is not None:
+                        publication.begin()
+                        try:
+                            if out.exists():
+                                out.unlink()
+                                publication.mark_changed()
+                            publication.commit()
+                        except BaseException:
+                            publication.abandon()
+                            raise
+                    elif out.exists():
+                        out.unlink()
+                    return removed
+                if {"symbol", "date"}.issubset(kept.columns):
+                    kept = kept.sort(["symbol", "date"])
+                self._write_partition_locked(out, kept, existing_snap, publication)
+                return removed
 
     def save_index_instruments(self, df: pl.DataFrame) -> None:
         """保存指数标的维表。"""
@@ -2796,7 +2868,14 @@ class KlineRepository:
             ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
             out = base / f"date={ds}" / "part.parquet"
             out.parent.mkdir(parents=True, exist_ok=True)
-            self._optimistic_upsert_partition(out, date_df, publication)
+            with partition_writer(
+                self.store.data_dir,
+                self._partition_lock_key(table, ds),
+                retry_s=0.2,
+                attempts=10,
+                on_busy="info",
+            ):
+                self._optimistic_upsert_partition(out, date_df, publication)
 
     @staticmethod
     def _stat_fingerprint(st: os.stat_result) -> tuple[int, int, int, int]:

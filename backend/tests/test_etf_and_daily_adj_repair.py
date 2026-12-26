@@ -499,3 +499,384 @@ def test_etf_and_daily_health_endpoints_auth_and_zero_parquet_read(
         r_read = client.get("/api/data/daily/health")
         assert r_read.status_code == 200
         assert r_read.json()["pending_count"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# 3. Wave 2 PR-4 R2 对抗回归测试（P1-1 / P2-2 / P2-3 / P2-4 / P3-1 / P3-2）
+# --------------------------------------------------------------------------- #
+
+
+def test_pre_listing_repair_purges_enriched_and_preserves_unrepaired_same_day_pending(
+    tmp_path: Path,
+) -> None:
+    """R2 P1-1: pre_listing 修复同步剔除 kline_daily 与 kline_daily_enriched 中的 NEW.SZ，且保留同日其他未修标的。"""
+    inst_dir = tmp_path / "instruments"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "symbol": ["NEW.SZ", "600001.SH", "600004.SH"],
+            "listing_date": ["2026-12-20", "2020-01-01", "2020-01-01"],
+        }
+    ).write_parquet(inst_dir / "instruments.parquet")
+
+    day = date(2026, 12, 10)
+    # 原始日 K 同时含 NEW.SZ (上市前脏行)、600001.SH (坏 OHLC 未在本轮修补) 与 600004.SH (正常)
+    _write_stock_daily_part(
+        tmp_path,
+        day,
+        pl.DataFrame(
+            {
+                "symbol": ["NEW.SZ", "600001.SH", "600004.SH"],
+                "date": [day] * 3,
+                "open": [5.0, 10.0, 15.0],
+                "high": [5.2, 9.0, 15.5],   # 600001.SH: low > high
+                "low": [4.8, 11.0, 14.5],
+                "close": [5.0, 10.0, 15.2],
+                "volume": [500.0, 1000.0, 2000.0],
+                "amount": [2500.0, 10000.0, 30000.0],
+                "quote_ts": [None] * 3,
+            }
+        ),
+    )
+    # 同步造一份历史 kline_daily_enriched，确保 NEW.SZ 也在 enriched 分区中存在
+    enr_part = tmp_path / "kline_daily_enriched" / f"date={day.isoformat()}" / "part.parquet"
+    enr_part.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "symbol": ["NEW.SZ", "600001.SH", "600004.SH"],
+            "date": [day] * 3,
+            "open": [5.0, 10.0, 15.0],
+            "high": [5.2, 10.5, 15.5],
+            "low": [4.8, 9.5, 14.5],
+            "close": [5.0, 10.0, 15.2],
+            "volume": [500.0, 1000.0, 2000.0],
+            "amount": [2500.0, 10000.0, 30000.0],
+            "raw_close": [5.0, 10.0, 15.2],
+            "raw_high": [5.2, 10.5, 15.5],
+            "raw_low": [4.8, 9.5, 14.5],
+        }
+    ).write_parquet(enr_part)
+
+    # 先全量扫描持久化：同日记录 NEW.SZ (pre_listing) 与 600001.SH (bad_ohlc) 两条待修
+    scan = data_integrity.scan_daily_health(
+        tmp_path,
+        assets=["stock"],
+        start_date=day,
+        end_date=day,
+        today=date(2026, 12, 22),
+        persist=True,
+    )
+    assert scan["pending_total"] == 2
+
+    # 仅修补 NEW.SZ 的 pre_listing，不修同日的 600001.SH
+    repo = KlineRepository(DataStore(tmp_path))
+    pre_issue = data_integrity.IntegrityIssue(
+        day=day,
+        table="kline_daily",
+        kind="pre_listing",
+        symbols=("NEW.SZ",),
+        reason="上市前脏行",
+    )
+    res = repair_daily.repair_integrity_issues(repo, None, [pre_issue], recompute=True)
+    assert res["status"] == "ok"
+    assert res["removed_enriched_rows"] == 1
+    assert res["pending_remaining"] == 1
+
+    # 原始日 K 与 enriched 均已彻底清除 NEW.SZ，且正常标的 600004.SH 完整保留
+    daily_syms = pl.read_parquet(
+        tmp_path / "kline_daily" / f"date={day.isoformat()}" / "part.parquet"
+    )["symbol"].to_list()
+    enr_syms = pl.read_parquet(enr_part)["symbol"].to_list()
+    assert "NEW.SZ" not in daily_syms
+    assert "NEW.SZ" not in enr_syms
+    assert "600004.SH" in daily_syms
+    assert "600004.SH" in enr_syms
+
+    # 同日未修的 600001.SH 必须仍在 daily_health 待修列表，且 needs_raw / needs_enriched 均未误清
+    daily_health.invalidate_cache(tmp_path)
+    remaining_entries = daily_health.snapshot(tmp_path)["entries"]
+    assert len(remaining_entries) == 1
+    assert remaining_entries[0]["symbol"] == "600001.SH"
+    assert remaining_entries[0]["day"] == day.isoformat()
+    assert remaining_entries[0]["needs_raw"] is True
+    assert remaining_entries[0]["needs_enriched"] is True
+
+
+def test_zero_volume_allows_flat_halt_but_flags_price_move_or_mismatch(tmp_path: Path) -> None:
+    """R2 P2-2: 正常平盘停牌 (O=H=L=C, vol=0, amt=0) 放行；价差非零零成交或量额矛盾精准检出。"""
+    day = date(2026, 12, 10)
+    df = pl.DataFrame(
+        {
+            "symbol": ["HALT.SH", "MOVE0.SH", "VOL_ONLY.SH", "AMT_ONLY.SH", "NEG_VOL.SH", "NORMAL.SH"],
+            "date": [day] * 6,
+            "open": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+            "high": [10.0, 10.5, 10.0, 10.0, 10.0, 10.3],
+            "low": [10.0, 9.5, 10.0, 10.0, 10.0, 9.8],
+            "close": [10.0, 10.2, 10.0, 10.0, 10.0, 10.1],
+            "volume": [0.0, 0.0, 100.0, 0.0, -5.0, 1000.0],
+            "amount": [0.0, 0.0, 0.0, 5000.0, 0.0, 10100.0],
+        }
+    )
+    flagged = data_integrity.invalid_daily_rows(df, day, check_zero_volume=True)
+    by_sym = dict(zip(flagged["symbol"].to_list(), flagged["_anomaly_kind"].to_list(), strict=True))
+    assert "HALT.SH" not in by_sym
+    assert "NORMAL.SH" not in by_sym
+    assert by_sym["MOVE0.SH"] == "zero_volume"
+    assert by_sym["VOL_ONLY.SH"] == "zero_volume"
+    assert by_sym["AMT_ONLY.SH"] == "zero_volume"
+    assert by_sym["NEG_VOL.SH"] == "bad_ohlc"
+
+    # check_zero_volume=False 显式透传给 repair_integrity_issues 生效
+    part = _write_stock_daily_part(
+        tmp_path,
+        day,
+        pl.DataFrame(
+            {
+                "symbol": ["600001.SH"],
+                "date": [day],
+                "open": [10.0],
+                "high": [9.0],
+                "low": [11.0],
+                "close": [10.0],
+                "volume": [100.0],
+                "amount": [1000.0],
+                "quote_ts": [None],
+            }
+        ),
+    )
+    repo = KlineRepository(DataStore(tmp_path))
+    issue = data_integrity.IntegrityIssue(day=day, table="kline_daily", kind="bad_ohlc", symbols=("600001.SH",))
+
+    def _move_zero_vol_fetcher(target, syms):
+        return pl.DataFrame(
+            {
+                "symbol": syms,
+                "date": [target.day] * len(syms),
+                "open": [10.0] * len(syms),
+                "high": [10.5] * len(syms),
+                "low": [9.5] * len(syms),
+                "close": [10.2] * len(syms),
+                "volume": [0.0] * len(syms),
+                "amount": [0.0] * len(syms),
+                "quote_ts": [None] * len(syms),
+            }
+        )
+
+    with pytest.raises(ValueError, match="仍存在异常行"):
+        repair_daily.repair_integrity_issues(
+            repo, None, [issue], fetch_frames=_move_zero_vol_fetcher, check_zero_volume=True,
+        )
+    ok = repair_daily.repair_integrity_issues(
+        repo, None, [issue], fetch_frames=_move_zero_vol_fetcher, check_zero_volume=False, recompute=False,
+    )
+    assert ok["status"] == "ok"
+    assert part.is_file()
+
+
+def test_stage2_failure_auto_rolls_back_modified_and_deletes_created_partitions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P2-3: Stage 2 替换后复检失败自动调用 restore_daily_backup，恢复旧分区并删除新建分区。"""
+    d_exist = date(2026, 12, 10)
+    d_missing = date(2026, 12, 11)
+    exist_part = _write_stock_daily_part(
+        tmp_path,
+        d_exist,
+        pl.DataFrame(
+            {
+                "symbol": ["600001.SH"],
+                "date": [d_exist],
+                "open": [10.0],
+                "high": [9.0],  # 坏 OHLC
+                "low": [11.0],
+                "close": [10.0],
+                "volume": [1000.0],
+                "amount": [10000.0],
+                "quote_ts": [None],
+            }
+        ),
+    )
+    orig_bytes = exist_part.read_bytes()
+    created_part = tmp_path / "kline_daily" / f"date={d_missing.isoformat()}" / "part.parquet"
+    assert not created_part.exists()
+
+    repo = KlineRepository(DataStore(tmp_path))
+    issues = [
+        data_integrity.IntegrityIssue(day=d_exist, table="kline_daily", kind="bad_ohlc", symbols=("600001.SH",)),
+        data_integrity.IntegrityIssue(day=d_missing, table="kline_daily", kind="missing", symbols=("600001.SH",)),
+    ]
+
+    def _good_fetcher(target, syms):
+        return pl.DataFrame(
+            {
+                "symbol": syms,
+                "date": [target.day] * len(syms),
+                "open": [10.0] * len(syms),
+                "high": [10.5] * len(syms),
+                "low": [9.5] * len(syms),
+                "close": [10.2] * len(syms),
+                "volume": [1000.0] * len(syms),
+                "amount": [10200.0] * len(syms),
+                "quote_ts": [None] * len(syms),
+            }
+        )
+
+    real_inspect = data_integrity.inspect_daily_partition
+
+    def _fail_on_second(root, table, day, **kwargs):
+        if day == d_missing:
+            return [data_integrity.IntegrityIssue(day=day, table=table, kind="corrupt", reason="模拟复检失败")]
+        return real_inspect(root, table, day, **kwargs)
+
+    monkeypatch.setattr(data_integrity, "inspect_daily_partition", _fail_on_second)
+    backup_dir = tmp_path / "auto_rollback_backup"
+    with pytest.raises(ValueError, match="替换后复检仍不通过"):
+        repair_daily.repair_integrity_issues(
+            repo,
+            None,
+            issues,
+            backup_dir=backup_dir,
+            fetch_frames=_good_fetcher,
+        )
+
+    # 旧分区已自动回滚为原始字节，且新建分区已被自动删除
+    assert exist_part.read_bytes() == orig_bytes
+    assert not created_part.exists()
+    import json
+
+    manifest = json.loads((backup_dir / "backup_manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["files"]) == 1
+    assert manifest["created_paths"] == [f"kline_daily/date={d_missing.isoformat()}/part.parquet"]
+
+
+def test_default_fetch_daily_frame_routes_by_asset_type_and_rejects_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P2-4: _default_fetch_daily_frame 按 stock/etf/index 精确分流，未知资产与缺权限显式抛 ValueError。"""
+    from app.services import index_sync, kline_sync, preferences
+
+    calls: list[tuple[str, list[str]]] = []
+    day = date(2026, 12, 10)
+    sample = pl.DataFrame({"symbol": ["X"], "date": [day]})
+
+    monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "tickflow")
+    monkeypatch.setattr(
+        kline_sync,
+        "sync_daily_batch",
+        lambda syms, **kw: (calls.append(("stock", list(syms))), sample)[1],
+    )
+    monkeypatch.setattr(
+        index_sync,
+        "fetch_etf_daily_batch",
+        lambda syms, capset, **kw: (calls.append(("etf", list(syms))), sample)[1],
+    )
+    monkeypatch.setattr(
+        index_sync,
+        "fetch_index_daily_batch",
+        lambda syms, capset, **kw: (calls.append(("index", list(syms))), sample)[1],
+    )
+
+    repo = KlineRepository(DataStore(tmp_path))
+    cap_ok = SimpleNamespace(has=lambda cap: True)
+    cap_none = SimpleNamespace(has=lambda cap: False)
+
+    repair_daily._default_fetch_daily_frame(repo, cap_ok, repair_daily.DailyRepairTarget("stock", day, ("600001.SH",)), ["600001.SH"])
+    repair_daily._default_fetch_daily_frame(repo, cap_ok, repair_daily.DailyRepairTarget("etf", day, ("510300.SH",)), ["510300.SH"])
+    repair_daily._default_fetch_daily_frame(repo, cap_ok, repair_daily.DailyRepairTarget("index", day, ("000300.SH",)), ["000300.SH"])
+    assert calls == [
+        ("stock", ["600001.SH"]),
+        ("etf", ["510300.SH"]),
+        ("index", ["000300.SH"]),
+    ]
+
+    with pytest.raises(ValueError, match="KLINE_DAILY_BATCH"):
+        repair_daily._default_fetch_daily_frame(repo, cap_none, repair_daily.DailyRepairTarget("stock", day, ("600001.SH",)), ["600001.SH"])
+    with pytest.raises(ValueError, match="不支持自动补拉的资产类型"):
+        repair_daily._default_fetch_daily_frame(repo, cap_ok, repair_daily.DailyRepairTarget("bond", day, ("019547.SH",)), ["019547.SH"])
+
+
+def test_restore_daily_backup_fail_closed_on_missing_or_invalid_sha256_and_shared_lock_key(
+    tmp_path: Path,
+) -> None:
+    """R2 P3-2: restore_daily_backup 缺失/非法 sha256 必须 fail-closed 拒收；append/replace/remove 共享锁键。"""
+    import json
+
+    day = date(2026, 12, 10)
+    rel = f"kline_daily/date={day.isoformat()}/part.parquet"
+    prod = _write_stock_daily_part(
+        tmp_path,
+        day,
+        pl.DataFrame({"symbol": ["600001.SH"], "date": [day], "close": [10.0]}),
+    )
+    prod_bytes = prod.read_bytes()
+
+    bdir = tmp_path / "bad_backup"
+    bfile = bdir / rel
+    bfile.parent.mkdir(parents=True, exist_ok=True)
+    bfile.write_bytes(b"tampered")
+
+    for bad_entry in (
+        {"relative_path": rel},
+        {"relative_path": rel, "sha256": ""},
+        {"relative_path": rel, "sha256": "not-a-sha256"},
+    ):
+        (bdir / "backup_manifest.json").write_text(
+            json.dumps({"files": [bad_entry]}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="SHA-256"):
+            repair_daily.restore_daily_backup(tmp_path, bdir)
+        assert prod.read_bytes() == prod_bytes
+
+    # 验证共享分区锁键一致 & remove_enriched_rows 与 append_enriched 并发零冲突
+    assert KlineRepository._partition_lock_key("kline_daily", "2026-12-10") == "daily_partition:kline_daily:2026-12-10"
+    repo = KlineRepository(DataStore(tmp_path))
+    enr_init = pl.DataFrame(
+        {
+            "symbol": ["DEL.SZ", "KEEP.SH"],
+            "date": [day, day],
+            "open": [10.0, 20.0],
+            "high": [10.0, 20.0],
+            "low": [10.0, 20.0],
+            "close": [10.0, 20.0],
+            "volume": [100.0, 200.0],
+            "amount": [1000.0, 4000.0],
+            "raw_close": [10.0, 20.0],
+            "raw_high": [10.0, 20.0],
+            "raw_low": [10.0, 20.0],
+        }
+    )
+    repo.append_enriched(enr_init)
+    removed = repo.remove_enriched_rows("stock", day, ["DEL.SZ"])
+    assert removed == 1
+    after = pl.read_parquet(tmp_path / "kline_daily_enriched" / f"date={day.isoformat()}" / "part.parquet")
+    assert after["symbol"].to_list() == ["KEEP.SH"]
+
+
+def test_etf_and_daily_post_endpoints_reject_non_object_json_with_400(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P3-1: ETF 与日 K 新增 POST 端点收到非 JSON 对象（如 []）稳定返回 400 而非 500。"""
+    monkeypatch.setattr(auth_service, "is_configured", lambda: True)
+    monkeypatch.setattr(auth_service, "is_valid_session", lambda t: t == "admin-session")
+    monkeypatch.delenv("TSP_CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+
+    app = FastAPI()
+    app.include_router(data_api.router)
+    app.state.repo = KlineRepository(DataStore(tmp_path))
+    app.state.capabilities = SimpleNamespace(has=lambda cap: False)
+
+    with TestClient(app, base_url="http://127.0.0.1:3018", client=("127.0.0.1", 50000)) as client:
+        client.cookies.set(auth_api.COOKIE_NAME, "admin-session")
+        for path in (
+            "/api/data/etf/reconcile-adjustments",
+            "/api/data/daily/health/scan",
+            "/api/data/daily/repair-issues",
+            "/api/data/daily/health/clear",
+        ):
+            assert client.post(path, json=[]).status_code == 400
+            assert client.post(path, json=123).status_code == 400

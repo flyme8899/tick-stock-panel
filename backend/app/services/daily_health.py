@@ -270,6 +270,32 @@ def record_scan(
         return _save(root_path, old, entries)
 
 
+def mark_raw_ready(
+    root: Path | str,
+    asset_type: str,
+    *,
+    day: date,
+    symbols: list[str] | None,
+) -> dict[str, Any]:
+    """仅对本次实际修复校验通过的 `(asset_type, day, symbol)` 解除 `needs_raw`，不误改同日其他未修标的。"""
+    day_iso = day.isoformat()
+    symbol_set = set(symbols) if symbols is not None else None
+    root_path = Path(root)
+    with _LOCK, partition_writer(root_path, "state:daily_health", retry_s=0.1, attempts=10, on_busy="info"):
+        old = _read(root_path)
+        entries: list[dict[str, Any]] = []
+        for item in old["entries"]:
+            entry = dict(item)
+            if (
+                entry["asset_type"] == asset_type
+                and entry["day"] == day_iso
+                and (symbol_set is None or entry["symbol"] in symbol_set)
+            ):
+                entry["needs_raw"] = False
+            entries.append(entry)
+        return _save(root_path, old, entries)
+
+
 def mark_enriched_ready(
     root: Path | str,
     asset_type: str,

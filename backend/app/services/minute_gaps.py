@@ -505,17 +505,26 @@ def record_gap_scan(
     scan_result: dict[str, Any],
     *,
     scanned_dates: list[str] | None = None,
+    scoped_symbols: set[str] | list[str] | None = None,
 ) -> dict[str, Any]:
-    """将一次缺口扫描结果幂等合并写入状态文件：已补齐的扫描日自动清除，未扫描日原样保留。"""
+    """将一次缺口扫描结果幂等合并写入状态文件。
+
+    - 全量扫描 (`scoped_symbols is None`)：覆盖每个扫描日的整日缺口，已补齐的扫描日自动清除；
+    - 局部标的扫描/补拉 (`scoped_symbols` 非空)：仅更新/清除落在 `scoped_symbols` 内的缺口，
+      100% 保留同日其他未扫描/未补拉标的的持久化缺口。
+    """
     asset = normalize_minute_asset(asset_type)
     root = Path(data_dir)
     path = gap_state_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
+    scope_set = {str(s) for s in scoped_symbols if s} if scoped_symbols else None
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in scan_result.get("gaps") or []:
         day = str(item.get("date") or "")
         if not day:
+            continue
+        if scope_set is not None and str(item.get("symbol") or "") not in scope_set:
             continue
         grouped.setdefault(day, []).append(dict(item))
 
@@ -527,17 +536,28 @@ def record_gap_scan(
         state = _read_state_unlocked(root)
         dates_map = dict(state["assets"][asset]["dates"])
         for day in covered_dates:
-            items = grouped.get(day)
-            if not items:
+            incoming_items = grouped.get(day, [])
+            if scope_set is not None:
+                existing_entry = dates_map.get(day) or {}
+                preserved = [
+                    dict(r)
+                    for r in (existing_entry.get("gaps") or [])
+                    if str(r.get("symbol") or "") not in scope_set
+                ]
+                merged_items = [*preserved, *incoming_items]
+            else:
+                merged_items = incoming_items
+
+            if not merged_items:
                 dates_map.pop(day, None)
             else:
-                items.sort(key=lambda r: (str(r.get("symbol", "")), str(r.get("date", ""))))
+                merged_items.sort(key=lambda r: (str(r.get("symbol", "")), str(r.get("date", ""))))
                 dates_map[day] = {
                     "date": day,
-                    "gap_symbols": len(items),
-                    "missing_bars": sum(int(r.get("missing_bars", 0)) for r in items),
-                    "expected_bars": int(items[0].get("expected_bars", FULL_DAY_BARS)),
-                    "gaps": items,
+                    "gap_symbols": len(merged_items),
+                    "missing_bars": sum(int(r.get("missing_bars", 0)) for r in merged_items),
+                    "expected_bars": int(merged_items[0].get("expected_bars", FULL_DAY_BARS)),
+                    "gaps": merged_items,
                 }
         state["assets"][asset]["dates"] = {k: dates_map[k] for k in sorted(dates_map)}
         state["updated_at"] = cn_now().isoformat(timespec="seconds")
@@ -681,7 +701,7 @@ def repair_minute_gaps(
             }
         )
 
-    # 复扫本次涉及的日期并幂等回写持久化缺口状态（已补齐的自动清掉）
+    # 复扫本次涉及的日期并幂等回写持久化缺口状态：局部补拉透传 scoped_symbols，绝不误删同日其他标的缺口
     post_scan = scan_minute_gaps(
         minute_dir,
         today=now_dt.date(),
@@ -695,6 +715,7 @@ def repair_minute_gaps(
         asset,
         post_scan,
         scanned_dates=[d.isoformat() for d in target_dates],
+        scoped_symbols=set(explicit_symbols) if explicit_symbols else None,
     )
 
     return {
