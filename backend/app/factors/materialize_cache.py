@@ -146,10 +146,20 @@ def _column_digest(
 
 def _ndarray_digest(array: np.ndarray, name: str) -> str:
     arr = np.asarray(array)
-    contiguous = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
     digest = hashlib.sha256()
-    digest.update(name.encode("utf-8"))
-    digest.update(f"|{contiguous.dtype.str}|{contiguous.shape}|".encode())
+    digest.update(name.encode())
+    digest.update(f"|{arr.dtype.str}|{arr.shape}|".encode())
+    if arr.dtype.hasobject:
+        payload = json.dumps(
+            [_canonicalize_param(item) for item in arr.flat],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        digest.update(b"obj|")
+        digest.update(payload.encode())
+        return digest.hexdigest()
+    contiguous = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
     digest.update(contiguous.view(np.uint8).tobytes())
     return digest.hexdigest()
 

@@ -242,3 +242,50 @@ def test_materialize_scoring_columns_uses_cache_with_zero_drift(monkeypatch) -> 
     finally:
         unregister_factor(fid)
         mc.reset_default_cache()
+
+
+def test_matrix_cache_key_supports_object_dtype_timestamps_and_arrays() -> None:
+    """[P2-3] timestamps=list[datetime.date] 与 object dtype 数组可安全生成确定性指纹并感知变化。"""
+    cache = FactorMaterializeCache(min_rows=0, max_entries=8, max_bytes=1024 * 1024)
+    dates_a = [date(2024, 5, 1), date(2024, 5, 2)]
+    dates_b = [date(2024, 5, 1), date(2024, 5, 3)]
+    close = np.array([[10.0, 20.0], [11.0, 21.0]], dtype=np.float32)
+    tags_a = np.array([["A", None], ["B", "C"]], dtype=object)
+    tags_b = np.array([["A", "X"], ["B", "C"]], dtype=object)
+
+    k1 = cache.matrix_cache_key(
+        "f_obj",
+        "close",
+        1,
+        timestamps=dates_a,
+        symbols=("000001.SZ", "600519.SH"),
+        arrays={"close": close, "tags": tags_a},
+    )
+    k1_repeat = cache.matrix_cache_key(
+        "f_obj",
+        "close",
+        1,
+        timestamps=dates_a,
+        symbols=("000001.SZ", "600519.SH"),
+        arrays={"close": close, "tags": tags_a},
+    )
+    k2_dates = cache.matrix_cache_key(
+        "f_obj",
+        "close",
+        1,
+        timestamps=dates_b,
+        symbols=("000001.SZ", "600519.SH"),
+        arrays={"close": close, "tags": tags_a},
+    )
+    k3_tags = cache.matrix_cache_key(
+        "f_obj",
+        "close",
+        1,
+        timestamps=dates_a,
+        symbols=("000001.SZ", "600519.SH"),
+        arrays={"close": close, "tags": tags_b},
+    )
+    assert k1 is not None
+    assert k1 == k1_repeat
+    assert k1 != k2_dates
+    assert k1 != k3_tags

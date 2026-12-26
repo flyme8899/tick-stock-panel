@@ -228,7 +228,7 @@ def estimate_matrix_bytes(
 
 
 class MemoryReservation:
-    """一次内存预算预留凭证；支持幂等释放，绝不重复扣减。"""
+    """一次内存预算预留凭证；支持锁内幂等释放，绝不重复扣减。"""
 
     def __init__(
         self,
@@ -244,13 +244,11 @@ class MemoryReservation:
 
     @property
     def released(self) -> bool:
-        return self._released
+        with self._controller._lock:
+            return self._released
 
     def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        self._controller._release_bytes(self.bytes_reserved)
+        self._controller._release_reservation(self)
 
 
 class MemoryBudgetController:
@@ -317,8 +315,12 @@ class MemoryBudgetController:
                 "timeouts": self._timeouts,
             }
 
-    def _release_bytes(self, amount: int) -> None:
+    def _release_reservation(self, reservation: MemoryReservation) -> None:
         with self._cond:
+            if reservation._released:
+                return
+            reservation._released = True
+            amount = reservation.bytes_reserved
             if amount > 0:
                 self._reserved_bytes = max(0, self._reserved_bytes - amount)
             self._active_reservations = max(0, self._active_reservations - 1)

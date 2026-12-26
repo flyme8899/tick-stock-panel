@@ -23,6 +23,8 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping
 from concurrent.futures import Future, InvalidStateError
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from datetime import date, datetime
+from types import MappingProxyType
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -87,17 +89,84 @@ def _default_size_of(value: Any) -> int:
     return 1
 
 
+def _is_deeply_immutable(value: Any, *, _seen: set[int] | None = None) -> bool:
+    """判断值及其嵌套字段是否全部不可变/只读，可安全零拷贝共享。"""
+    if value is None or isinstance(
+        value, (bool, int, float, str, bytes, frozenset, date, datetime)
+    ):
+        return True
+    obj_id = id(value)
+    seen = set() if _seen is None else _seen
+    if obj_id in seen:
+        return True
+    module = type(value).__module__
+    if module.startswith("polars") and hasattr(value, "clone"):
+        return True
+    if module.startswith("numpy") and hasattr(value, "flags"):
+        return not bool(value.flags.writeable)
+    if isinstance(value, tuple):
+        seen.add(obj_id)
+        try:
+            return all(_is_deeply_immutable(item, _seen=seen) for item in value)
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, MappingProxyType):
+        seen.add(obj_id)
+        try:
+            return all(
+                _is_deeply_immutable(k, _seen=seen) and _is_deeply_immutable(v, _seen=seen)
+                for k, v in value.items()
+            )
+        finally:
+            seen.discard(obj_id)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        params = getattr(type(value), "__dataclass_params__", None)
+        if params is None or not getattr(params, "frozen", False):
+            return False
+        seen.add(obj_id)
+        try:
+            return all(
+                _is_deeply_immutable(getattr(value, f.name), _seen=seen)
+                for f in dataclasses.fields(value)
+            )
+        finally:
+            seen.discard(obj_id)
+    return False
+
+
 def _default_clone_result(value: Any) -> Any:
     """为共享结果提供防篡改隔离副本，同时避免对只读对象做无谓深拷贝。"""
-    if value is None or isinstance(value, (bool, int, float, str, bytes, frozenset)):
+    if value is None or isinstance(
+        value, (bool, int, float, str, bytes, frozenset, date, datetime)
+    ):
         return value
     if isinstance(value, tuple):
         # 兼容 namedtuple 与普通 tuple
         if hasattr(value, "_fields"):
             return type(value)(*(_default_clone_result(item) for item in value))
         return tuple(_default_clone_result(item) for item in value)
-    if isinstance(value, (dict, list, set, bytearray)):
-        return copy.deepcopy(value)
+    if isinstance(value, list):
+        return [_default_clone_result(item) for item in value]
+    if isinstance(value, dict):
+        if type(value) is dict:
+            return {
+                _default_clone_result(k): _default_clone_result(v)
+                for k, v in value.items()
+            }
+        return type(value)(
+            (_default_clone_result(k), _default_clone_result(v))
+            for k, v in value.items()
+        )
+    if isinstance(value, MappingProxyType):
+        if _is_deeply_immutable(value):
+            return value
+        return MappingProxyType(
+            {_default_clone_result(k): _default_clone_result(v) for k, v in value.items()}
+        )
+    if isinstance(value, set):
+        return {_default_clone_result(item) for item in value}
+    if isinstance(value, bytearray):
+        return bytearray(value)
 
     # Polars DataFrame / Series: Arrow 缓冲区不可变，.clone() O(1) 隔离
     module = type(value).__module__
@@ -112,11 +181,20 @@ def _default_clone_result(value: Any) -> Any:
             return view
         return value.copy()
 
-    # Frozen dataclass (例如 MarketDataMatrix): 视为不可变值对象，直接共享
+    # Frozen dataclass: 仅当所有字段均不可变/只读时直接共享，否则安全克隆可变字段
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         params = getattr(type(value), "__dataclass_params__", None)
         if params is not None and getattr(params, "frozen", False):
-            return value
+            if _is_deeply_immutable(value):
+                return value
+            dc_fields = dataclasses.fields(value)
+            if all(f.init for f in dc_fields):
+                updates = {
+                    f.name: _default_clone_result(getattr(value, f.name))
+                    for f in dc_fields
+                    if not _is_deeply_immutable(getattr(value, f.name))
+                }
+                return dataclasses.replace(value, **updates)
 
     try:
         return copy.deepcopy(value)
@@ -145,18 +223,22 @@ async def _await_concurrent_future(
     waiter: asyncio.Future[Any] = loop.create_future()
 
     def _on_done(done_future: Future[Any]) -> None:
-        if waiter.done():
+        if waiter.done() or loop.is_closed():
             return
         try:
             result = done_future.result()
         except BaseException as exc:  # noqa: BLE001
-            loop.call_soon_threadsafe(
-                lambda e=exc: None if waiter.done() else waiter.set_exception(e)
-            )
+            with contextlib.suppress(RuntimeError):
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(
+                        lambda e=exc: None if waiter.done() else waiter.set_exception(e)
+                    )
         else:
-            loop.call_soon_threadsafe(
-                lambda r=result: None if waiter.done() else waiter.set_result(r)
-            )
+            with contextlib.suppress(RuntimeError):
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(
+                        lambda r=result: None if waiter.done() else waiter.set_result(r)
+                    )
 
     future.add_done_callback(_on_done)
     try:
@@ -408,32 +490,26 @@ class SharedWork:
             ordered_keys,
             ttl_s=ttl,
         )
+        owned_published = False
         try:
             ready: dict[Hashable, Any] = {
                 key: self._clone(val) for key, val in cached_ready.items()
             }
             if owned:
-                try:
-                    raw_values = fn(list(owned))
-                    if not isinstance(raw_values, Mapping):
-                        raise TypeError(
-                            f"SharedWork.run_many fn must return a Mapping, got {type(raw_values).__name__}"
-                        )
-                    resolved = {key: raw_values[key] for key in owned}
-                except BaseException as exc:
-                    self._publish_failure(owned, futures, exc)
-                    raise
-                try:
-                    isolated = self._publish_success(
-                        epoch,
-                        owned,
-                        futures,
-                        resolved,
-                        ttl_s=ttl,
+                raw_values = fn(list(owned))
+                if not isinstance(raw_values, Mapping):
+                    raise TypeError(
+                        f"SharedWork.run_many fn must return a Mapping, got {type(raw_values).__name__}"
                     )
-                except BaseException as exc:
-                    self._publish_failure(owned, futures, exc)
-                    raise
+                resolved = {key: raw_values[key] for key in owned}
+                isolated = self._publish_success(
+                    epoch,
+                    owned,
+                    futures,
+                    resolved,
+                    ttl_s=ttl,
+                )
+                owned_published = True
                 for key in owned:
                     ready[key] = self._clone(isolated[key])
 
@@ -456,6 +532,10 @@ class SharedWork:
                 ready[key] = self._clone(shared_value)
 
             return {key: ready[key] for key in ordered_keys}
+        except BaseException as exc:
+            if owned and not owned_published:
+                self._publish_failure(owned, futures, exc)
+            raise
         finally:
             if counted_waiter:
                 self._release_waiter()
@@ -507,37 +587,31 @@ class SharedWork:
             ordered_keys,
             ttl_s=ttl,
         )
+        owned_published = False
         try:
             ready: dict[Hashable, Any] = {
                 key: self._clone(val) for key, val in cached_ready.items()
             }
             if owned:
-                try:
-                    if inspect.iscoroutinefunction(fn):
-                        raw_values = await fn(list(owned))
-                    else:
-                        raw_values = await asyncio.to_thread(fn, list(owned))
-                        if inspect.isawaitable(raw_values):
-                            raw_values = await raw_values
-                    if not isinstance(raw_values, Mapping):
-                        raise TypeError(
-                            f"SharedWork.run_many_async fn must return a Mapping, got {type(raw_values).__name__}"
-                        )
-                    resolved = {key: raw_values[key] for key in owned}
-                except BaseException as exc:
-                    self._publish_failure(owned, futures, exc)
-                    raise
-                try:
-                    isolated = self._publish_success(
-                        epoch,
-                        owned,
-                        futures,
-                        resolved,
-                        ttl_s=ttl,
+                if inspect.iscoroutinefunction(fn):
+                    raw_values = await fn(list(owned))
+                else:
+                    raw_values = await asyncio.to_thread(fn, list(owned))
+                    if inspect.isawaitable(raw_values):
+                        raw_values = await raw_values
+                if not isinstance(raw_values, Mapping):
+                    raise TypeError(
+                        f"SharedWork.run_many_async fn must return a Mapping, got {type(raw_values).__name__}"
                     )
-                except BaseException as exc:
-                    self._publish_failure(owned, futures, exc)
-                    raise
+                resolved = {key: raw_values[key] for key in owned}
+                isolated = self._publish_success(
+                    epoch,
+                    owned,
+                    futures,
+                    resolved,
+                    ttl_s=ttl,
+                )
+                owned_published = True
                 for key in owned:
                     ready[key] = self._clone(isolated[key])
 
@@ -560,6 +634,10 @@ class SharedWork:
                 ready[key] = self._clone(shared_value)
 
             return {key: ready[key] for key in ordered_keys}
+        except BaseException as exc:
+            if owned and not owned_published:
+                self._publish_failure(owned, futures, exc)
+            raise
         finally:
             if counted_waiter:
                 self._release_waiter()

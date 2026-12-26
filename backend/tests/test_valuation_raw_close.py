@@ -623,3 +623,99 @@ def test_load_direct_matrix_checks_raw_close_per_partition_and_preserves_null_on
         assert null_market.raw_close_synthesized is False
         assert np.isnan(null_market.field("raw_close")).all()
         assert not caplog.records
+
+
+def test_prewarm_cancellation_does_not_abort_foreground_caller_sharing_cache_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[P2-1] 后台预热取消共享同一 cache_path 的构建时，前台未取消请求自动重建并成功返回。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.backtest import matrix as matrix_mod
+    from app.backtest.matrix import (
+        MatrixPrewarmCancelledError,
+        load_market_data_matrix_from_parquet,
+    )
+
+    parquet_root = tmp_path / "kline_prewarm_race"
+    (parquet_root / "date=2024-05-10").mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "open": [10.0],
+        "high": [10.0],
+        "low": [10.0],
+        "close": [10.0],
+        "raw_close": [20.0],
+        "volume": [100.0],
+    }).write_parquet(parquet_root / "date=2024-05-10" / "part.parquet")
+    cache_root = tmp_path / "disk_cache"
+
+    original_builder = matrix_mod._build_market_data_matrix_cache_from_dataset
+    prewarm_entered = threading.Event()
+    foreground_joined = threading.Event()
+    prewarm_cancel = threading.Event()
+    build_calls = 0
+
+    def intercepted_builder(*args, **kwargs):
+        nonlocal build_calls
+        build_calls += 1
+        ce = kwargs.get("cancel_event")
+        if ce is prewarm_cancel:
+            prewarm_entered.set()
+            assert foreground_joined.wait(timeout=5.0)
+            ce.set()
+            raise MatrixPrewarmCancelledError("simulated prewarm shutdown")
+        return original_builder(*args, **kwargs)
+
+    monkeypatch.setattr(
+        matrix_mod,
+        "_build_market_data_matrix_cache_from_dataset",
+        intercepted_builder,
+    )
+
+    def _run_prewarm():
+        return load_market_data_matrix_from_parquet(
+            parquet_root,
+            date(2024, 5, 10),
+            date(2024, 5, 10),
+            field_columns={"raw_close"},
+            cache_root=cache_root,
+            cancel_event=prewarm_cancel,
+        )
+
+    def _run_foreground():
+        return load_market_data_matrix_from_parquet(
+            parquet_root,
+            date(2024, 5, 10),
+            date(2024, 5, 10),
+            field_columns={"raw_close"},
+            cache_root=cache_root,
+            cancel_event=None,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_prewarm = pool.submit(_run_prewarm)
+        assert prewarm_entered.wait(timeout=5.0)
+        f_foreground = pool.submit(_run_foreground)
+        # 等前台线程附着到 _MATRIX_CACHE_BUILD_WORK 的在途 Future 后再触发预热取消
+        import time
+
+        deadline = time.monotonic() + 5.0
+        while (
+            matrix_mod._MATRIX_CACHE_BUILD_WORK.cache_info()["waiters"] < 1
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert matrix_mod._MATRIX_CACHE_BUILD_WORK.cache_info()["waiters"] >= 1
+        foreground_joined.set()
+
+        with pytest.raises(MatrixPrewarmCancelledError):
+            f_prewarm.result(timeout=5.0)
+        fg_market = f_foreground.result(timeout=5.0)
+
+    assert fg_market.field("raw_close")[0, 0] == pytest.approx(20.0)
+    assert build_calls == 2
+    assert matrix_mod._MATRIX_CACHE_BUILD_WORK.cache_info()["pending"] == 0
+    assert matrix_mod._MATRIX_CACHE_BUILD_WORK.cache_info()["waiters"] == 0

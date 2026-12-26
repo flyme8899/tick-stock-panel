@@ -270,3 +270,37 @@ def test_matrix_loader_enforces_memory_budget_when_configured(tmp_path: Path) ->
         assert ctrl_ok.reserved_bytes == 0
     finally:
         reset_memory_budget_controller(budget_bytes=0)
+
+
+def test_memory_reservation_concurrent_release_is_atomic_and_never_double_decrements() -> None:
+    """[P3-3] 多线程并发重复调用同一 reservation.release() 必须锁内幂等，绝不误扣其他预留或出现负余额。"""
+    controller = MemoryBudgetController(budget_bytes=1000)
+
+    for _ in range(30):
+        with reserve_memory(400, operation="steady_holder", controller=controller):
+            cm = reserve_memory(300, operation="racy_holder", controller=controller)
+            lease = cm.__enter__()
+            assert controller.reserved_bytes == 700
+            barrier = threading.Barrier(12)
+
+            def _racy_release(
+                b: threading.Barrier = barrier,
+                res=lease,
+            ) -> None:
+                b.wait(timeout=5.0)
+                res.release()
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                futs = [pool.submit(_racy_release) for _ in range(12)]
+                for f in futs:
+                    f.result(timeout=5.0)
+
+            assert lease.released is True
+            assert controller.reserved_bytes == 400
+            assert controller.snapshot()["active_reservations"] == 1
+            cm.__exit__(None, None, None)
+            assert controller.reserved_bytes == 400
+            assert controller.snapshot()["active_reservations"] == 1
+
+    assert controller.reserved_bytes == 0
+    assert controller.snapshot()["active_reservations"] == 0

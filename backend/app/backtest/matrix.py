@@ -1165,7 +1165,17 @@ def _load_market_data_matrix_from_parquet_once(
             allow_close_fallback=allow_close_fallback,
         )
 
-    _MATRIX_CACHE_BUILD_WORK.run(str(cache_path), _build_cache_once)
+    for attempt in range(2):
+        try:
+            _MATRIX_CACHE_BUILD_WORK.run(str(cache_path), _build_cache_once)
+            break
+        except MatrixPrewarmCancelledError:
+            # 后台预热取消不得误伤共享同一 cache_path 的前台请求；
+            # 仅当自身 cancel_event 未置位时受控重试一次，再失败则直接本地构建防无限递归。
+            if cancel_event is not None and cancel_event.is_set():
+                raise
+            if attempt == 1:
+                _build_cache_once()
     _raise_if_matrix_cancelled(cancel_event)
     _prune_matrix_disk_cache(
         cache_dir,

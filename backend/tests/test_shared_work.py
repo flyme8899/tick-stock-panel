@@ -263,3 +263,121 @@ def test_factor_backtest_service_coalesces_concurrent_panel_loads() -> None:
 
     assert load_calls == 1
     assert all(frame.height == 1 for frame in frames)
+
+
+async def test_shared_work_clone_error_releases_owned_pending_slots_sync_and_async() -> None:
+    """[P2-2] cached_ready 克隆抛错时也绝不泄漏已认领的 owned _pending 槽位。"""
+    fail_on_cached = {"enabled": False}
+
+    def flaky_clone(value: object) -> object:
+        if fail_on_cached["enabled"] and value == "cached-val":
+            raise RuntimeError("clone boom")
+        return value
+
+    work = SharedWork("test_clone_fail", max_pending=4, clone_result=flaky_clone)
+    assert work.run("k_cached", lambda: "cached-val", ttl_s=60.0) == "cached-val"
+
+    # 同步 run_many: k_cached 命中缓存，k_new 认领 owned；clone(cached-val) 抛错后 pending 必须归 0
+    fail_on_cached["enabled"] = True
+    with pytest.raises(RuntimeError, match="clone boom"):
+        work.run_many(["k_cached", "k_new"], lambda keys: {k: "new-val" for k in keys}, ttl_s=60.0)
+    assert work.cache_info()["pending"] == 0
+    assert work.cache_info()["waiters"] == 0
+
+    # 异步 run_many_async 同样不得泄漏 owned pending 槽位
+    with pytest.raises(RuntimeError, match="clone boom"):
+        await work.run_many_async(
+            ["k_cached", "k_new_async"],
+            lambda keys: {k: "async-val" for k in keys},
+            ttl_s=60.0,
+        )
+    assert work.cache_info()["pending"] == 0
+    assert work.cache_info()["waiters"] == 0
+
+    # 恢复后被中断的 key 可立即正常执行
+    fail_on_cached["enabled"] = False
+    assert work.run("k_new", lambda: "recovered-sync") == "recovered-sync"
+    assert work.run("k_new_async", lambda: "recovered-async") == "recovered-async"
+
+
+def test_shared_work_recursive_container_isolation_and_frozen_dataclass() -> None:
+    """[P3-1] 容器递归隔离保留内嵌只读 ndarray 只读性；frozen dataclass 含可变字段时安全克隆。"""
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class PureImmutable:
+        name: str
+        arr: np.ndarray
+
+    @dataclass(frozen=True)
+    class MixedFrozen:
+        items: list[int]
+        ro: np.ndarray
+        rw: np.ndarray
+
+    ro = np.array([1.0, 2.0], dtype=np.float32)
+    ro.flags.writeable = False
+
+    work = SharedWork("test_clone_semantics", max_pending=4)
+
+    # 1. dict/list 嵌套只读 ndarray 与可写 ndarray
+    box1 = work.run(
+        "nested",
+        lambda: {"ro": ro, "rw": np.array([3.0, 4.0]), "lst": [ro, [10, 20]]},
+        ttl_s=60.0,
+    )
+    box2 = work.run("nested", lambda: {}, ttl_s=60.0)
+    assert box1["ro"].flags.writeable is False
+    assert box2["ro"].flags.writeable is False
+    assert box1["lst"][0].flags.writeable is False
+    box1["rw"][0] = 999.0
+    box1["lst"][1].append(30)
+    assert box2["rw"][0] == 3.0
+    assert box2["lst"][1] == [10, 20]
+
+    # 2. 全不可变 frozen dataclass 零拷贝共享
+    pure_src = PureImmutable(name="ok", arr=ro)
+    pure1 = work.run("pure", lambda: pure_src, ttl_s=60.0)
+    pure2 = work.run("pure", lambda: pure_src, ttl_s=60.0)
+    assert pure1 is pure_src
+    assert pure2 is pure_src
+    assert pure1.arr.flags.writeable is False
+
+    # 3. 含可变字段的 frozen dataclass 安全克隆，同时保持内嵌只读数组不可写
+    mixed1 = work.run(
+        "mixed",
+        lambda: MixedFrozen(items=[1, 2], ro=ro, rw=np.array([5.0, 6.0])),
+        ttl_s=60.0,
+    )
+    mixed2 = work.run("mixed", lambda: None, ttl_s=60.0)
+    assert mixed1 is not mixed2
+    assert mixed1.ro.flags.writeable is False
+    assert mixed2.ro.flags.writeable is False
+    mixed1.items.append(99)
+    mixed1.rw[0] = -1.0
+    assert mixed2.items == [1, 2]
+    assert mixed2.rw[0] == 5.0
+
+
+def test_await_concurrent_future_closed_loop_does_not_raise() -> None:
+    """[P3-2] event loop 关闭后后台 Future 才完成时，回调安全抑制 RuntimeError 不抛未处理异常。"""
+    from concurrent.futures import Future
+
+    from app.services.shared_work import _await_concurrent_future
+
+    async def _attach_and_timeout(fut: Future[str]) -> None:
+        with pytest.raises(WorkBusyError):
+            await _await_concurrent_future(fut, timeout_s=0.01, group="closed_loop")
+
+    for finish in (
+        lambda f: f.set_result("late-value"),
+        lambda f: f.set_exception(ValueError("late-error")),
+    ):
+        fut: Future[str] = Future()
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_attach_and_timeout(fut))
+        finally:
+            loop.close()
+        # loop 已显式关闭，此时后台 Future 完成触发 _on_done 回调绝不抛 RuntimeError
+        finish(fut)
